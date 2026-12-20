@@ -121,7 +121,8 @@ class GuiPlugin:
                  expert_only=False,
                  placement=MAIN,
                  order=ORDER_DEFAULT,
-                 required=False):
+                 required=False,
+                 present=None):
         """
         name: aname, unique. Used by mw.get_tab() / show_tab()
         tab: ArgusTab subclass or import string (see module doc)
@@ -130,6 +131,10 @@ class GuiPlugin:
         placement: MAIN tab or OPTIONS (File => Advanced options page)
         order: main tab position hint, lower first
         required: a load failure is fatal (built in tabs Argus depends on)
+        present: optional callable (or import string like tab) returning
+            whether the hardware the tab needs is attached. Checked once at
+            startup before the tab is imported; the tab is skipped if false
+            or if the check raises
         """
         assert placement in (MAIN, OPTIONS), placement
         self.name = name
@@ -139,6 +144,7 @@ class GuiPlugin:
         self.placement = placement
         self.order = order
         self.required = required
+        self.present = present
         # Set by the loader: package name for relative imports / log context
         self.package = None
         self.source = "built in"
@@ -147,24 +153,32 @@ class GuiPlugin:
     def __repr__(self):
         return "GuiPlugin(%r, %s)" % (self.name, self.source)
 
+    def _resolve(self, what, ref):
+        if not isinstance(ref, str):
+            return ref
+        modname, _sep, attr = ref.partition(":")
+        if not attr:
+            raise ValueError("%s must be 'module:name': %r" % (what, ref))
+        if modname.startswith("."):
+            if not self.package:
+                raise ValueError("relative %s import outside a package" %
+                                 (what, ))
+            module = importlib.import_module(modname, package=self.package)
+        else:
+            module = importlib.import_module(modname)
+        return getattr(module, attr)
+
     def load(self):
         """Resolve the tab class. Raises on failure"""
-        if self.cls is not None:
-            return self.cls
-        if isinstance(self.tab, str):
-            modname, _sep, clsname = self.tab.partition(":")
-            if not clsname:
-                raise ValueError("tab must be 'module:Class': %r" % self.tab)
-            if modname.startswith("."):
-                if not self.package:
-                    raise ValueError("relative tab import outside a package")
-                module = importlib.import_module(modname, package=self.package)
-            else:
-                module = importlib.import_module(modname)
-            self.cls = getattr(module, clsname)
-        else:
-            self.cls = self.tab
+        if self.cls is None:
+            self.cls = self._resolve("tab", self.tab)
         return self.cls
+
+    def is_present(self):
+        """Hardware check (see present). Raises if the check fails"""
+        if self.present is None:
+            return True
+        return bool(self._resolve("present", self.present)())
 
     def create(self, ac, parent):
         return self.load()(ac=ac, aname=self.name, parent=parent)
@@ -246,6 +260,7 @@ BUILTIN_TABS = [
 BUILTIN_PACKAGES = (
     "uscope.gui_plugins.calibrate",
     "uscope.gui_plugins.objective_eval",
+    "uscope.gui_plugins.ring_light",
 )
 
 # <script dir>/gui_plugins/<package>/__init__.py
@@ -401,6 +416,15 @@ def load_plugins(script_dirs=None, log=print, layout=None):
     names = set()
     titles = set()
     for plugin in plugins:
+        try:
+            if not plugin.is_present():
+                log("GUI plugin %s (%s): hardware not detected, skipping" %
+                    (plugin.name, plugin.source))
+                continue
+        except Exception as e:
+            log("WARNING: GUI plugin %s (%s): hardware check failed: %s" %
+                (plugin.name, plugin.source, e))
+            continue
         try:
             plugin.load()
         except Exception as e:
