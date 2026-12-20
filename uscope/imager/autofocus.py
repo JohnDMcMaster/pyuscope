@@ -61,6 +61,8 @@ class Autofocus:
         self.imager = imager
         self.kinematics = kinematics
         self.poll = poll
+        # Last auto_focus_pass() picked the first or last image
+        self.last_at_end = False
 
     def move_absolute_wait(self, pos):
         self.move_absolute(pos, block=True)

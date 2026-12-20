@@ -26,6 +26,7 @@ from uscope.imagep.die_finder import (
     Observation,
     die_summary,
     find_die,
+    image_to_array,
     predict_ur,
     scan_corners,
     ur_outside,
@@ -472,7 +473,7 @@ def highlight_level(im, percentile=99.0):
     """
     Brightness (0 to 1) of the brightest pixels, ignoring specular glints
     """
-    a = np.asarray(im.convert("L").reduce(4), dtype=np.float64) / 255.0
+    a = image_to_array(im)[::4, ::4].mean(axis=2)
     return float(np.percentile(a, percentile))
 
 
