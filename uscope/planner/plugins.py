@@ -1043,10 +1043,10 @@ class StackerDrift(PlannerPlugin):
         if drift2 == 0:
             delta = 0
         else:
-            # If it drifts up we need to bring it down
+            # Move the stack toward the best focus
             # Compare magnitudes: step and drift can each be negative
-            delta = -drift2 / abs(drift2) * min(abs(self.stacker.step),
-                                                abs(drift2))
+            delta = drift2 / abs(drift2) * min(abs(self.stacker.step),
+                                               abs(drift2))
         self.stacker.drift_offset += delta
         self.log("stacker drift: delta %0.6f => %0.6f offset" %
                  (delta, self.stacker.drift_offset))
