@@ -7,6 +7,7 @@ from uscope.gui.widgets import AWidget, ImageViewerDialog
 from uscope.gui.input_widget import InputWidget
 from uscope.gui.scripting import QtScriptHost, exec_prompt
 from uscope.scripting import ScriptRunner
+from uscope.script.die_setup import SCAN_KEYS
 from uscope.threads import ShutdownPhase
 from uscope import app_log
 
@@ -17,8 +18,6 @@ import traceback
 
 SCRIPT = os.path.join(os.path.dirname(os.path.dirname(__file__)), "script",
                       "die_setup.py")
-# Script options covered by the Panorama tab (Scan button, file name, Imager tab)
-PANORAMA_KEYS = ("after", "stacking", "drift", "name")
 
 HELP = """\
 1. Center the die lower left corner in the view, roughly in focus, with bare \
@@ -77,7 +76,7 @@ class DieSetupWidget(AWidget):
             self.input.configure({
                 label: lconfig
                 for label, lconfig in plugin.input_config().items()
-                if lconfig.get("key") not in PANORAMA_KEYS
+                if lconfig.get("key") not in SCAN_KEYS
             })
         except Exception as e:
             self.ac.log(f"Die setup: failed to load {SCRIPT}: {e}")

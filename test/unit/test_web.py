@@ -19,6 +19,7 @@ os.environ["PYUSCOPE_DATA_DIR"] = os.path.join(_TMP_ROOT, "data")
 os.environ.setdefault("PYUSCOPE_MOCK_LATENCY", "0")
 
 import io
+import threading
 import time
 import unittest
 import zipfile
@@ -443,6 +444,138 @@ class TestXY3P(WebTestCase):
         self.wait_idle()
         scan = self.assertStatus(self.get("/scan"), 200)
         self.assertEqual(scan["last"]["result"], "stopped")
+
+
+class TestDieSetup(WebTestCase):
+
+    def setUp(self):
+        self.plugin = self.ctx.die_setup.runner.plugin
+        self.release = threading.Event()
+        self.entered = threading.Event()
+
+    def tearDown(self):
+        self.release.set()
+        self.wait_die_setup()
+        # Instance attribute: back to the script's run_test()
+        self.plugin.__dict__.pop("run_test", None)
+
+    def wait_die_setup(self, timeout=60.0):
+        deadline = time.time() + timeout
+        while self.ctx.die_setup.is_running():
+            self.assertLess(time.time(), deadline)
+            time.sleep(0.05)
+        return self.assertStatus(self.get("/die_setup"), 200)
+
+    def block_run(self):
+        """
+        Script run blocks until self.release: deterministic "running" state
+        """
+
+        def run_test():
+            self.entered.set()
+            while not self.release.wait(0.05):
+                self.plugin.check_running()
+            self.plugin.planner_set_xy3p_corners({
+                "ll": {
+                    "x": 1.0,
+                    "y": 1.0
+                },
+                "ul": {
+                    "x": 1.0,
+                    "y": 3.0
+                },
+                "lr": {
+                    "x": 3.0,
+                    "y": 1.0
+                },
+            })
+
+        self.plugin.run_test = run_test
+
+    def start_blocked(self):
+        self.block_run()
+        self.assertStatus(self.post("/die_setup", {}), 202)
+        self.assertTrue(self.entered.wait(10.0))
+
+    def test_inputs(self):
+        j = self.assertStatus(self.get("/die_setup"), 200)
+        self.assertEqual(j["state"], "idle")
+        inputs = {i["key"]: i for i in j["inputs"]}
+        self.assertIn("border", inputs)
+        self.assertIn("exposure", inputs)
+        self.assertEqual(inputs["border"]["type"], "float")
+        self.assertIn("values", inputs["exposure"])
+        # Scan inputs: POST /scan owns these
+        for key in ("after", "stacking", "drift", "name"):
+            self.assertNotIn(key, inputs)
+        state = self.assertStatus(self.get("/state"), 200)
+        self.assertEqual(state["die_setup"]["state"], "idle")
+
+    def test_bad_inputs(self):
+        j = self.assertStatus(
+            self.post("/die_setup", {"inputs": {"bogus": 1}}), 400)
+        self.assertIn("bogus", j["detail"])
+        self.assertStatus(
+            self.post("/die_setup", {"inputs": {"border": "abc"}}), 400)
+        self.assertStatus(
+            self.post("/die_setup", {"inputs": {"exposure": "Maybe"}}), 400)
+        # The script's own scan step can't be requested
+        self.assertStatus(
+            self.post("/die_setup", {"inputs": {"after": "Scan"}}), 400)
+        self.assertFalse(self.ctx.die_setup.is_running())
+
+    def test_interlocks(self):
+        self.start_blocked()
+        j = self.assertStatus(self.get("/die_setup"), 200)
+        self.assertEqual(j["state"], "running")
+        self.assertStatus(self.post("/die_setup", {}), 409)
+        j = self.assertStatus(self.post("/motion/move", {"x": 1.0}), 409)
+        self.assertIn("Die setup", j["detail"])
+        self.assertStatus(self.post("/scan", {"name": "diebusy"}), 409)
+        with self.assertRaises(RuntimeError):
+            self.ctx.jogger.jog(object(), {"x": 1.0})
+        self.release.set()
+        j = self.wait_die_setup()
+        self.assertEqual(j["state"], "idle")
+        self.assertEqual(j["last"]["result"], "ok")
+        self.assertEqual(j["last"]["corners"]["ul"]["y"], 3.0)
+        # Unlocked
+        self.move_wait(x=1.0, y=1.0)
+
+    def test_stop(self):
+        self.assertStatus(self.post("/die_setup/stop"), 409)
+        self.start_blocked()
+        self.assertStatus(self.post("/die_setup/stop"), 200)
+        j = self.wait_die_setup()
+        self.assertEqual(j["last"]["result"], "failed")
+        self.assertEqual(j["last"]["error"], "Aborted")
+        self.assertIsNone(j["last"]["corners"])
+
+    def test_events(self):
+        with self.client.websocket_connect(API + "/events") as ws:
+            ws.receive_json()
+            self.start_blocked()
+            msg = wait_for(
+                ws, lambda m: m["type"] == "die_setup" and m["die_setup"][
+                    "state"] == "running")
+            self.assertNotIn("inputs", msg["die_setup"])
+            self.release.set()
+            msg = wait_for(
+                ws, lambda m: m["type"] == "die_setup" and m["die_setup"][
+                    "state"] == "idle")
+            self.assertEqual(msg["die_setup"]["last"]["result"], "ok")
+
+    def test_no_die(self):
+        # Mock imager test pattern: no die corner to find
+        self.assertStatus(
+            self.post("/die_setup", {"inputs": {
+                "save_debug": "No"
+            }}), 202)
+        j = self.wait_die_setup()
+        self.assertEqual(j["last"]["result"], "failed")
+        self.assertTrue(j["last"]["error"])
+        self.assertIsNone(j["last"]["corners"])
+        self.assertTrue(j["milestone"])
 
 
 class TestEvents(WebTestCase):

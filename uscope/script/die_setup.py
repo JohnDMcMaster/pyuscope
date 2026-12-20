@@ -56,6 +56,10 @@ METER_TARGET = 0.8
 
 AFTER_SET = "Set corners only"
 AFTER_ASK = "Set corners, ask to start scan"
+# Inputs for the script starting the scan itself
+# Front ends with their own scan controls (Argus Panorama tab, web API) leave
+# these out: the script then only sets the XY3P corners
+SCAN_KEYS = ("after", "stacking", "drift", "name")
 
 
 class Plugin(ScriptingPlugin):

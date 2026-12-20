@@ -11,6 +11,7 @@ from uscope.microscope import MicroscopeStop
 from uscope.motion.hal import AxisExceeded
 from uscope.planner.xy3p import CORNER_NAMES, check_corners
 from uscope.snapshot import SNAPSHOT_EXTENSIONS
+from uscope.web import die_setup as web_die_setup
 from uscope.web import scan as web_scan
 from uscope.web.events import json_safe
 from uscope import version
@@ -38,12 +39,13 @@ class WebContext:
     What the routes share, at app.state.web
     """
 
-    def __init__(self, session, hub, jogger, scans, video):
+    def __init__(self, session, hub, jogger, scans, video, die_setup):
         self.session = session
         self.hub = hub
         self.jogger = jogger
         self.scans = scans
         self.video = video
+        self.die_setup = die_setup
         # (path, mtime, size) => JPEG bytes
         self.thumbnails = OrderedDict()
         self.thumbnails_lock = threading.Lock()
@@ -68,6 +70,8 @@ def conflict(e):
 def check_not_scanning(ctx):
     if ctx.scans.is_busy():
         raise conflict("A scan is running")
+    if ctx.die_setup.is_running():
+        raise conflict("Die setup is running")
 
 
 """
@@ -140,6 +144,7 @@ def get_state(request: Request):
         "status": ctx.hub.status(),
         "scan": ctx.scans.status(),
         "xy3p": xy3p_state(session),
+        "die_setup": die_setup_state(ctx),
         "snapshot": {
             "formats": [ext[1:] for ext in SNAPSHOT_EXTENSIONS],
             "default_format": session.image_save_extension()[1:],
@@ -563,6 +568,8 @@ def post_scan(request: Request, req: ScanRequest):
     Progress: GET /scan or "scan" events
     """
     ctx = get_ctx(request)
+    if ctx.die_setup.is_running():
+        raise conflict("Die setup is running")
     try:
         ctx.scans.start_xy3p(name=req.name,
                              autofocus=req.autofocus,
@@ -676,6 +683,56 @@ def post_scan_quick_pano(request: Request, scan_id: str):
 
 
 """
+Die setup: find a die's corners and set the XY3P corners
+"""
+
+
+def die_setup_state(ctx):
+    return {
+        **ctx.die_setup.status(),
+        "inputs": ctx.die_setup.inputs(),
+    }
+
+
+class DieSetupRequest(BaseModel):
+    # key => value, see GET /die_setup "inputs". Others: script defaults
+    inputs: Dict[str, Any] = {}
+
+
+@router.get("/die_setup")
+def get_die_setup(request: Request):
+    return json_safe(die_setup_state(get_ctx(request)))
+
+
+@router.post("/die_setup", status_code=202)
+def post_die_setup(request: Request, req: DieSetupRequest):
+    """
+    Start from a view of the die lower left corner: substrate in the lower
+    left, die toward the upper right, roughly in focus
+    Walks the die edges then sets the XY3P corners (last.corners) and exposure
+    Then POST /scan. Progress: GET /die_setup or "die_setup" events
+    """
+    ctx = get_ctx(request)
+    try:
+        ctx.die_setup.start(req.inputs, scan_busy=ctx.scans.is_busy())
+    except web_die_setup.DieSetupBusy as e:
+        raise conflict(e)
+    except ValueError as e:
+        raise bad_request(e)
+    return json_safe(die_setup_state(ctx))
+
+
+@router.post("/die_setup/stop")
+def post_die_setup_stop(request: Request):
+    ctx = get_ctx(request)
+    if not ctx.die_setup.is_running():
+        raise conflict("Die setup isn't running")
+    ctx.session.log("Web: die setup stop requested")
+    ctx.die_setup.stop()
+    return json_safe(die_setup_state(ctx))
+
+
+"""
 Event websocket
 """
 
@@ -737,6 +794,7 @@ async def events(ws: WebSocket):
     objective: {"name", "config"}
     xy3p: {"corners"}
     scan: {"scan": GET /scan}
+    die_setup: {"die_setup": GET /die_setup without "inputs"}
     log: {"t", "msg"}
     jog: {"state": "stopped", "reason"} jog stopped by the server
     """

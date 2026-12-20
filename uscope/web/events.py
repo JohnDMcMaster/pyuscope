@@ -68,9 +68,10 @@ class EventHub:
     POS_REFRESH_PERIOD = 0.2
     LOG_HISTORY = 200
 
-    def __init__(self, session, scans=None):
+    def __init__(self, session, scans=None, die_setup=None):
         self.session = session
         self.scans = scans
+        self.die_setup = die_setup
         self.clients = set()
         self.lock = threading.Lock()
         self.log_history = deque(maxlen=self.LOG_HISTORY)
@@ -195,6 +196,10 @@ class EventHub:
             scan = self.scans.status()
             if self._changed("scan", scan):
                 self.publish({"type": "scan", "scan": scan})
+        if self.die_setup is not None:
+            die_setup = self.die_setup.status()
+            if self._changed("die_setup", die_setup):
+                self.publish({"type": "die_setup", "die_setup": die_setup})
 
     def _run(self):
         while not self.stop_event.wait(self.POLL_PERIOD):
@@ -230,12 +235,14 @@ class Jogger:
     PERIOD = 0.2
     DEADMAN_TIMEOUT = 0.6
 
-    def __init__(self, session, on_stop=None):
+    def __init__(self, session, on_stop=None, die_setup=None):
         """
         on_stop(owner, reason): jogging stopped other than by owner request
+        die_setup: DieSetupTracker (no jogging while it runs)
         """
         self.session = session
         self.on_stop = on_stop
+        self.die_setup = die_setup
         self.lock = threading.Lock()
         self.owner = None
         self.axes = {}
@@ -290,6 +297,8 @@ class Jogger:
         axes = {axis: val for axis, val in axes.items() if val}
         if axes and self.session.is_planner_running():
             raise RuntimeError("Can't jog while a scan is running")
+        if axes and self.die_setup and self.die_setup.is_running():
+            raise RuntimeError("Can't jog while die setup is running")
         with self.lock:
             if bool(axes) != bool(self.axes):
                 self.wake.set()

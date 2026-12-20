@@ -12,6 +12,7 @@ from uscope.web import api
 from uscope.web import legacy
 from uscope.web import video
 from uscope.web.auth import TokenAuthMiddleware
+from uscope.web.die_setup import DieSetupTracker
 from uscope.web.events import EventHub, Jogger
 from uscope.web.scan import ScanTracker
 
@@ -50,12 +51,13 @@ def make_app(session, token=None, api_only=False):
     api_only: no browser UI
     """
     scans = ScanTracker(session)
-    hub = EventHub(session, scans=scans)
+    die_setup = DieSetupTracker(session)
+    hub = EventHub(session, scans=scans, die_setup=die_setup)
 
     def jog_stopped(owner, reason):
         owner.put({"type": "jog", "state": "stopped", "reason": reason})
 
-    jogger = Jogger(session, on_stop=jog_stopped)
+    jogger = Jogger(session, on_stop=jog_stopped, die_setup=die_setup)
     videos = video.VideoManager(session)
 
     @asynccontextmanager
@@ -68,6 +70,7 @@ def make_app(session, token=None, api_only=False):
             videos.close()
             jogger.stop()
             hub.stop()
+            die_setup.close()
             scans.close()
 
     app = FastAPI(title="pyuscope", lifespan=lifespan)
@@ -75,7 +78,8 @@ def make_app(session, token=None, api_only=False):
                                    hub=hub,
                                    jogger=jogger,
                                    scans=scans,
-                                   video=videos)
+                                   video=videos,
+                                   die_setup=die_setup)
     app.include_router(api.router, prefix="/api/v1")
     app.include_router(video.router, prefix="/api/v1")
     app.include_router(legacy.router)
