@@ -693,6 +693,9 @@ class ArgusCommon(QObject, SessionGeometry):
         selector = self.vidpip.imager_aplugin.resolution_selector()
         if selector:
             selector.cache_sn_save(cachej)
+        selector = self.vidpip.imager_aplugin.encoding_selector()
+        if selector:
+            selector.cache_sn_save(cachej)
 
     def cache_sn_load(self, cachej):
         self.microscope.cache_sn_load(cachej)

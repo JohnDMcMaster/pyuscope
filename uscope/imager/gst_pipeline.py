@@ -1,7 +1,7 @@
 """
 Qt free gstreamer camera pipeline
 
-source ! capsfilter (resolution, pixel format) ! videocrop [! videoflip] ! tee
+source [! decoder (ex: MJPEG)] ! capsfilter (resolution, pixel format) ! videocrop [! videoflip] ! tee
     tee ! queue ! capturesink
     tee ! queue ! videoconvert ! tee (display consumers, ex: Argus widgets)
 
@@ -35,6 +35,8 @@ class GstImagerPipeline:
         self.log = log
 
         self.source = None
+        # Between source and raw_capsfilter, see GstImagerPlugin.get_gst_decoder()
+        self.decoder = []
         self.videoflip = None
         self.videocrop = None
         self.videocrop_linked = False
@@ -232,6 +234,9 @@ class GstImagerPipeline:
         self.prepareSource()
         self.player.add(self.source)
         self.raw_element = self.source
+        self.decoder = self.imager_aplugin.get_gst_decoder()
+        for element in self.decoder:
+            self.link_next_raw_element(element)
         """
         observation:
         -adding caps negotation on v4l2src fixed lots of issues (although roi still not working)
@@ -462,16 +467,25 @@ class GstImagerPipeline:
         """
         Pipeline must be stopped (NULL)
         New source picks up source_properties (ex: toupcamsrc esize)
+        and the decoder for the selected encoding (ex: MJPEG)
         """
-        self.source.unlink(self.raw_capsfilter)
-        self.player.remove(self.source)
+        # Removing unlinks
+        for element in [self.source] + self.decoder:
+            self.player.remove(element)
         self.source = None
+        self.decoder = []
 
         # Allocate a new source
         self.prepareSource()
-        self.player.add(self.source)
+        self.decoder = self.imager_aplugin.get_gst_decoder()
+        chain = [self.source] + self.decoder
+        for element in chain:
+            self.player.add(element)
+        for src, dst in zip(chain, chain[1:]):
+            if not src.link(dst):
+                raise RuntimeError(f"Couldn't link {src.name} => {dst.name}")
         # Now insert it back into the pipeline
-        if not self.source.link(self.raw_capsfilter):
+        if not chain[-1].link(self.raw_capsfilter):
             raise RuntimeError("Couldn't set capabilities on the source")
 
     """
@@ -534,6 +548,7 @@ class GstImagerPipeline:
         Apply a new camera resolution and / or the current crop (crop_tblr())
         to the running pipeline
         resolution: {"width", "height", "esize"} (see ResolutionSelector), None => keep
+            Optional "encoding": v4l2 stream encoding to request (see EncodingSelector)
 
         Returns True if anything changed
         Raises GeometryBusy if a scan, snapshot, recording or autofocus is active
@@ -557,7 +572,9 @@ class GstImagerPipeline:
             old_esize = imagerj.get("source_properties", {}).get("esize")
             new_source = new_wh != old_raw_wh or (
                 resolution.get("esize") is not None
-                and resolution["esize"] != old_esize)
+                and resolution["esize"] != old_esize) or (
+                    resolution.get("encoding") is not None and
+                    resolution["encoding"] != imagerj.get("v4l2_encoding"))
         if new_source:
             self.apply_resolution(resolution)
         try:
@@ -591,7 +608,7 @@ class GstImagerPipeline:
 
     def apply_resolution(self, resolution):
         """
-        Update the imager config (width / height / esize) for the next source start
+        Update the imager config (width / height / esize / encoding) for the next source start
         """
         selector = self.imager_aplugin.resolution_selector()
         if selector is not None:

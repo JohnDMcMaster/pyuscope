@@ -478,6 +478,7 @@ class MainWindow(AMainWindow):
         videoMenu.addAction(self.enableRtspServer)
         self.enableRtspServer.triggered.connect(self.enableRtspServerTriggered)
         self.createCaptureFormatMenu(videoMenu)
+        self.createCameraStreamMenu(videoMenu)
 
         motionMenu = menuBar.addMenu("Motion")
         self.motionMenu = motionMenu
@@ -576,6 +577,66 @@ class MainWindow(AMainWindow):
         except (ValueError, RuntimeError) as e:
             self.ac.log(f"Failed to restore default capture format: {e}")
         self.captureFormatChanged(self.ac.imager.get_capture_format())
+
+    def createCameraStreamMenu(self, videoMenu):
+        """
+        Video => Camera stream
+        Uncompressed (YUYV) or MJPEG for v4l2 cameras that offer both
+        Overrides microscope.j5 imager.v4l2_encoding and persists per microscope S/N
+        """
+        from uscope.imager.plugins.gst_v4l2src import encoding
+
+        self.cameraStreamMenu = None
+        self.cameraStreamActions = {}
+        selector = self.ac.encoding_selector()
+        if selector is None or not selector.can_select():
+            return
+
+        self.cameraStreamMenu = videoMenu.addMenu("Camera stream")
+        self.cameraStreamMenu.setToolTipsVisible(True)
+        group = QActionGroup(self)
+        group.setExclusive(True)
+        for enc in encoding.ENCODINGS:
+            action = QAction(encoding.label(enc), self, checkable=True)
+            action.setData(enc)
+            group.addAction(action)
+            self.cameraStreamMenu.addAction(action)
+            self.cameraStreamActions[enc] = action
+        group.triggered.connect(
+            lambda action: self.setCameraStream(action.data()))
+        self.cameraStreamMenu.addSeparator()
+        default = QAction("Use microscope default", self)
+        default.setToolTip(
+            "microscope.j5 imager.v4l2_encoding, else uncompressed if offered")
+        self.cameraStreamMenu.addAction(default)
+        default.triggered.connect(lambda: self.setCameraStream(None))
+        self.ac.imageGeometryChanged.connect(self.cameraStreamChanged)
+        self.cameraStreamChanged()
+
+    def cameraStreamChanged(self):
+        """
+        Reflect the stream in use. Encodings the camera doesn't offer at the
+        current resolution are disabled
+        """
+        if not self.cameraStreamMenu:
+            return
+        selector = self.ac.encoding_selector()
+        active = selector.active()
+        available = selector.available()
+        raw_w, raw_h = self.ac.usc.imager.raw_wh()
+        for enc, action in self.cameraStreamActions.items():
+            action.setChecked(enc == active)
+            action.setEnabled(enc in available)
+            action.setToolTip("" if enc in available else
+                              "Not offered at %u x %u" % (raw_w, raw_h))
+
+    def setCameraStream(self, enc):
+        try:
+            self.ac.set_camera_encoding(enc)
+        except Exception as e:
+            self.ac.log(f"Failed to set camera stream: {e}")
+        # Also snaps back on failure
+        self.cameraStreamChanged()
 
     def zoom_plus(self):
         self.ac.vidpip.zoomable_plus()

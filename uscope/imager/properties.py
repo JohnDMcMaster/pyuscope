@@ -702,7 +702,9 @@ class V4L2ImagerProperties(ImagerProperties):
 
     def setup(self):
         from uscope import v4l2_util
-        self.control_rw = v4l2_util.get_control_rw(self.fd())
+        self.control_rw = v4l2_util.get_control_rw(
+            self.fd(),
+            dev_name=self.session.vidpip.source.get_property("device"))
         self.all_controls = set(self.control_rw.ctrls())
         self.all_controls.update(set(self.virtual_properties.keys()))
         super().setup()

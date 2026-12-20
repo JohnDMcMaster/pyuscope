@@ -40,6 +40,13 @@ class ImagerPlugin:
         """
         return None
 
+    def encoding_selector(self):
+        """
+        Return an EncodingSelector (see gst_v4l2src) if the source can switch
+        between uncompressed and compressed (MJPEG) streams, otherwise None
+        """
+        return None
+
     def get_widget(self):
         """
         Argus video widget class
@@ -65,6 +72,14 @@ class GstImagerPlugin(ImagerPlugin):
         return gstreamer Element instance for this with name assined to this object instance
         '''
         assert 0, "Required"
+
+    def get_gst_decoder(self):
+        '''
+        Elements (in link order) converting the source output to video/x-raw
+        ex: jpegdec for MJPEG cameras
+        Called each time the source is created. Empty if the source outputs video/x-raw
+        '''
+        return []
 
     def camera_present(self, source):
         """

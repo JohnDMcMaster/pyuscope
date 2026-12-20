@@ -247,10 +247,10 @@ dev_name_cache_hack = None
 
 
 class V4L2ControlRWNew:
-    def __init__(self, fd):
+    def __init__(self, fd, dev_name=None):
         assert fd is not None
         self.fd = fd
-        self.dev_name = dev_name_cache_hack
+        self.dev_name = dev_name or dev_name_cache_hack
         print("Opening", self.dev_name)
         self.dev = pyrav4l2.Device(self.dev_name)
 
@@ -322,8 +322,11 @@ def get_control_rw_class():
     return V4L2ControlRWNew
 
 
-def get_control_rw(fd):
-    return get_control_rw_class()(fd)
+def get_control_rw(fd, dev_name=None):
+    """
+    dev_name: /dev/video* the fd belongs to
+    """
+    return get_control_rw_class()(fd, dev_name=dev_name)
 
 
 def find_device(name):

@@ -55,9 +55,43 @@ class SessionGeometry:
         if persist:
             self.camera_resolution_saved()
 
+    def encoding_selector(self):
+        """
+        EncodingSelector if the camera can switch uncompressed / MJPEG, else None
+        """
+        if self.vidpip is None:
+            return None
+        return self.vidpip.imager_aplugin.encoding_selector()
+
+    def set_camera_encoding(self, encoding, persist=True):
+        """
+        encoding: "raw", "mjpeg" or None for the default (microscope.j5 or auto)
+        Applied immediately: the camera is restarted if the stream changes
+        """
+        selector = self.encoding_selector()
+        if selector is None:
+            raise ValueError("Camera source %s can't select stream encoding" %
+                             (self.usc.imager.source(), ))
+        if not selector.can_select():
+            raise ValueError(selector.unavailable_reason())
+
+        def apply(requested):
+            raw_w, raw_h = self.usc.imager.raw_wh()
+            self.reconfigure_geometry(resolution={
+                "esize": None,
+                "width": raw_w,
+                "height": raw_h,
+                "encoding": requested,
+            })
+
+        selector.set_override(encoding, apply=apply)
+        if persist:
+            self.camera_resolution_saved()
+
     def camera_resolution_saved(self):
         """
-        Hook: persist the resolution selection (see ResolutionSelector.cache_sn_save())
+        Hook: persist the resolution / encoding selection
+        (see ResolutionSelector.cache_sn_save(), EncodingSelector.cache_sn_save())
         """
         pass
 
