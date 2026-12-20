@@ -16,7 +16,16 @@ Inputs default to the script's input_config() defaults
 show_image() output is saved under --image-dir
 """
 
-from uscope.session import HeadlessSession
+# Before any uscope import: matplotlib's font module (ft2font) crashes if it
+# loads after the system libfreetype that the GStreamer / cairo imports bring in
+# (calibrations plot from the script thread)
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.figure  # noqa: E402,F401
+import matplotlib.pyplot  # noqa: E402,F401
+
+from uscope.session import HeadlessSession  # noqa: E402
 from uscope.scripting import (ScriptRunner, HeadlessScriptHost,
                               input_defaults, input_set, input_find_button,
                               input_buttons)
