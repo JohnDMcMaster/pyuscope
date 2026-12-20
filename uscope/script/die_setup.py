@@ -439,6 +439,12 @@ class Plugin(ScriptingPlugin):
         pconfig = microscope_to_planner_config(self.session.microscope,
                                                objective=objective,
                                                corners=corners)
+        # Post processing (ex: quick pano) reads the objective from here
+        pconfig["app"] = {
+            "app": "die_setup",
+            "objective": objective,
+            "microscope": self.session.microscope.name,
+        }
         if stack and self.has_z:
             params = AutoStacker(self.session.microscope).calc_die_parameters(
                 objective, stack[0], stack[1])

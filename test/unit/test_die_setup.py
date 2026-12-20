@@ -4,6 +4,7 @@ Dry run of uscope/script/die_setup.py against a headless mock microscope
 whose camera renders a synthetic die at the stage position
 """
 
+import json
 import os
 import shutil
 import tempfile
@@ -349,6 +350,10 @@ class TestDieSetup(unittest.TestCase):
             log = f.read()
         # Focus stacking on by default
         self.assertIn("XY3P", log)
+        with open(os.path.join(out_dir, "uscan.json")) as f:
+            uscan = json.load(f)
+        self.assertGreater(
+            uscan["pconfig"]["app"]["objective"]["um_per_pixel"], 0)
 
 
 if __name__ == "__main__":
