@@ -173,9 +173,11 @@ class Plugin(ScriptingPlugin):
             self.log("ERROR: border must be >= 0 and step 0 to 0.75")
             self.fail("Bad input")
 
+        # (x, y, z) after each autofocus: corner autofocus starts at the nearest
+        self.focus_points = []
         if self.has_z and vals["autofocus_start"] == "Yes":
             self.log("Autofocusing start position")
-            self.autofocus()
+            self.autofocus_here()
 
         # Edges are classified with the model trained on the first view
         # so exposure must not change during the search
@@ -247,11 +249,17 @@ class Plugin(ScriptingPlugin):
         if self.has_z:
             z = start["z"]
             for name in ("ul", "ll", "lr"):
-                self.move_absolute(positions[name])
+                pos = dict(positions[name])
+                seed = self.nearest_focus(pos)
+                if seed is not None:
+                    pos["z"] = seed
+                self.move_absolute(pos)
                 if vals["autofocus_corners"] == "Yes":
                     self.log(f"Autofocusing {name}")
-                    self.autofocus()
+                    self.autofocus_here()
                     z = self.position()["z"]
+                elif seed is not None:
+                    z = seed
                 positions[name]["z"] = z
 
         for name in ("ll", "ul", "lr"):
@@ -284,7 +292,7 @@ class Plugin(ScriptingPlugin):
         self.move_absolute({"x": float(center[0]), "y": float(center[1])})
         self.views += 1
         if self.refocus_views > 0 and self.views % self.refocus_views == 0:
-            self.autofocus()
+            self.autofocus_here()
         im = self.image()
         obs = Observation(im,
                           center,
@@ -294,6 +302,21 @@ class Plugin(ScriptingPlugin):
                  (self.views, center[0], center[1], obs.die_fraction()))
         self.save_view(im, obs, "view_%02u" % self.views)
         return obs
+
+    def autofocus_here(self):
+        self.autofocus()
+        pos = self.position()
+        self.focus_points.append((pos["x"], pos["y"], pos["z"]))
+
+    def nearest_focus(self, pos):
+        """
+        Z of the autofocus closest to pos or None
+        """
+        if not self.focus_points:
+            return None
+        return min(self.focus_points,
+                   key=lambda p: (p[0] - pos["x"])**2 +
+                   (p[1] - pos["y"])**2)[2]
 
     def save_view(self, im, obs, name):
         """

@@ -128,8 +128,10 @@ class TestDieSetup(unittest.TestCase):
             }, block=True)
         return die
 
-    def run_script(self, overrides={}, timeout=300):
+    def run_script(self, overrides={}, timeout=300, patch=None):
         plugin = self.runner.load(SCRIPT)
+        if patch:
+            patch(plugin)
         input_ = input_defaults(plugin.input_config())
         # Autofocus on a flat synthetic image is slow and meaningless
         input_.update({
@@ -211,6 +213,46 @@ class TestDieSetup(unittest.TestCase):
         files = os.listdir(plugin.debug_dir)
         for fn in ("start.jpg", "view_01.jpg", "corners.json", "log.txt"):
             self.assertIn(fn, files)
+
+    def test_corner_focus_seeded(self):
+        """
+        Tilted die and an autofocus with limited range: each corner autofocus
+        must start from the Z of the nearest edge walk autofocus
+        """
+        self.session.planner_xy3p_corners = None
+        die = self.setup_die(ll=(20.0, 30.0), width=2.0, height=1.5)
+        start = self.session.motion_thread.get_pos_cache()
+
+        def focus_z(x, y):
+            return start["z"] + 0.1 * (y - 30.0)
+
+        def patch(plugin):
+            def autofocus():
+                pos = plugin.position()
+                z = focus_z(pos["x"], pos["y"])
+                # Can't find focus further than this
+                if abs(pos["z"] - z) < 0.06:
+                    plugin.move_absolute({"z": z})
+
+            plugin.autofocus = autofocus
+
+        plugin = self.run_script(
+            {
+                "after": "Set corners only",
+                "exposure": "Keep current",
+                "autofocus_start": "Yes",
+                "autofocus_corners": "Yes",
+                "refocus_views": 1,
+            },
+            patch=patch)
+        self.assertTrue(plugin.succeeded(), "\n".join(self.logs))
+        self.check_corners(die)
+        got = self.session.planner_xy3p_corners
+        for name in ("ll", "lr", "ul"):
+            self.assertAlmostEqual(got[name]["z"],
+                                   focus_z(got[name]["x"], got[name]["y"]),
+                                   delta=0.002,
+                                   msg=name)
 
     def test_bad_start_view(self):
         """
