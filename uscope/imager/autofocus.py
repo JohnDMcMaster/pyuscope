@@ -108,6 +108,7 @@ class Autofocus:
         target_pos, fni = choose_best_image(gen_images())
         self.log("autofocus: set %0.6f at %u / %u" %
                  (target_pos, fni + 1, steps))
+        self.last_at_end = fni in (0, steps - 1)
         se.poll()
         if self.poll:
             self.poll()
@@ -141,7 +142,11 @@ class Autofocus:
             "step_pm": 3,
         }
 
-    def coarse(self, objective_config):
+    def coarse(self, objective_config, max_extend=2):
+        """
+        max_extend: coarse passes to add, centered on the best position,
+            while the best image is at the end of the range
+        """
         with StopEvent(self.microscope) as se:
             # MVP intended for 20x
             # 2 um is standard focus step size
@@ -151,6 +156,16 @@ class Autofocus:
                                             step_size=parameters["step_size"],
                                             step_pm=parameters["step_pm"],
                                             move_target=False)
+            for _ in range(max_extend):
+                if not self.last_at_end:
+                    break
+                self.log("autofocus: best at the end of the range, extending")
+                coarse_z = self.auto_focus_pass(
+                    se,
+                    step_size=parameters["step_size"],
+                    step_pm=parameters["step_pm"],
+                    move_target=False,
+                    start_pos=coarse_z)
             self.log("autofocus: fine")
             parameters = self.fine_parameters(objective_config)
             self.auto_focus_pass(se,
