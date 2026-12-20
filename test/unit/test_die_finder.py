@@ -38,8 +38,14 @@ class SyntheticDie:
                  die_level=0.65,
                  bg_level=0.3,
                  noise=0.05,
+                 blobs=(),
                  seed=0):
+        """
+        blobs: ((x, y), radius) stage mm discs that look like substrate
+            (ex: glue covering a die edge)
+        """
         self.ll = np.array(ll, dtype=np.float64)
+        self.blobs = blobs
         a = math.radians(rotation)
         self.u = np.array((math.cos(a), math.sin(a))) * width
         b = a + math.radians(90.0 - skew)
@@ -77,6 +83,8 @@ class SyntheticDie:
         s = inv[0, 0] * dx + inv[0, 1] * dy
         t = inv[1, 0] * dx + inv[1, 1] * dy
         inside = (s >= 0) & (s <= 1) & (t >= 0) & (t <= 1)
+        for (bx, by), r in self.blobs:
+            inside &= (X - bx)**2 + (Y - by)**2 > r * r
         # Die: metal lines on a 40 um pitch + dark pads near the edge
         lines = ((np.floor(X / 0.04) + np.floor(Y / 0.04)) % 2) * 0.2
         die = self.die_level + lines - 0.1
@@ -174,6 +182,11 @@ class TestGeometry(unittest.TestCase):
         for k in ("ll", "lr", "ul"):
             np.testing.assert_allclose(planner[k], corners[k], atol=1e-12)
 
+    def test_ur_outside(self):
+        corners = {"ll": (0.0, 0.0), "lr": (4.0, 0.0), "ul": (0.0, 3.0)}
+        np.testing.assert_allclose(
+            die_finder.ur_outside(corners, (4.1, 2.8)), (0.1, -0.2))
+
     def test_die_summary(self):
         s = die_finder.die_summary({
             "ll": (0, 0),
@@ -254,6 +267,24 @@ class TestSynthetic(unittest.TestCase):
         Die smaller than the view: everything is visible from the start
         """
         self.run_find_die(SyntheticDie(width=0.5, height=0.4))
+
+    def test_find_die_edge_covered(self):
+        """
+        Blob covering more than a view of the left edge: walk through it
+        """
+        die = SyntheticDie(height=3.0,
+                           rotation=2.0,
+                           blobs=(((10.0 - 0.05, 21.5), 0.4), ))
+        self.run_find_die(die)
+
+    def test_find_die_edge_covered_too_long(self):
+        die = SyntheticDie(height=4.0, blobs=(((10.0 - 0.3, 22.0), 1.6), ))
+        start, obs = die.start_observation()
+        with self.assertRaises(DieFindError):
+            find_die(die.observer(obs.classifier),
+                     start,
+                     die.view_wh(),
+                     max_size=10.0)
 
     def test_find_die_corner_near_frame(self):
         """

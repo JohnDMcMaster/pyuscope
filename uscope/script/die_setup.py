@@ -27,6 +27,7 @@ from uscope.imagep.die_finder import (
     find_die,
     predict_ur,
     scan_corners,
+    ur_outside,
     xy3p_corners,
 )
 from uscope.imager.autofocus import AutoStacker
@@ -221,10 +222,10 @@ class Plugin(ScriptingPlugin):
             "Die: %0.3f x %0.3f mm, rotation %0.2f deg, skew %0.2f deg" %
             (summary["width"], summary["height"], summary["rotation"],
              summary["skew"]))
-        if vals["check_ur"] == "Yes":
-            self.check_ur(corners, view_wh)
-
         border = (vals["border"] * view_wh[0], vals["border"] * view_wh[1])
+        if vals["check_ur"] == "Yes":
+            self.check_ur(corners, view_wh, border)
+
         xy3p = xy3p_corners(corners, view_wh, border)
         scan = scan_corners(corners, border)
         positions = {k: {"x": float(v[0]), "y": float(v[1])}
@@ -309,9 +310,10 @@ class Plugin(ScriptingPlugin):
         pair = pair.resize((pair.width // 2, pair.height // 2))
         pair.save(os.path.join(self.debug_dir, name + ".jpg"), quality=85)
 
-    def check_ur(self, corners, view_wh):
+    def check_ur(self, corners, view_wh, border):
         """
         XY3P assumes a parallelogram. Verify the fourth corner
+        is inside the scan: past the predicted corner by less than the border
         """
         ur = predict_ur(corners)
         self.log("Checking upper right corner near %0.4f, %0.4f" %
@@ -323,10 +325,12 @@ class Plugin(ScriptingPlugin):
         err = ((found[0] - ur[0])**2 + (found[1] - ur[1])**2)**0.5
         self.log("  off by %0.4f mm (%0.1f%% of view)" %
                  (err, 100.0 * err / view_wh[0]))
-        if err > 0.1 * view_wh[0]:
+        outside = ur_outside(corners, found)
+        if outside[0] > border[0] or outside[1] > border[1]:
             self.log(
-                "WARNING: die isn't a parallelogram. Scan may cut off the upper right"
-            )
+                "WARNING: upper right corner %0.4f, %0.4f mm past the predicted corner"
+                " (border %0.4f, %0.4f). Scan may cut off the upper right" %
+                (outside[0], outside[1], border[0], border[1]))
 
     def wait_auto_exposure(self, timeout=15.0, tolerance=0.03, samples=3):
         """

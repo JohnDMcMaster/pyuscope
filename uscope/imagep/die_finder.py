@@ -624,6 +624,9 @@ def walk_to_corner(observe,
                    max_distance,
                    max_turn=20.0,
                    max_off=0.1,
+                   max_jump=0.1,
+                   max_coast=4,
+                   max_skew=10.0,
                    log=None):
     """
     Follow the die edge_side edge from start (a stage point on the edge)
@@ -631,6 +634,11 @@ def walk_to_corner(observe,
     observe(center) => Observation
     step: mm per view
     max_off: ignore corners further than this fraction of the view from the walked edge
+    max_jump: ignore edges further than this fraction of the view from the walked edge
+    max_coast: views to continue on the last heading while the edge isn't
+        found (ex: glue / debris covering the edge)
+    max_skew: ignore corners whose other edge is further than this (degrees)
+        from perpendicular to the walked edge
     Returns the corner stage position, measured from a view centered on it
     """
     walk_dir0 = np.asarray(walk_dir, dtype=np.float64)
@@ -638,16 +646,30 @@ def walk_to_corner(observe,
     d = walk_dir0
     pos = np.asarray(start, dtype=np.float64)
     traveled = 0.0
+    coasting = 0
+    # Stage points on the walked edge
+    history = [pos]
     while traveled <= max_distance:
         center = pos + step * d
         obs = observe(center)
+        normal = np.array((-d[1], d[0]))
         c = obs.corner(corner)
         if c is not None:
-            off = abs(np.dot(c - pos, np.array((-d[1], d[0]))))
+            off = abs(np.dot(c - pos, normal))
             if off > max_off * min(obs.view.view_wh()):
                 log and log(
                     "  ignoring %s corner near %0.4f, %0.4f: %0.3f mm off the %s edge"
                     % (corner, c[0], c[1], off, edge_side))
+                c = None
+        if c is not None:
+            (other, ) = set(CORNER_SIDES[corner]) - {edge_side}
+            oe = obs.edge(other)
+            skew = 90.0 if oe is None else math.degrees(
+                math.asin(min(1.0, abs(np.dot(oe[1], d)))))
+            if skew > max_skew:
+                log and log(
+                    "  ignoring %s corner near %0.4f, %0.4f: %s edge %0.1f deg off perpendicular"
+                    % (corner, c[0], c[1], other, skew))
                 c = None
         if c is not None:
             log and log("  %s corner in view near %0.4f, %0.4f" %
@@ -659,11 +681,30 @@ def walk_to_corner(observe,
                 return c
             return refined
         edge = obs.edge(edge_side)
+        if edge is not None:
+            off = abs(np.dot(edge[0] - pos, normal))
+            if off > max_jump * min(obs.view.view_wh()):
+                log and log("  ignoring %s edge %0.3f mm off the walked edge" %
+                            (edge_side, off))
+                edge = None
         if edge is None:
-            raise DieFindError(
-                "Lost the die %s edge near %0.4f, %0.4f (die fraction %0.2f)" %
-                (edge_side, center[0], center[1], obs.die_fraction()))
+            coasting += 1
+            if coasting > max_coast:
+                raise DieFindError(
+                    "Lost the die %s edge near %0.4f, %0.4f (die fraction %0.2f)"
+                    % (edge_side, center[0], center[1], obs.die_fraction()))
+            log and log("  %s edge not found, continuing on the last heading" %
+                        edge_side)
+            pos = center
+            traveled += step
+            continue
+        coasting = 0
         p, ed = edge
+        history.append(p)
+        # Die edges are straight: once there is enough of it, steer by a
+        # fit of the whole walked edge rather than one view's fit
+        if len(history) >= 3:
+            p, ed = _tls(np.array(history))
         ed = _orient(ed, walk_dir0)
         # Don't let a bad fit steer far off the original heading
         if math.degrees(math.acos(min(1.0, np.dot(ed, walk_dir0)))) <= max_turn:
@@ -752,6 +793,19 @@ def die_summary(corners):
 def predict_ur(corners):
     return np.asarray(corners["lr"]) + np.asarray(
         corners["ul"]) - np.asarray(corners["ll"])
+
+
+def ur_outside(corners, found):
+    """
+    How far (mm) a found ur corner is past predict_ur(), along the die
+    bottom (u) and left (v) edge directions. Negative: inside
+    """
+    ll, lr, ul = (np.asarray(corners[k], dtype=np.float64)
+                  for k in ("ll", "lr", "ul"))
+    u = (lr - ll) / np.linalg.norm(lr - ll)
+    v = (ul - ll) / np.linalg.norm(ul - ll)
+    delta = np.asarray(found, dtype=np.float64) - predict_ur(corners)
+    return float(np.dot(delta, u)), float(np.dot(delta, v))
 
 
 def scan_corners(corners, border):
