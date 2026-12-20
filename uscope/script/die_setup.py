@@ -6,7 +6,8 @@ in the upper right part of the image and substrate in the lower left
 The script then:
 -Walks the die bottom and left edges to find the lower right and upper left corners
 -Adds a border around the die (default 20% of the view)
--Samples auto exposure around the die and locks the median
+-Samples exposure around the die and locks the median: camera auto exposure
+ then metered so the die highlights are at METER_TARGET
 -Autofocuses each XY3P corner
 -Fills in the XY3P corners and optionally starts the scan
 
@@ -48,6 +49,9 @@ STACK_MODES = {
     "Die double distance": (2, 2),
     "Die double steps": (1, 2),
 }
+
+# Exposure sampling puts the highlights (see highlight_level()) here
+METER_TARGET = 0.8
 
 AFTER_SET = "Set corners only"
 AFTER_ASK = "Set corners, ask to start scan"
@@ -393,8 +397,14 @@ class Plugin(ScriptingPlugin):
         try:
             for pos in points:
                 self.move_absolute(pos)
-                exposure = self.wait_auto_exposure()
-                self.log("  %s: %s" % (self.position_format(pos), exposure))
+                ae = self.wait_auto_exposure()
+                # Camera auto exposure targets vary (ex: HY-800B UVC: highlights
+                # at half scale). Use it as a starting point and meter the
+                # highlights to METER_TARGET assuming a linear response
+                bright = highlight_level(self.image())
+                exposure = ae * METER_TARGET / max(bright, 0.01)
+                self.log("  %s: auto exposure %s, highlights %0.2f => %0.1f" %
+                         (self.position_format(pos), ae, bright, exposure))
                 exposures.append(exposure)
         finally:
             self.imager_set_auto_exposure(False)
@@ -402,7 +412,8 @@ class Plugin(ScriptingPlugin):
             exposure = min(exposures)
         else:
             exposure = statistics.median(exposures)
-        self.log("Locking exposure at %s (range %s to %s)" %
+        exposure = max(1, int(round(exposure)))
+        self.log("Locking exposure at %s (range %0.1f to %0.1f)" %
                  (exposure, min(exposures), max(exposures)))
         self.imager_set_exposure(exposure)
 
@@ -449,6 +460,14 @@ class Plugin(ScriptingPlugin):
         self.log("Scan result: %s" % (ret.get("result"), ))
         if ret.get("result") != "ok":
             self.fail("Scan failed")
+
+
+def highlight_level(im, percentile=99.0):
+    """
+    Brightness (0 to 1) of the brightest pixels, ignoring specular glints
+    """
+    a = np.asarray(im.convert("L").reduce(4), dtype=np.float64) / 255.0
+    return float(np.percentile(a, percentile))
 
 
 def positions_xy(positions):

@@ -24,6 +24,7 @@ from uscope.imager.properties import MockImagerProperties
 from uscope.scripting import (HeadlessScriptHost, ScriptRunner,
                               input_defaults)
 from uscope.session import HeadlessSession
+from uscope.script.die_setup import METER_TARGET, highlight_level
 
 from test_die_finder import SyntheticDie
 from test_die_finder_real import RealDie
@@ -47,6 +48,9 @@ class DieImager(MockImager):
         self.die = None
         self.exposure = 1000
         self.auto_exposure = False
+        # None: images don't depend on exposure
+        # Else: brightness scale at the auto exposure value, linear in exposure
+        self.response = None
 
     def ideal_exposure(self, pos):
         return int(1000 + 100 * pos["x"])
@@ -59,6 +63,9 @@ class DieImager(MockImager):
         if self.auto_exposure:
             self.exposure = self.ideal_exposure(pos)
         im = self.die.render((pos["x"], pos["y"]))
+        if self.response is not None:
+            scale = self.response * self.exposure / self.ideal_exposure(pos)
+            im = np.clip(im * scale, 0, 255).astype(np.uint8)
         return CapturedImage(image=Image.fromarray(im))
 
     def _set_properties(self, vals):
@@ -213,6 +220,28 @@ class TestDieSetup(unittest.TestCase):
         files = os.listdir(plugin.debug_dir)
         for fn in ("start.jpg", "view_01.jpg", "corners.json", "log.txt"):
             self.assertIn(fn, files)
+
+    def test_exposure_metered(self):
+        """
+        Camera auto exposure leaves the highlights at a quarter of full scale:
+        the locked exposure brings them up to METER_TARGET
+        """
+        self.session.planner_xy3p_corners = None
+        die = self.setup_die(ll=(20.0, 30.0), width=1.2, height=1.0)
+        start = self.session.motion_thread.get_pos_cache()
+        # Classifier trains at the starting exposure
+        self.imager.exposure = self.imager.ideal_exposure(start)
+        self.imager.response = 0.25 / highlight_level(
+            Image.fromarray(die.render((start["x"], start["y"]))))
+        try:
+            plugin = self.run_script({"after": "Set corners only"})
+            self.assertTrue(plugin.succeeded(), "\n".join(self.logs))
+            im = self.imager.get().image
+            self.assertAlmostEqual(highlight_level(im),
+                                   METER_TARGET,
+                                   delta=0.08)
+        finally:
+            self.imager.response = None
 
     def test_corner_focus_seeded(self):
         """
