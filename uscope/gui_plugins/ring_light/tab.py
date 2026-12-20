@@ -4,8 +4,11 @@ Ring light tab (see __init__.py)
 Lighting: all on, an arc of LEDs at a position, or all off (set exposure on
 the Imager tab while watching the live view)
 Rotation capture: step the arc around the ring, one snapshot per position,
-then write <snapshot dir>/<date>_ring_rotate/ (full resolution frames,
-annotated animation frames) plus <date>_ring_rotate.gif / .mp4
+then write everything to <snapshot dir>/<date>_ring_rotate/:
+    frame_NN.jpg                full resolution frames
+    annotated/                  animation frames (ring diagram, angle)
+    <date>_ring_rotate.gif/.mp4
+    analysis/                   post processing maps (see analysis.py), optional
 The MP4 holds the sweep repeated "Loop video" times; the GIF loops forever
 Exposure is held for the whole run (auto exposure is turned off during the
 run and restored after) so brightness changes come from the lighting angle
@@ -39,6 +42,7 @@ from PyQt5.QtWidgets import (
 )
 
 from uscope.gui.scripting import QtScriptHost
+from .analysis import RotationAnalysis
 from uscope.gui.widgets import ArgusTab
 from uscope.scripting import ScriptJob
 from uscope.snapshot import snapshot_fn
@@ -146,20 +150,23 @@ class RotationJob(ScriptJob):
     """
     Background capture of one lighting angle sweep
     ring / lock: the tab's lmled VLR and the lock serializing access to it
+    out_dir: created, holds every output file
     """
-    def __init__(self, session, host, ring, lock, settings, stem):
+    def __init__(self, session, host, ring, lock, settings, out_dir):
         super().__init__(session, host=host)
         self.ring = ring
         self.lock = lock
         self.settings = settings
-        self.stem = stem
+        self.out_dir = out_dir
         self.files = []
         self._restore_auto_exposure = False
 
     def run_job(self):
         s = self.settings
         nleds = self.ring.NLEDS
-        out_dir = self.stem
+        out_dir = self.out_dir
+        stem = os.path.join(out_dir, os.path.basename(out_dir))
+        analysis = RotationAnalysis() if s["analyze"] else None
         anim_dir = os.path.join(out_dir, "annotated")
         os.makedirs(anim_dir)
         self.log("Writing to %s" % out_dir)
@@ -191,6 +198,11 @@ class RotationJob(ScriptJob):
                                cv2.COLOR_RGB2BGR)
             cv2.imwrite(os.path.join(out_dir, "frame_%02d.jpg" % i), bgr,
                         [cv2.IMWRITE_JPEG_QUALITY, 95])
+            if analysis is not None:
+                analysis.add(
+                    bgr,
+                    led_angle_image(center, nleds, s["led1_deg"],
+                                    s["clockwise"]))
             h, w = bgr.shape[:2]
             if s["anim_width"] and w > s["anim_width"]:
                 bgr = cv2.resize(bgr,
@@ -211,9 +223,14 @@ class RotationJob(ScriptJob):
             self.ring.set_all((0, 0, 0))
         self.host.progress(steps / (steps + 1), "Writing animation")
         self.files = write_animations(os.path.join(anim_dir, "%02d.jpg"),
-                                      frames, self.stem, s["fps"], s["gif"],
+                                      frames, stem, s["fps"], s["gif"],
                                       s["mp4"], self.log,
                                       loops=s["loops"])
+        if analysis is not None:
+            self.host.progress(steps / (steps + 1), "Post processing")
+            maps = analysis.write(os.path.join(out_dir, "analysis"))
+            self.log("Wrote %u maps to %s" %
+                     (len(maps), os.path.join(out_dir, "analysis")))
         for fn in self.files:
             self.log("Wrote %s" % fn)
         self.host.progress(1.0, "Done")
@@ -338,7 +355,8 @@ class RingLightTab(ArgusTab):
         self.led1_sb.setValue(0)
         self.led1_sb.setToolTip(
             "Where LED 1 lights the target from, degrees counterclockwise "
-            "from image right. Only used to draw the ring diagram")
+            "from image right. Orients the ring diagram and the post "
+            "processing direction maps")
         layout.addWidget(self.led1_sb, row, 1)
         self.cw_cb = QCheckBox("LED numbers run clockwise")
         layout.addWidget(self.cw_cb, row, 2, 1, 2)
@@ -401,6 +419,16 @@ class RingLightTab(ArgusTab):
             "The MP4 plays the captured sweep this many times. Frames are "
             "captured once. The GIF loops forever")
         layout.addWidget(self.loops_sb, row, 3)
+        row += 1
+
+        self.analyze_cb = QCheckBox(
+            "Post process (max / min / mean / range / slope direction / "
+            "linear features maps)")
+        self.analyze_cb.setChecked(True)
+        self.analyze_cb.setToolTip(
+            "Write lighting angle analysis maps to analysis/ in the run "
+            "directory. The LED 1 angle setting orients the direction maps")
+        layout.addWidget(self.analyze_cb, row, 0, 1, 4)
         row += 1
 
         self.start_pb = QPushButton("Capture rotation")
@@ -485,6 +513,7 @@ class RingLightTab(ArgusTab):
             "gif": self.gif_cb.isChecked(),
             "mp4": self.mp4_cb.isChecked(),
             "loops": self.loops_sb.value(),
+            "analyze": self.analyze_cb.isChecked(),
             "led1_deg": self.led1_sb.value(),
             "clockwise": self.cw_cb.isChecked(),
         }
@@ -553,7 +582,7 @@ class RingLightTab(ArgusTab):
             return
         snapshot_dir = self.ac.usc.app("argus").snapshot_dir()
         os.makedirs(snapshot_dir, exist_ok=True)
-        stem = snapshot_fn("ring_rotate", "", snapshot_dir)
+        out_dir = snapshot_fn("ring_rotate", "", snapshot_dir)
         self.log_te.clear()
         self.progress.setValue(0)
         self.job = RotationJob(self.ac,
@@ -561,7 +590,7 @@ class RingLightTab(ArgusTab):
                                ring=self.ring,
                                lock=self.lock,
                                settings=s,
-                               stem=stem)
+                               out_dir=out_dir)
         self._set_running(True)
         self.run_l.setText("Capturing %u positions" % s["steps"])
         self.job.start()
@@ -576,7 +605,7 @@ class RingLightTab(ArgusTab):
         self.stop_pb.setEnabled(running)
         for w in (self.color_cb, self.bright_sb, self.width_sb,
                   self.pos_slider, self.connect_pb, self.steps_cb,
-                  self.loops_sb) + tuple(self.mode_pbs.values()):
+                  self.loops_sb, self.analyze_cb) + tuple(self.mode_pbs.values()):
             w.setEnabled(not running)
 
     def _log(self, msg):
@@ -590,9 +619,8 @@ class RingLightTab(ArgusTab):
         job = self.job
         self._set_running(False)
         if job is not None and job.succeeded():
-            self.run_l.setText("Saved %s" % ", ".join(
-                os.path.basename(fn) for fn in job.files))
-            self.ac.log("Ring light rotation: %s" % ", ".join(job.files))
+            self.run_l.setText("Saved to %s" % job.out_dir)
+            self.ac.log("Ring light rotation: %s" % job.out_dir)
         else:
             msg = job.result_message if job is not None else None
             self.run_l.setText("Not completed: %s" % (msg or "failed"))
@@ -648,6 +676,7 @@ class RingLightTab(ArgusTab):
             ("gif", self.gif_cb.setChecked),
             ("mp4", self.mp4_cb.setChecked),
             ("loops", self.loops_sb.setValue),
+            ("analyze", self.analyze_cb.setChecked),
             ("led1_deg", self.led1_sb.setValue),
             ("clockwise", self.cw_cb.setChecked),
         ]
