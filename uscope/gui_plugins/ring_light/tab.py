@@ -1,11 +1,12 @@
 """
 Ring light tab (see __init__.py)
 
-Preview: light an arc of LEDs at a position (set exposure on the Imager tab
-while watching the live view)
+Lighting: all on, an arc of LEDs at a position, or all off (set exposure on
+the Imager tab while watching the live view)
 Rotation capture: step the arc around the ring, one snapshot per position,
 then write <snapshot dir>/<date>_ring_rotate/ (full resolution frames,
 annotated animation frames) plus <date>_ring_rotate.gif / .mp4
+The MP4 holds the sweep repeated "Loop video" times; the GIF loops forever
 Exposure is held for the whole run (auto exposure is turned off during the
 run and restored after) so brightness changes come from the lighting angle
 """
@@ -20,6 +21,7 @@ import cv2
 import numpy as np
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import (
+    QButtonGroup,
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
@@ -50,6 +52,8 @@ COLORS = {
     "blue": (0, 0, 255),
 }
 STEPS = (24, 12, 8, 6, 4)
+# Lighting modes
+OFF, ALL, ARC = "off", "all", "arc"
 # Status poll period in _poll_misc() ticks (200 ms)
 STATUS_TICKS = 15
 
@@ -92,10 +96,11 @@ def annotate(img, lit, nleds, led1_deg, clockwise, text):
                 (255, 255, 255), 1, cv2.LINE_AA)
 
 
-def write_animations(pattern, frames, stem, fps, gif, mp4, log):
+def write_animations(pattern, frames, stem, fps, gif, mp4, log, loops=1):
     """
     pattern: ffmpeg input pattern of the annotated frames
     frames: the same frames as BGR arrays (PIL GIF fallback without ffmpeg)
+    loops: times the sweep is repeated in the MP4 (the GIF loops forever)
     Returns the files written
     """
     ret = []
@@ -123,7 +128,8 @@ def write_animations(pattern, frames, stem, fps, gif, mp4, log):
         if ffmpeg:
             fn = stem + ".mp4"
             subprocess.run([
-                ffmpeg, "-y", "-loglevel", "error", "-stream_loop", "2",
+                ffmpeg, "-y", "-loglevel", "error", "-stream_loop",
+                str(max(1, loops) - 1),
                 "-framerate",
                 str(fps), "-i", pattern, "-vf",
                 "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-c:v", "libx264",
@@ -206,7 +212,8 @@ class RotationJob(ScriptJob):
         self.host.progress(steps / (steps + 1), "Writing animation")
         self.files = write_animations(os.path.join(anim_dir, "%02d.jpg"),
                                       frames, self.stem, s["fps"], s["gif"],
-                                      s["mp4"], self.log)
+                                      s["mp4"], self.log,
+                                      loops=s["loops"])
         for fn in self.files:
             self.log("Wrote %s" % fn)
         self.host.progress(1.0, "Done")
@@ -239,7 +246,7 @@ class RingLightTab(ArgusTab):
 
         layout = QVBoxLayout()
         intro = QLabel(
-            "Labsmore VLR-USB ring light. Use Preview to light an arc and set "
+            "Labsmore VLR-USB ring light. Light the ring (All on / Arc) and set "
             "the exposure on the Imager tab, then capture a rotation: one "
             "snapshot per arc position, saved with a GIF / MP4 to the "
             "snapshot directory.")
@@ -307,11 +314,22 @@ class RingLightTab(ArgusTab):
         layout.addWidget(self.pos_l, row, 3)
         row += 1
 
-        self.preview_cb = QCheckBox("Preview (light the arc now)")
-        layout.addWidget(self.preview_cb, row, 0, 1, 2)
-        self.off_pb = QPushButton("Ring off")
-        self.off_pb.clicked.connect(lambda: self.preview_cb.setChecked(False))
-        layout.addWidget(self.off_pb, row, 3)
+        self.mode_group = QButtonGroup(self)
+        self.mode_group.setExclusive(True)
+        self.mode_pbs = {}
+        for col, (mode, label, tip) in enumerate((
+            (ALL, "All on", "Every LED, color and brightness above"),
+            (ARC, "Arc", "Only the arc: width and position above"),
+            (OFF, "All off", "LEDs dark and LED power off"),
+        )):
+            pb = QPushButton(label)
+            pb.setCheckable(True)
+            pb.setToolTip(tip)
+            self.mode_group.addButton(pb)
+            self.mode_pbs[mode] = pb
+            layout.addWidget(pb, row, col + 1)
+        self.mode_pbs[OFF].setChecked(True)
+        self.mode_group.buttonClicked.connect(self._pattern_changed)
         row += 1
 
         layout.addWidget(QLabel("LED 1 in image at (deg)"), row, 0)
@@ -328,7 +346,6 @@ class RingLightTab(ArgusTab):
         self.color_cb.currentIndexChanged.connect(self._pattern_changed)
         for w in (self.bright_sb, self.width_sb, self.pos_slider):
             w.valueChanged.connect(self._pattern_changed)
-        self.preview_cb.toggled.connect(self._pattern_changed)
         self._update_pos_label()
         group.setLayout(layout)
         return group
@@ -376,6 +393,14 @@ class RingLightTab(ArgusTab):
         self.mp4_cb = QCheckBox("MP4")
         self.mp4_cb.setChecked(True)
         layout.addWidget(self.mp4_cb, row, 1)
+        layout.addWidget(QLabel("Loop video (times)"), row, 2)
+        self.loops_sb = QSpinBox()
+        self.loops_sb.setRange(1, 100)
+        self.loops_sb.setValue(3)
+        self.loops_sb.setToolTip(
+            "The MP4 plays the captured sweep this many times. Frames are "
+            "captured once. The GIF loops forever")
+        layout.addWidget(self.loops_sb, row, 3)
         row += 1
 
         self.start_pb = QPushButton("Capture rotation")
@@ -459,6 +484,7 @@ class RingLightTab(ArgusTab):
             "fps": self.fps_sb.value(),
             "gif": self.gif_cb.isChecked(),
             "mp4": self.mp4_cb.isChecked(),
+            "loops": self.loops_sb.value(),
             "led1_deg": self.led1_sb.value(),
             "clockwise": self.cw_cb.isChecked(),
         }
@@ -468,6 +494,16 @@ class RingLightTab(ArgusTab):
         self.pos_l.setText("LED %u (%.0f deg)" %
                            (self.pos_slider.value(),
                             (self.pos_slider.value() - 1) * 360.0 / n))
+
+    def mode(self):
+        for mode, pb in self.mode_pbs.items():
+            if pb.isChecked():
+                return mode
+        return OFF
+
+    def set_mode(self, mode):
+        self.mode_pbs[mode].setChecked(True)
+        self._pattern_changed()
 
     def _pattern_changed(self, *_args):
         self._update_pos_label()
@@ -480,15 +516,16 @@ class RingLightTab(ArgusTab):
         s = self.settings()
         n = self.ring.NLEDS
         try:
+            mode = self.mode()
             with self.lock:
-                if self.preview_cb.isChecked():
-                    self.ring.set_brightness(s["brightness"])
-                    self.ring.set_pixels(
-                        arc_pixels(n, arc(n, s["start"], s["width"]),
-                                   s["rgb"]))
-                    self.ring.enable()
-                else:
+                if mode == OFF:
                     self.ring.off()
+                else:
+                    lit = range(1, n + 1) if mode == ALL else arc(
+                        n, s["start"], s["width"])
+                    self.ring.set_brightness(s["brightness"])
+                    self.ring.set_pixels(arc_pixels(n, lit, s["rgb"]))
+                    self.ring.enable()
         except Exception as e:
             self.ac.log("Ring light: %s" % e)
         self._refresh_status()
@@ -538,8 +575,8 @@ class RingLightTab(ArgusTab):
         self.start_pb.setEnabled(not running)
         self.stop_pb.setEnabled(running)
         for w in (self.color_cb, self.bright_sb, self.width_sb,
-                  self.pos_slider, self.preview_cb, self.off_pb,
-                  self.connect_pb, self.steps_cb):
+                  self.pos_slider, self.connect_pb, self.steps_cb,
+                  self.loops_sb) + tuple(self.mode_pbs.values()):
             w.setEnabled(not running)
 
     def _log(self, msg):
@@ -559,7 +596,7 @@ class RingLightTab(ArgusTab):
         else:
             msg = job.result_message if job is not None else None
             self.run_l.setText("Not completed: %s" % (msg or "failed"))
-        # Back to the preview state
+        # Back to the lighting selected before the run
         self._apply_pattern()
 
     """
@@ -610,6 +647,7 @@ class RingLightTab(ArgusTab):
             ("fps", self.fps_sb.setValue),
             ("gif", self.gif_cb.setChecked),
             ("mp4", self.mp4_cb.setChecked),
+            ("loops", self.loops_sb.setValue),
             ("led1_deg", self.led1_sb.setValue),
             ("clockwise", self.cw_cb.setChecked),
         ]
