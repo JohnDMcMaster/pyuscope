@@ -444,7 +444,9 @@ def verify_corner(mask,
                   radius_frac=0.25,
                   max_outside=0.15,
                   min_inside=0.7,
-                  min_blocks=6):
+                  min_blocks=6,
+                  band_frac=0.5,
+                  max_band=0.25):
     """
     Check a corner candidate against the mask around it
     p: corner, lines: ((point, direction), ...) for CORNER_SIDES[corner], block units
@@ -452,6 +454,10 @@ def verify_corner(mask,
     side of both edges must be mostly die and the three outer regions mostly
     substrate. Ex: a bump hole at the frame border fits as a straight edge
     but has die beyond it
+    The band band_frac * radius wide just outside each edge must also be
+    mostly substrate all the way to the frame (at most max_band die)
+    Ex: debris on a die edge classified substrate is a notch whose inner
+    boundary looks like a short perpendicular edge
     Returns True / False, or None if an outer region isn't in the frame
     """
     rows, cols = mask.shape
@@ -482,8 +488,16 @@ def verify_corner(mask,
         frac[k] = flat[sel].mean()
     if frac.get("inside", 1.0) < min_inside:
         return False
-    return all(frac.get(k, 0.0) <= max_outside
-               for k in ("out1", "out2", "out12"))
+    if not all(
+            frac.get(k, 0.0) <= max_outside
+            for k in ("out1", "out2", "out12")):
+        return False
+    band = max(2.0 * m, band_frac * radius)
+    for sa, sb in ((s1, s2), (s2, s1)):
+        sel = (sa < -m) & (sa >= -band) & (sb > m)
+        if sel.sum() >= min_blocks and flat[sel].mean() > max_band:
+            return False
+    return True
 
 
 def find_corner(mask, corner, px_per_block=1.0, margin=0.05):

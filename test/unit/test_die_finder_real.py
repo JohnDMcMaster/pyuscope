@@ -286,6 +286,16 @@ class TestCornerVerification(unittest.TestCase):
         mask[:22, 34:] = False
         self.assertIsNone(find_corner(mask, "ul"))
 
+    def test_edge_debris_notch(self):
+        """
+        Walking up the left edge, debris on the edge classified substrate:
+        a notch into the die whose bottom looks like a short "top edge"
+        """
+        mask = np.zeros((48, 64), dtype=bool)
+        mask[:, 32:] = True
+        mask[2:24, 32:43] = False
+        self.assertIsNone(find_corner(mask, "ul"))
+
     def test_corner_at_frame_edge(self):
         """
         Outer regions not in the frame: unverifiable
