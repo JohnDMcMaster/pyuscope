@@ -125,6 +125,15 @@ class MotionWidget(AWidget):
         self.setLayout(outer_layout)
 
         self.show_advanced_movement(config.bc.dev_mode())
+        self.ac.scan.runningChanged.connect(self.scan_running_changed)
+
+    def scan_running_changed(self, running):
+        # Direct motion would fight the scan
+        widgets = [self.move_abs_le, self.move_rel_le, self.reference_moveto_pb]
+        if self.mdi_le is not None:
+            widgets.append(self.mdi_le)
+        for widget in widgets:
+            widget.setEnabled(not running)
 
     def show_advanced_movement(self, visible):
         for widget in self.advanced_movement_widgets:

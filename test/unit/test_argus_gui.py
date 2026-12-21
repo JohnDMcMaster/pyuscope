@@ -151,6 +151,12 @@ class TestArgusGui(unittest.TestCase):
         ac = self.mw.ac
         imaging = self.mw.snapshot_widget
         scan_widget = self.mw.panoramaTab.scan_widget
+        motion = self.mw.mainTab.motion_widget
+        # Direct motion controls are grayed out while scanning
+        motion_controls = [
+            self.mw.top_widget.autofocus_pb, motion.move_abs_le,
+            motion.move_rel_le, motion.reference_moveto_pb
+        ] + ([motion.mdi_le] if motion.mdi_le is not None else [])
         running = []
         ac.scan.runningChanged.connect(running.append)
         # Tiny scan: corners one FoV apart
@@ -175,6 +181,8 @@ class TestArgusGui(unittest.TestCase):
             self.assertEqual(running, [True])
             self.assertEqual(scan_widget.go_pause_pb.text(), "Pause")
             self.assertFalse(imaging.snapshot_pb.isEnabled())
+            for widget in motion_controls:
+                self.assertFalse(widget.isEnabled(), widget)
             deadline = time.time() + 60
             while ac.scan.is_running() or len(running) < 2:
                 self.assertLess(time.time(), deadline, "scan timed out")
@@ -186,6 +194,8 @@ class TestArgusGui(unittest.TestCase):
         self.assertEqual(running, [True, False])
         self.assertEqual(scan_widget.go_pause_pb.text(), "Scan")
         self.assertTrue(imaging.snapshot_pb.isEnabled())
+        for widget in motion_controls:
+            self.assertTrue(widget.isEnabled(), widget)
 
     def test_cache_roundtrip(self):
         """Snapshot and scan widgets share cachej["imaging"]"""

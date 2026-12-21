@@ -1441,6 +1441,10 @@ class TopWidget(AWidget):
         layout.addWidget(self.machine_status_pb)
 
         self.setLayout(layout)
+        self.ac.scan.runningChanged.connect(self.scan_running_changed)
+
+    def scan_running_changed(self, running):
+        self.autofocus_pb.setEnabled(not running)
 
     def _post_ui_init(self):
         # Motion widget buttons don't exist until its initUI()
