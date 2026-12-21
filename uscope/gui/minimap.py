@@ -8,7 +8,8 @@ from uscope.gui.widgets import ArgusTab
 from uscope.microscope import MicroscopeStop, StopEvent
 from uscope.minimap import MapCoords, MinimapStack, nice_mm_per_pix, DEFAULT_MAX_BYTES
 from uscope.minimap import explore_points, selection_to_centers, xy2p_roi, xy3p_roi
-from uscope.minimap import PositionTimeline, PushbroomRow, fit_latency, fuse_positions, frame_shifts, pushbroom_gray, pushbroom_resolution, pushbroom_rows, pushbroom_time
+from uscope.minimap import pushbroom_rows
+from uscope import pushbroom
 from uscope.threads import ShutdownPhase
 from uscope.scan_runner import ScanRunnerListener
 
@@ -20,8 +21,6 @@ import math
 import threading
 import time
 import traceback
-
-import numpy as np
 
 # Scene coordinates are stage um so that layers of any resolution line up
 SCENE_MM_PER_UNIT = 0.001
@@ -75,20 +74,6 @@ PUSHBROOM_SPEEDS = [
     ("Max", None),
 ]
 PUSHBROOM_SPEED_DEFAULT = "2 FoV/s"
-# Vibration from the move to the start of a row
-PUSHBROOM_TSETTLE = 0.2
-# Camera resolution switch (lip-vm2: 0.3 - 0.5 s measured)
-PUSHBROOM_TCAMERA = 0.5
-# Use a row's latency fit if frames dead reckon within this many fields of view
-PUSHBROOM_FIT_MAX_ERR = 0.05
-# Correlate / fit latency rounds per row
-PUSHBROOM_FIT_PASSES = 2
-# Narrower frames can't be correlated reliably: place by stage status
-PUSHBROOM_FIT_MIN_PIX = 32
-# Frame shifts further than this (fraction of width) from the stage's are
-# image correlation failures
-PUSHBROOM_MAX_RESIDUAL = 0.1
-
 
 class MinimapView(QGraphicsView):
     # Scene coordinates
@@ -785,52 +770,16 @@ class MinimapTab(ArgusTab):
 
     def pushbroom_velocity(self, fov_w):
         """Sweep velocity (mm / sec)"""
-        motion = self.ac.motion_thread.motion
-        # GRBL convention: mm / min
-        vmax = motion.get_max_velocities()["x"] / 60.0
-        fovs = PUSHBROOM_SPEEDS[self.speed_cb.currentIndex()][1]
-        if fovs is None:
-            return vmax
-        return min(fovs * fov_w, vmax)
-
-    def pushbroom_camera_wh(self, mm_per_pix):
-        """Resolution pushbroom would switch the camera to, or None"""
-        selector = self.ac.resolution_selector()
-        if selector is None or not selector.can_select():
-            return None
-        min_w = int(
-            math.ceil(self.ac.objective_config()["x_view"] / mm_per_pix))
-        return pushbroom_resolution([(r["width"], r["height"])
-                                     for r in selector.resolutions],
-                                    tuple(selector.selected_wh()),
-                                    self.ac.usc.imager.cropped_wh()[0], min_w)
-
-    def pushbroom_estimate(self, rows, velocity, camera):
-        """
-        Seconds: moves as the motion controller and backlash compensation
-        will run them, still frames, camera resolution switch
-        """
-        motion = self.ac.motion_thread.motion
-        pos = self.ac.motion_thread.get_pos_cache()
-        if not pos or "x" not in pos or "y" not in pos:
-            pos = {"x": rows[0]["start"], "y": rows[0]["y"]}
-        # Still frames at each end of a row (at the starting latency guess)
-        still = PUSHBROOM_TSETTLE + self.ac.usc.imager.frame_latency()
-        t = pushbroom_time(rows, pos, velocity, motion.estimate_move_time,
-                           2 * still)
-        if camera is not None:
-            t += 2 * PUSHBROOM_TCAMERA
-        return t
+        return pushbroom.sweep_velocity(
+            self.ac.motion_thread.motion, fov_w,
+            PUSHBROOM_SPEEDS[self.speed_cb.currentIndex()][1])
 
     def pushbroom_selected(self, x0, y0, x1, y1):
         if not self.explore_can_start():
             return
         fov_w, fov_h = self.fov_wh()
         velocity = self.pushbroom_velocity(fov_w)
-        # Sweep the way moves take up backlash so frames line up with still frames
-        # Compensated moves the other way overshoot at full speed
-        direction = self.ac.motion_thread.motion.backlash_compensation().get(
-            "x") or -1
+        direction = pushbroom.sweep_direction(self.ac.motion_thread.motion)
         rows = pushbroom_rows(x0, y0, x1, y1, fov_w, fov_h, EXPLORE_OVERLAP,
                               direction)
         for row in rows:
@@ -839,8 +788,11 @@ class MinimapTab(ArgusTab):
                                            (row["start"], row["y"]),
                                            (row["end"], row["y"])
                                        ])
-        t = self.pushbroom_estimate(
-            rows, velocity, self.pushbroom_camera_wh(self.mm_per_pix()))
+        mm_per_pix = self.mm_per_pix()
+        x_view = self.ac.objective_config()["x_view"]
+        t = pushbroom.estimate(
+            self.ac, rows, velocity,
+            pushbroom.camera_wh(self.ac, x_view, mm_per_pix))
         ret = QMessageBox.question(
             self, "Pushbroom?",
             "Pushbroom %0.2f x %0.2f mm?\n\n%u rows at %0.1f mm/s\n"
@@ -850,7 +802,6 @@ class MinimapTab(ArgusTab):
             return
         if not self.explore_still_ok():
             return
-        mm_per_pix = self.mm_per_pix()
         args = {
             "rows": rows,
             "direction": direction,
@@ -858,237 +809,43 @@ class MinimapTab(ArgusTab):
             "generation": self.generation,
             "mm_per_pix": mm_per_pix,
             "downscaler": self.stack.layer(mm_per_pix),
-            "x_view": self.ac.objective_config()["x_view"],
+            "x_view": x_view,
             "latency": self.ac.usc.imager.frame_latency(),
         }
         self.explore_start(
             self.pushbroom_run, args,
             "pushbroom %u rows at %0.2f mm/s" % (len(rows), velocity))
 
-    def pushbroom_grab(self, ac, args, frames):
-        capim = ac.imager.get(recover_errors=False, timeout=5.0)
-        # Mock imagers don't timestamp frames
-        t = capim.t_arrival or time.time()
-        w, h = capim.image.size
-        fov_w = args["x_view"]
-        frames.append((t, args["downscaler"].downscale(capim.image, fov_w,
-                                                       fov_w * h / w)))
-
-    def pushbroom_still(self, ac, args, frames, latency):
-        """
-        Grab until a frame exposed after the stage stopped arrives
-        latency: best estimate so far (fit to the last row)
-        """
-        t_still = time.time() + PUSHBROOM_TSETTLE + max(latency, 0.0)
-        while True:
-            self.pushbroom_grab(ac, args, frames)
-            if frames[-1][0] >= t_still:
-                return
-
-    def pushbroom_move(self, ac, row):
-        """Start moving to the start of a row. Return a function to wait for it"""
-        done = threading.Event()
-        result = []
-        ac.motion_thread.move_absolute(
-            {
-                "x": row["start"],
-                "y": row["y"]
-            },
-            callback=lambda _command, _args, ret: result.append(ret),
-            done=done)
-
-        def wait():
-            done.wait()
-            if result and isinstance(result[0], BaseException):
-                raise result[0]
-
-        return wait
-
-    def pushbroom_sweep(self, ac, se, row, args, latency):
-        """
-        Sweep one row, return [(arrival time, map resolution frame), ...]
-        The first and last frames are still at the row's start / end
-        """
-        frames = []
-        self.pushbroom_still(ac, args, frames, latency)
-        # Frames from before were exposed while moving to the row
-        del frames[:-1]
-        done = threading.Event()
-        result = []
-        ac.motion_thread.move_absolute(
-            {"x": row["end"]},
-            velocity=args["velocity"],
-            callback=lambda _command, _args, ret: result.append(ret),
-            done=done)
-        while not done.is_set():
-            self.pushbroom_grab(ac, args, frames)
-        if isinstance(result[0], BaseException):
-            raise result[0]
-        se.poll()
-        self.pushbroom_still(ac, args, frames, latency)
-        return frames
-
-    def pushbroom_place(self, frames, timeline, row, args, latency):
-        """
-        Stage x of each frame (None if unknown)
-        Return (xs, latency, latency fit (latency, error mm) or None,
-        frame shifts dropped as aliased or None if frames weren't correlated)
-        """
-        mm_per_pix = args["mm_per_pix"]
-        times = [t for t, _small in frames]
-
-        def from_timeline(latency):
-            ret = []
-            for t in times:
-                xy = timeline.at(t - latency)
-                ret.append(None if xy is None else xy[0])
-            return ret
-
-        width = frames[0][1].shape[1]
-        if width < PUSHBROOM_FIT_MIN_PIX:
-            return from_timeline(latency), latency, None, None
-        grays = [pushbroom_gray(small) for _t, small in frames]
-        # Steady speed shifts don't depend on latency but speeding up / slowing
-        # down do: refine the guess so they don't alias
-        for _i in range(PUSHBROOM_FIT_PASSES):
-            xs = []
-            for x in from_timeline(latency):
-                if x is None:
-                    x = xs[-1] if xs else row["start"]
-                xs.append(x)
-            expected = [-(b - a) / mm_per_pix for a, b in zip(xs, xs[1:])]
-            shifts = frame_shifts(grays,
-                                  expected,
-                                  max_residual=PUSHBROOM_MAX_RESIDUAL * width)
-            fit = fit_latency(times, shifts, timeline, mm_per_pix,
-                              row["start"], row["end"])
-            if fit is None or fit[1] > PUSHBROOM_FIT_MAX_ERR * args["x_view"]:
-                fit = None
-                break
-            latency = fit[0]
-        xs, dropped = fuse_positions(from_timeline(latency), shifts,
-                                     mm_per_pix, row["start"], row["end"])
-        return xs, latency, fit, dropped
-
-    def pushbroom_pastes(self, frames, xs, row, args):
-        """[(strip, x, y), ...] to paste for a swept row"""
-        mm_per_pix = args["mm_per_pix"]
-        placed = [(x, small) for x, (_t, small) in zip(xs, frames)
-                  if x is not None]
-        if not placed:
-            return []
-        width = placed[0][1].shape[1]
-        strips = PushbroomRow(row["start"], row["end"], args["direction"])
-        ret = []
-        y = row["y"]
-        for i, col0, col1 in strips.strips([x for x, _small in placed], width,
-                                           mm_per_pix):
-            x, small = placed[i]
-            # Strip center relative to the frame center
-            x += ((col0 + col1) / 2 - width / 2) * mm_per_pix
-            ret.append((np.ascontiguousarray(small[:, col0:col1]), x, y))
-        return ret
-
     def pushbroom_run(self, ac, se, args):
         """Task thread: sweep each row grabbing frames as fast as they come"""
-        rows = args["rows"]
         status = "done"
-        timeline = PositionTimeline()
 
-        def motion_status(motion_status):
-            pos = motion_status.get("pos", {})
-            if "x" in pos and "y" in pos:
-                timeline.add(time.time(), pos)
+        def on_row(result):
+            self.exploreFrame.emit({
+                "pastes": result["pastes"],
+                "label": "Pushbroom row",
+                "i": result["i"],
+                "n": result["n"],
+                "generation": args["generation"],
+                "mm_per_pix": args["mm_per_pix"],
+                "x_view": args["x_view"],
+                "log": "Minimap: " + result["log"],
+            })
 
-        motion = ac.motion_thread.motion
-        motion.register_status_cb(motion_status)
-        latency = args["latency"]
-        restore_wh = None
         try:
-            with se:
-                restore_wh = self.pushbroom_camera(ac, args)
-                wait_move = self.pushbroom_move(ac, rows[0])
-                for i, row in enumerate(rows):
-                    wait_move()
-                    se.poll()
-                    frames = self.pushbroom_sweep(ac, se, row, args, latency)
-                    # Still at the end of the row until the next move
-                    timeline.hold(time.time())
-                    # Place this row's frames while moving to the next
-                    if i + 1 < len(rows):
-                        wait_move = self.pushbroom_move(ac, rows[i + 1])
-                    xs, latency, fit, dropped = self.pushbroom_place(
-                        frames, timeline, row, args, latency)
-                    self.exploreFrame.emit({
-                        "pastes":
-                        self.pushbroom_pastes(frames, xs, row, args),
-                        "label":
-                        "Pushbroom row",
-                        "i":
-                        i,
-                        "n":
-                        len(rows),
-                        "generation":
-                        args["generation"],
-                        "mm_per_pix":
-                        args["mm_per_pix"],
-                        "x_view":
-                        args["x_view"],
-                        "log":
-                        "Minimap: pushbroom row %u / %u: %u frames (%s), latency %0.3f s (%s)"
-                        %
-                        (i + 1, len(rows), len(frames), "stage status only"
-                         if dropped is None else "%u image shifts dropped" %
-                         (dropped, ), latency, "fit error %0.1f um" %
-                         (fit[1] * 1000, ) if fit else "not fit, using last"),
-                    })
+            pushbroom.Sweeper(ac, args,
+                              log=lambda s: ac.microscope.log("Minimap: " + s)
+                              ).run(se, on_row)
         except MicroscopeStop:
             status = "stopped"
         except Exception as e:
             traceback.print_exc()
             status = "failed: %s" % (e, )
-        finally:
-            motion.unregister_status_cb(motion_status)
-            if restore_wh is not None:
-                try:
-                    ac.set_camera_resolution(restore_wh[0], persist=False)
-                except Exception as e:
-                    ac.microscope.log(
-                        "Minimap: failed to restore camera resolution: %s" %
-                        (e, ))
         try:
             self.exploreDone.emit(status)
         except RuntimeError:
             # GUI already torn down
             pass
-
-    def pushbroom_camera(self, ac, args):
-        """
-        Temporarily switch to the lowest camera resolution that still fills
-        map frames: higher frame rate => smaller steps between frames
-        Return (resolution to restore, ) or None if not switched
-        """
-        selector = ac.resolution_selector()
-        if selector is None or not selector.can_select():
-            return None
-        current = tuple(selector.selected_wh())
-        min_w = int(math.ceil(args["x_view"] / args["mm_per_pix"]))
-        wh = pushbroom_resolution([(r["width"], r["height"])
-                                   for r in selector.resolutions], current,
-                                  ac.usc.imager.cropped_wh()[0], min_w)
-        if wh is None:
-            return None
-        restore = selector.override
-        try:
-            ac.set_camera_resolution(wh, persist=False)
-        except Exception as e:
-            ac.microscope.log(
-                "Minimap: pushbroom keeping camera at %ux%u: %s" %
-                (current[0], current[1], e))
-            return None
-        ac.microscope.log("Minimap: pushbroom camera %ux%u (was %ux%u)" %
-                          (wh[0], wh[1], current[0], current[1]))
-        return (restore, )
 
     def explore_run(self, ac, se, args):
         """Task thread: visit each position and grab a single frame"""

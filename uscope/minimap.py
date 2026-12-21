@@ -245,7 +245,7 @@ class PushbroomRow:
         hi = max(self.start - d * half, self.end + d * half)
         ret = []
         for i in range(first, len(xs)):
-            cols = self.strip(xs[i], width, mm_per_pix)
+            cols = self.strip(xs[i], width, mm_per_pix, last=i == len(xs) - 1)
             if cols is None:
                 break
             x = xs[i]
@@ -256,9 +256,11 @@ class PushbroomRow:
                 ret.append((i, col0, col1))
         return ret
 
-    def strip(self, x, width, mm_per_pix):
+    def strip(self, x, width, mm_per_pix, last=False):
         """
         Next frame of the sweep, see strips()
+        last: no more frames. Ex: the still frame at the end, placed a
+            hair short of it
         Return (col0, col1) or None once past the end of the row
         """
         if self.done:
@@ -275,7 +277,7 @@ class PushbroomRow:
         back = d * (self.covered - x) / mm_per_pix - 1
         lead = 0.5 * abs(x - self.last_x) / mm_per_pix + 1
         self.last_x = x
-        if d * (x - self.end) >= 0:
+        if last or d * (x - self.end) >= 0:
             # Past the end: also fill out to the leading edge
             self.done = True
             lead = c

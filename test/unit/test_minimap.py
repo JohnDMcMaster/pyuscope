@@ -377,10 +377,15 @@ class TestPushbroom(unittest.TestCase):
                 (4, 0, 36),
             ])
         # Mirrored sweeping -X
+        # The last frame fills out its leading half even short of the end
         strips = minimap.PushbroomRow(2.0, 1.0, -1)
         self.assertEqual(
             strips.strips([2.0 + 4 * p, 2.0, 2.0 - 10 * p], 40, p),
-            [(0, 0, 36), (1, 17, 25), (2, 14, 28)])
+            [(0, 0, 36), (1, 17, 25), (2, 0, 28)])
+        # Still frame at the end placed a hair short of it
+        strips = minimap.PushbroomRow(2.0, 1.0, -1)
+        self.assertEqual(
+            strips.strips([2.0, 1.5, 1.0 + p / 8], 40, p)[-1], (2, 0, 36))
         # Never got to the start
         self.assertEqual(
             minimap.PushbroomRow(1.0, 2.0, +1).strips([0.5, 0.9], 40, p), [])
