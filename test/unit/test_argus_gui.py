@@ -3,6 +3,7 @@
 
 import os
 import tempfile
+import threading
 import time
 import unittest
 
@@ -196,6 +197,78 @@ class TestArgusGui(unittest.TestCase):
         self.assertTrue(imaging.snapshot_pb.isEnabled())
         for widget in motion_controls:
             self.assertTrue(widget.isEnabled(), widget)
+
+    def test_die_setup(self):
+        """
+        Panorama Die tab front end of uscope.die_setup: script mocked
+        """
+        from unittest import mock
+        ac = self.mw.ac
+        widget = self.mw.panoramaTab.die_setup_widget
+        plugin = widget.die_setup.runner.plugin
+        release = threading.Event()
+        entered = threading.Event()
+
+        def run_test():
+            entered.set()
+            while not release.wait(0.05):
+                plugin.check_running()
+            plugin.summary = {"width": 2.0, "height": 2.0, "rotation": 0.0}
+            plugin.planner_set_xy3p_corners({
+                "ll": {"x": 1.0, "y": 1.0, "z": 0.0},
+                "ul": {"x": 1.0, "y": 3.0, "z": 0.0},
+                "lr": {"x": 3.0, "y": 1.0, "z": 0.0},
+            })
+
+        def wait_done():
+            deadline = time.time() + 30
+            while widget.running or widget.stop_pb.isEnabled():
+                self.assertLess(time.time(), deadline, "die setup hung")
+                app.processEvents()
+                time.sleep(0.05)
+
+        imaging = self.mw.snapshot_widget
+        plugin.run_test = run_test
+        try:
+            # GUI only activity (busy source) refuses the start
+            imaging.taking_snapshot = True
+            try:
+                widget.find_clicked()
+            finally:
+                imaging.taking_snapshot = False
+            self.assertFalse(widget.running)
+            self.assertIn("not started", widget.status_l.text())
+
+            widget.find_clicked()
+            self.assertTrue(entered.wait(10))
+            self.assertTrue(widget.running)
+            self.assertFalse(widget.find_pb.isEnabled())
+            self.assertFalse(ac.is_idle())
+            self.assertFalse(widget.corners_ready())
+            release.set()
+            wait_done()
+            self.assertTrue(ac.is_idle())
+            self.assertIn("XY3P corners set", widget.status_l.text())
+            self.assertTrue(widget.corners_ready())
+            self.assertFalse(
+                widget.die_setup.corners_ready("not the active objective"))
+            got = self.mw.panoramaTab.planner_widget_xy3p.peek_corners()
+            self.assertEqual(got["ul"], (1.0, 3.0))
+
+            release.clear()
+            entered.clear()
+            widget.find_clicked()
+            self.assertTrue(entered.wait(10))
+            with mock.patch("uscope.gui.die_setup.QMessageBox") as mb:
+                widget.stop_clicked()
+                wait_done()
+                mb.warning.assert_called_once()
+            self.assertIn("failed: Aborted", widget.status_l.text())
+            self.assertFalse(widget.corners_ready())
+            self.assertTrue(widget.find_pb.isEnabled())
+        finally:
+            release.set()
+            plugin.__dict__.pop("run_test", None)
 
     def test_cache_roundtrip(self):
         """Snapshot and scan widgets share cachej["imaging"]"""

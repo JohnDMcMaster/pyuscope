@@ -151,6 +151,9 @@ class Plugin(ScriptingPlugin):
         # Results for the front end
         self.error = None
         self.summary = None
+        # XY3P corners set (view centers) and the objective they're for
+        self.corners = None
+        self.objective = None
         self.debug_dir = None
         self.views = 0
         # Imaging state to put back on failure / STOP, see restore_exposure()
@@ -159,6 +162,11 @@ class Plugin(ScriptingPlugin):
     def fail(self, message):
         self.error = message
         super().fail(message)
+
+    def planner_set_xy3p_corners(self, corners):
+        super().planner_set_xy3p_corners(corners)
+        self.corners = {name: dict(pos) for name, pos in corners.items()}
+        self.objective = self.get_active_objective()
 
     def log(self, s):
         super().log(s)

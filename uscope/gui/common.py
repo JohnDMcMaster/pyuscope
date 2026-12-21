@@ -789,17 +789,26 @@ class ArgusCommon(QObject, SessionGeometry):
                                        f"{type(job).__name__} is running",
                                        parent=parent)
 
+    def busy_message(self):
+        """
+        GUI thread: first registered busy source's message, None if idle
+        """
+        for busy in self.busy_sources:
+            msg = busy()
+            if msg:
+                return msg
+        return None
+
     def is_idle(self, parent=None):
         try:
             self.operations.check(parent=parent)
         except OperationBusy as e:
             self.log(str(e))
             return False
-        for busy in self.busy_sources:
-            msg = busy()
-            if msg:
-                self.log(msg)
-                return False
+        msg = self.busy_message()
+        if msg:
+            self.log(msg)
+            return False
         return True
 
     def poll_misc(self):

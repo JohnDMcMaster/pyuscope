@@ -7,6 +7,7 @@ Messages are JSON objects with a "type" key, see api.py events() for the list
 """
 
 from uscope import operations as uoperations
+from uscope.scripting import status_is_idle
 
 from collections import deque
 import asyncio
@@ -159,7 +160,7 @@ class EventHub:
                 if not op["shared"] and op["reason"] not in reasons:
                     reasons.append(op["reason"])
         status["operations"] = reasons
-        status["busy"] = not is_idle(status) or bool(reasons)
+        status["busy"] = not status_is_idle(status) or bool(reasons)
         return status
 
     def imager_values(self):
@@ -226,19 +227,6 @@ class EventHub:
                 traceback.print_exc()
                 # Don't spam the console 10x / sec
                 self.stop_event.wait(1.0)
-
-
-def is_idle(status):
-    """
-    Same rules as ScriptingPlugin.is_idle()
-    """
-    imager_idle = not status.get("imager", {}).get("active", False)
-    motion_idle = not status.get("motion", {}).get("active", False)
-    planner_idle = status.get("planner") is None
-    autofocus_idle = not status.get("autofocusing", False)
-    snapshot_idle = not status.get("taking_snapshot", False)
-    return (imager_idle and motion_idle and planner_idle and autofocus_idle
-            and snapshot_idle)
 
 
 class Jogger:

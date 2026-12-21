@@ -45,6 +45,21 @@ import numpy as np
 from PIL import Image
 
 
+def status_is_idle(status):
+    """
+    status: Microscope.system_status_ts()
+    No movement, capture, scan, autofocus or snapshot in progress
+    Missing entries count as idle
+    """
+    imager_idle = not status.get("imager", {}).get("active", False)
+    motion_idle = not status.get("motion", {}).get("active", False)
+    planner_idle = status.get("planner") is None
+    autofocus_idle = not status.get("autofocusing", False)
+    snapshot_idle = not status.get("taking_snapshot", False)
+    return (imager_idle and motion_idle and planner_idle and autofocus_idle
+            and snapshot_idle)
+
+
 class TestFailed(Exception):
     pass
 
@@ -558,13 +573,7 @@ class ScriptJob:
         No pictures being snapped
         """
         self.check_running()
-        status = self.system_status()
-        # Assume idle if not implemented
-        imager_idle = not status.get("imager", {}).get("active", False)
-        motion_idle = not status.get("motion", {}).get("active", False)
-        planner_idle = status.get("planner") is None
-        autofocus_idle = not status.get("autofocusing", False)
-        return imager_idle and motion_idle and planner_idle and autofocus_idle
+        return status_is_idle(self.system_status())
 
     def pyuscope_version(self):
         """

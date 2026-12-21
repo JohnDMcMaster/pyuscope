@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import tempfile
+import threading
 
 # Keep test data out of the working tree
 # Must be set before uscope.config is imported
@@ -22,6 +23,7 @@ from PIL import Image
 
 from uscope.imager.imager import CapturedImage, MockImager
 from uscope.imager.properties import MockImagerProperties
+from uscope.operations import OperationBusy
 from uscope.scripting import (HeadlessScriptHost, ScriptRunner,
                               input_defaults)
 from uscope.session import HeadlessSession
@@ -354,6 +356,122 @@ class TestDieSetup(unittest.TestCase):
             uscan = json.load(f)
         self.assertGreater(
             uscan["pconfig"]["app"]["objective"]["um_per_pixel"], 0)
+
+
+class TestDieSetupCore(unittest.TestCase):
+    """
+    uscope.die_setup.DieSetup: what both front ends (Argus, web) share
+    Script run_test() mocked
+    """
+    @classmethod
+    def setUpClass(cls):
+        cls.session = HeadlessSession(microscope_name="mock-grbl",
+                                      argus_state=False)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.session.shutdown()
+
+    def setUp(self):
+        from uscope.die_setup import DieSetup
+        self.busy = None
+        self.die_setup = DieSetup(self.session, busy=lambda: self.busy)
+        self.plugin = self.die_setup.runner.plugin
+        self.release = threading.Event()
+        self.entered = threading.Event()
+
+        def run_test():
+            self.entered.set()
+            while not self.release.wait(0.05):
+                self.plugin.check_running()
+            self.plugin.log("Die: found")
+            self.plugin.log("  detail")
+            self.plugin.planner_set_xy3p_corners({
+                "ll": {"x": 1.0, "y": 1.0},
+                "ul": {"x": 1.0, "y": 3.0},
+                "lr": {"x": 3.0, "y": 1.0},
+            })
+
+        self.plugin.run_test = run_test
+
+    def tearDown(self):
+        self.release.set()
+        self.assertTrue(self.die_setup.close())
+
+    def wait_idle(self):
+        self.assertTrue(self.die_setup.finished.wait(30))
+        self.plugin.join(5)
+        return self.die_setup.status()
+
+    def test_inputs(self):
+        from uscope.script.die_setup import SCAN_KEYS
+        keys = [i["key"] for i in self.die_setup.inputs()]
+        self.assertIn("border", keys)
+        for key in SCAN_KEYS:
+            self.assertNotIn(key, keys)
+        with self.assertRaises(ValueError):
+            self.die_setup.make_input({"after": "Scan"})
+        self.assertEqual(self.die_setup.make_input({"border": "0.5"})["border"],
+                         0.5)
+
+    def test_run(self):
+        self.die_setup.start({"save_debug": "No"})
+        self.assertTrue(self.entered.wait(10))
+        self.assertEqual(self.die_setup.status()["state"], "running")
+        self.assertIsNotNone(self.die_setup.operations.busy_reason())
+        self.assertFalse(
+            self.die_setup.corners_ready(self.session.get_active_objective()))
+        self.release.set()
+        status = self.wait_idle()
+        self.assertEqual(status["state"], "idle")
+        self.assertIsNone(self.die_setup.operations.busy_reason())
+        last = status["last"]
+        self.assertEqual(last["result"], "ok")
+        self.assertEqual(last["corners"]["ul"], {"x": 1.0, "y": 3.0})
+        self.assertEqual(last["objective"],
+                         self.session.get_active_objective())
+        self.assertTrue(
+            self.die_setup.corners_ready(self.session.get_active_objective()))
+        self.assertFalse(self.die_setup.corners_ready("other objective"))
+        # Details (indented) aren't milestones but are in the log file
+        self.assertFalse(status["milestone"][0].isspace())
+        with open(self.die_setup.log_fd.name) as f:
+            log = f.read()
+        self.assertIn("Die: found\n", log)
+        self.assertIn("  detail\n", log)
+
+    def test_busy(self):
+        self.busy = "Taking a snapshot"
+        with self.assertRaisesRegex(OperationBusy, "snapshot"):
+            self.die_setup.start({})
+        self.assertFalse(self.die_setup.is_running())
+        self.assertIsNone(self.die_setup.operations.busy_reason())
+        with self.die_setup.operations.reserve("scan", "Scan is running"):
+            with self.assertRaises(OperationBusy):
+                self.die_setup.start({})
+
+    def test_stop(self):
+        self.die_setup.start({"save_debug": "No"})
+        self.assertTrue(self.entered.wait(10))
+        self.die_setup.stop()
+        last = self.wait_idle()["last"]
+        self.assertEqual(last["result"], "failed")
+        self.assertEqual(last["error"], "Aborted")
+        self.assertIsNone(last["corners"])
+        self.assertIsNone(last["objective"])
+        self.assertFalse(
+            self.die_setup.corners_ready(self.session.get_active_objective()))
+
+    def test_close(self):
+        self.die_setup.start({"save_debug": "No"})
+        self.assertTrue(self.entered.wait(10))
+        # Stops the run, then refuses new ones
+        self.assertTrue(self.die_setup.close())
+        self.assertFalse(self.die_setup.is_running())
+        self.assertFalse(self.plugin.is_alive())
+        self.assertEqual(self.die_setup.status()["last"]["error"], "Aborted")
+        with self.assertRaises(OperationBusy):
+            self.die_setup.start({})
 
 
 if __name__ == "__main__":
