@@ -363,9 +363,18 @@ class MotionThreadBase(CommandThreadBase):
     def backlash_enable(self, block=False):
         self.command("backlash_enable", block=block)
 
-    def move_absolute(self, pos, block=False, callback=None, done=None):
+    def move_absolute(self,
+                      pos,
+                      block=False,
+                      callback=None,
+                      done=None,
+                      velocity=None):
+        """
+        velocity: mm / sec instead of the default move rate
+        """
+        args = (pos, ) if velocity is None else (pos, {"velocity": velocity})
         self.command("move_absolute",
-                     pos,
+                     *args,
                      block=block,
                      callback=callback,
                      done=done)
@@ -579,7 +588,8 @@ class MotionThreadBase(CommandThreadBase):
             self._alarm_latch(e, command)
         except Exception as e:
             self._diag_inc("critical_errors")
-            self._diag_event("critical_error", command=command,
+            self._diag_event("critical_error",
+                             command=command,
                              error=f"{type(e).__name__}: {e}")
             self._motion_died(MotionCritical(f"{command} failed: {e}"))
         else:
@@ -647,8 +657,9 @@ class MotionThreadBase(CommandThreadBase):
                 if stopped:
                     self._handle_stop()
                     if command_done:
-                        command_done(command, args,
-                                     self.dead or MicroscopeStop("Motion stopped"))
+                        command_done(
+                            command, args, self.dead
+                            or MicroscopeStop("Motion stopped"))
                     continue
 
                 def default(*args):
@@ -658,8 +669,8 @@ class MotionThreadBase(CommandThreadBase):
                 # the caller. Previously it was swallowed here which made a
                 # blocking caller (ex: planner) believe the move succeeded
                 # and image the wrong location
-                def move_absolute(pos):
-                    self.motion.move_absolute(pos)
+                def move_absolute(pos, *args):
+                    self.motion.move_absolute(pos, *args)
                     return self.motion.pos()
 
                 def move_relative(pos):

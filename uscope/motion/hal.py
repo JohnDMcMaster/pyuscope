@@ -1,4 +1,5 @@
 import time
+import math
 import os
 import contextlib
 from collections import OrderedDict
@@ -50,6 +51,18 @@ def sign(delta):
         return -1
     else:
         return 0
+
+
+def trapezoid_time(distance, velocity, acceleration):
+    """
+    Seconds for a single axis move from still to still
+    distance mm, velocity mm / sec, acceleration mm / sec^2
+    """
+    distance = abs(distance)
+    # Never gets up to speed
+    if distance < velocity * velocity / acceleration:
+        return 2 * math.sqrt(distance / acceleration)
+    return distance / velocity + velocity / acceleration
 
 
 # An un-recoverable error
@@ -202,6 +215,27 @@ class BacklashMM(MotionModifier):
         for axis in self.compensated:
             self.compensated[axis] = False
         self.pending_compensation = None
+
+    def estimate_path(self, src, dst):
+        """
+        Positions a move from src to dst goes through, ending with dst
+        (see move_x_pre_simple()). Assumes backlash is already taken up,
+        as it is after any compensated move
+        """
+        overshoot = {}
+        for axis, val in dst.items():
+            compensation = self.compensation.get(axis, 0)
+            if not self.enabled.get(axis, False) or not compensation:
+                continue
+            if not self.backlash.get(axis):
+                continue
+            delta = val - src[axis]
+            if delta == 0.0 or sign(delta) == compensation:
+                continue
+            overshoot[axis] = val - compensation * self.backlash[axis]
+        if not overshoot:
+            return [dst]
+        return [dict(dst, **overshoot), dst]
 
     def should_compensate(self, move_to, cur_pos=None):
         if cur_pos is None:
@@ -611,6 +645,10 @@ class ScalarMM(MotionModifier):
             pos[k] = v / self.scalars.get(k, 1.0)
 
     def move_absolute_pre(self, pos, options={}):
+        if options.get("velocity") and pos:
+            # Same rule as jog_abs(): slowest scaled axis wins
+            options["velocity"] *= min(
+                abs(self.scalars.get(k, 1.0)) for k in pos.keys())
         for k, v in dict(pos).items():
             pos[k] = v * self.scalars.get(k, 1.0)
 
@@ -679,6 +717,8 @@ class MotionHAL:
         self.modifiers = None
         self.options = None
         self.jog_estimated_end = None
+        # Set for the duration of _move_absolute() (see move_absolute())
+        self.move_velocity = None
 
         # Cache some computed values
         self._hal_max_velocities = None
@@ -903,6 +943,52 @@ class MotionHAL:
         assert self.options is not None, "Not configured"
         return self._hal_max_accelerations
 
+    def move_overhead(self):
+        """
+        Seconds a move takes beyond its velocity profile: sending the
+        command, noticing it finished, ...
+        """
+        return 0.0
+
+    def default_velocities(self):
+        """
+        Per axis mm / sec of moves without a requested velocity
+        None => as fast as the axis goes
+        """
+        return None
+
+    def estimate_move_time(self, src, dst, velocity=None):
+        """
+        Seconds for move_absolute(dst, {"velocity": velocity}) from src
+        Includes backlash compensation moves (see move_absolute() for velocity)
+        Coordinated moves are approximated by their slowest axis
+        """
+        vmaxs = {k: v / 60.0 for k, v in self.get_max_velocities().items()}
+        defaults = self.default_velocities() or {}
+        amaxs = self.get_max_accelerations()
+        backlash = self.modifiers.get("backlash")
+        if backlash and "backlash" not in self.disabled_modifiers:
+            path = backlash.estimate_path(src, dst)
+        else:
+            path = [dst]
+        ret = 0.0
+        pos = dict(src)
+        for i, waypoint in enumerate(path):
+            final = i == len(path) - 1
+            segment = 0.0
+            for axis, val in waypoint.items():
+                v = vmaxs[axis]
+                if final and velocity:
+                    v = min(v, velocity)
+                elif axis in defaults:
+                    v = min(v, defaults[axis])
+                segment = max(
+                    segment,
+                    trapezoid_time(val - pos[axis], v, amaxs[axis]))
+            ret += segment + self.move_overhead()
+            pos.update(waypoint)
+        return ret
+
     def equivalent_axis_pos(self, axis, value1, value2):
         """
         Is value within rounding error of the other?
@@ -1117,7 +1203,8 @@ class MotionHAL:
         # print("update_status begin: %s" % (status,))
         for modifier in self.iter_active_modifiers():
             modifier.update_status(status)
-        for cb in self.status_cbs:
+        # Copy: other threads may register / unregister while moving
+        for cb in list(self.status_cbs):
             cb(status)
         # print("update_status end: %s" % (status,))
 
@@ -1182,7 +1269,11 @@ class MotionHAL:
         raise NotSupported("Required for planner")
 
     def move_absolute(self, pos, options={}):
-        '''Absolute move to positions specified by pos dict'''
+        '''
+        Absolute move to positions specified by pos dict
+        options["velocity"]: mm / sec feed rate instead of the default
+            Only the final move: backlash compensation submoves use the default
+        '''
         assert self.jog_estimated_end is None, f"Can't move while jogging ({self.jog_estimated_end})"
         self.check_thread_safety()
         if len(pos) == 0:
@@ -1196,12 +1287,19 @@ class MotionHAL:
     def _move_absolute_wrap(self, pos, options={}):
         '''Absolute move to positions specified by pos dict'''
         pos = dict(pos)
+        # Modifiers convert in place (ex: velocity to machine units)
+        options = dict(options)
         try:
             for modifier in self.iter_active_modifiers():
                 modifier.move_absolute_pre(pos, options=options)
             # Ex: STOP during a backlash compensation submove
             self.check_cancelled()
-            _ret = self._move_absolute(pos)
+            # Machine mm / sec, None => controller default
+            self.move_velocity = options.get("velocity")
+            try:
+                _ret = self._move_absolute(pos)
+            finally:
+                self.move_velocity = None
             # A halted move (ex: GRBL jog cancel) can end Idle like one that
             # arrived
             self.check_cancelled()

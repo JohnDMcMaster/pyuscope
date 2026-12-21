@@ -58,6 +58,10 @@ class GrblAlarm(GrblException, MotionAlarm):
 
 ESTOP_MSG = "Emergency stop is activated. Check estop button and/or power supply and then re-home"
 LIMIT_SWITCH_MSG = "Limit switch tripped. Manually move away from limit switches and then re-home"
+# Moves without a requested velocity (mm / min, machine units)
+GRBL_DEFAULT_FEED = 1000
+# Status poll while waiting for a move to finish (sec)
+GRBL_IDLE_POLL = 0.1
 
 
 def alarm_msg_exception(s):
@@ -450,6 +454,7 @@ class GrblStats:
     Updated from the motion thread, read from the GUI => everything under lock
     Observation only: must not change protocol behavior
     """
+
     def __init__(self):
         self.lock = threading.Lock()
         self.tconnect = time.time()
@@ -1452,8 +1457,9 @@ class GRBL:
                         pass
                     ret[k] = v
                 self.stats.inc("status_polls")
-                if status_is_alarm(ij) and not (
-                        self.last_status and status_is_alarm(self.last_status)):
+                if status_is_alarm(ij) and not (self.last_status
+                                                and status_is_alarm(
+                                                    self.last_status)):
                     self.stats.inc("alarm_state_entries")
                     self.stats.event("alarm_state", status=ij)
                 self.last_status = ij
@@ -1516,7 +1522,8 @@ class GRBL:
                     raise
                 status = self.general_recover()
                 if status_is_hold(status):
-                    raise MotionHeld(f"Controller in feed hold ({status})") from e
+                    raise MotionHeld(
+                        f"Controller in feed hold ({status})") from e
                 if status_is_alarm(status):
                     raise GrblAlarm(f"Controller in {status}") from e
                 self.stats.inc("move_retries")
@@ -1597,7 +1604,7 @@ class GRBL:
                 raise Timeout(
                     f"Motion did not complete within {timeout} sec (status: {status})"
                 )
-            time.sleep(0.1)
+            time.sleep(GRBL_IDLE_POLL)
 
     def jog_rel(self, pos, rate):
         assert rate >= 0, rate
@@ -2278,13 +2285,26 @@ class GrblHal(MotionHAL):
         self._mpos_adjust_wcs(pos)
         return pos
 
+    def move_overhead(self):
+        # Half a wait_idle() poll on average + jog command / status round
+        # trips (measured on a 115200 baud GRBL)
+        return GRBL_IDLE_POLL / 2 + 0.08
+
+    def default_velocities(self):
+        # Feed is in machine units
+        ret = {axis: GRBL_DEFAULT_FEED / 60.0 for axis in self.axes()}
+        return self.munge_axes_machine2user_rel(ret, abs_=True)
+
     def _move_absolute(self, pos, tries=3):
         # print("grbl mv_abs", pos)
-        self.grbl.move_absolute(self._move_absolute_adjust_wcs(pos), f=1000)
+        f = GRBL_DEFAULT_FEED
+        if self.move_velocity:
+            f = max(1, int(round(self.move_velocity * 60)))
+        self.grbl.move_absolute(self._move_absolute_adjust_wcs(pos), f=f)
 
     def _move_relative(self, pos):
         # print("grbl mv_rel", pos)
-        self.grbl.move_relative(pos, f=1000)
+        self.grbl.move_relative(pos, f=GRBL_DEFAULT_FEED)
 
     def _stop(self):
         # May be called during unclean shutdown

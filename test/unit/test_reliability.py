@@ -37,7 +37,7 @@ from uscope.motion.grbl import (GRBL, GRBLSer, GrblAlarm, GrblError, GrblStats,
                                 Timeout, LimitSwitchActive, settings_rates,
                                 settings_commands, check_rc_commands)
 from uscope.motion.hal import (AxisExceeded, MotionAlarm, MotionCritical,
-                               MotionHeld)
+                               MotionHeld, trapezoid_time)
 from uscope.motion.thread import SimpleMotionThread
 from uscope.threads import CommandThreadDead
 from uscope.planner.planner_util import microscope_to_planner_config, get_objective, get_planner
@@ -101,6 +101,56 @@ class MotionHALTestCase(TestCommon):
         self.assertEqual(len(moves), 2, moves)
         self.assertAlmostEqual(moves[0]["x"], 1.9)
         self.assertAlmostEqual(motion.pos()["x"], 2.0)
+
+    def test_estimate_move_time(self):
+        microscope = self.make_microscope()
+        # Mock: 100 mm/min = 5 / 3 mm/s, 100 mm/s^2
+        motion = self.configure_mock(microscope,
+                                     backlash={
+                                         "x": 0.1,
+                                         "y": 0.1,
+                                         "z": 0.1
+                                     },
+                                     backlash_compensation={
+                                         "x": -1,
+                                         "y": 0,
+                                         "z": 0
+                                     })
+        v = 100.0 / 60
+        a = 100.0
+        src = {"x": 5.0, "y": 0.0}
+        # With the compensation direction: one leg, slowest axis wins
+        self.assertAlmostEqual(
+            motion.estimate_move_time(src, {
+                "x": 1.0,
+                "y": 1.0
+            }), trapezoid_time(4.0, v, a))
+        # Requested velocity
+        self.assertAlmostEqual(
+            motion.estimate_move_time(src, {"x": 1.0}, velocity=0.5),
+            trapezoid_time(4.0, 0.5, a))
+        # Against it: overshoot then come back at the requested velocity
+        self.assertAlmostEqual(
+            motion.estimate_move_time(src, {"x": 9.0}, velocity=0.5),
+            trapezoid_time(4.1, v, a) + trapezoid_time(0.1, 0.5, a))
+        # Backlash disabled: single leg
+        motion = self.configure_mock(microscope)
+        self.assertAlmostEqual(motion.estimate_move_time(src, {"x": 9.0}),
+                               trapezoid_time(4.0, v, a))
+        # Axes are compensated by default: Y overshoots too
+        motion = self.configure_mock(microscope,
+                                     backlash={
+                                         "x": 0.1,
+                                         "y": 0.1,
+                                         "z": 0.1
+                                     },
+                                     backlash_compensation={"x": -1})
+        self.assertAlmostEqual(
+            motion.estimate_move_time(src, {
+                "x": 1.0,
+                "y": 1.0
+            }),
+            trapezoid_time(4.0, v, a) + trapezoid_time(0.1, v, a))
 
     def test_soft_limit_one_sided(self):
         microscope = self.make_microscope()
@@ -312,10 +362,13 @@ class MotionThreadTestCase(TestCommon):
 
     def test_stop_fault(self):
         for action in ("stop", "estop"):
-            for failure in (Timeout("timeout"), serial.SerialException("gone")):
+            for failure in (Timeout("timeout"),
+                            serial.SerialException("gone")):
                 with self.subTest(action=action, failure=failure):
                     _, mt = self.make_thread(start=False)
-                    stop = mock.patch.object(mt.motion, "_stop", side_effect=failure)
+                    stop = mock.patch.object(mt.motion,
+                                             "_stop",
+                                             side_effect=failure)
                     stop.start()
                     self.addCleanup(stop.stop)
                     got = []
@@ -346,8 +399,7 @@ class MotionThreadTestCase(TestCommon):
                 self.stop_fault(mt, failure)
                 got = []
                 mt.command("pos", callback=lambda c, a, r: got.append(r))
-                with mock.patch.object(mt.motion,
-                                       "async_stop") as async_stop:
+                with mock.patch.object(mt.motion, "async_stop") as async_stop:
                     mt.stop_now()
                 async_stop.assert_called_once_with()
                 mt.start()
@@ -388,7 +440,8 @@ class MotionThreadTestCase(TestCommon):
                 mt.command("pos", callback=lambda c, a, r: queued.append(r))
                 mt.stop_now()
                 thread.join(5)
-                self.assertFalse(thread.is_alive(), "blocked caller never woke")
+                self.assertFalse(thread.is_alive(),
+                                 "blocked caller never woke")
                 self.assertIsInstance(result.get("exception"), MicroscopeStop)
                 mt.join(5)
                 self.assertFalse(mt.is_alive())
@@ -608,7 +661,8 @@ class MotionThreadTestCase(TestCommon):
         mt.stop_now()
         results = []
         done = threading.Event()
-        mt.move_absolute({"x": 1}, done=done,
+        mt.move_absolute({"x": 1},
+                         done=done,
                          callback=lambda c, a, r: results.append(r))
         release.set()
         self.assertTrue(done.wait(5))
@@ -619,8 +673,12 @@ class MotionThreadTestCase(TestCommon):
 
     def test_stop_during_backlash(self):
         microscope, mt = self.make_thread(start=False)
-        hal = self.configure_mock(microscope, backlash={"x": 0.1, "y": 0.1,
-                                                        "z": 0.1},
+        hal = self.configure_mock(microscope,
+                                  backlash={
+                                      "x": 0.1,
+                                      "y": 0.1,
+                                      "z": 0.1
+                                  },
                                   backlash_compensation={"x": +1})
         hal.move_absolute({"x": 5.0})
         hal._move_absolute = mock.Mock(side_effect=lambda pos: mt.stop_now())
@@ -1090,10 +1148,13 @@ class GrblProtocolTestCase(unittest.TestCase):
     def test_hold_preserved(self):
         gs = mock.Mock(critical_alarm=False)
         grbl = GRBL(gs=gs, probe=False)
-        gs.question.side_effect = ["Hold:1|MPos:0,0,0", "Hold:0|MPos:0,0,0",
-                                   "Hold:0|MPos:0,0,0", "Idle|MPos:1,0,0"]
+        gs.question.side_effect = [
+            "Hold:1|MPos:0,0,0", "Hold:0|MPos:0,0,0", "Hold:0|MPos:0,0,0",
+            "Idle|MPos:1,0,0"
+        ]
         with mock.patch("uscope.motion.grbl.time.sleep"), mock.patch(
-                "uscope.motion.grbl.time.time", side_effect=iter(range(0, 10000, 40))):
+                "uscope.motion.grbl.time.time",
+                side_effect=iter(range(0, 10000, 40))):
             grbl.move_absolute({"x": 1}, f=1000)
         gs.j.assert_called_once()
         gs.question.side_effect = None
@@ -1134,6 +1195,7 @@ class GrblProtocolTestCase(unittest.TestCase):
         gs = mock.Mock(critical_alarm=False)
         grbl = GRBL(gs=gs, probe=False)
         gs.j.side_effect = Timeout("lost reply")
+
         def cancel():
             raise MicroscopeStop()
 
