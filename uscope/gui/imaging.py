@@ -1803,6 +1803,11 @@ class PanoramaTab(ArgusTab):
         top.addWidget(scroll)
         self.setLayout(top)
 
+    def _post_ui_init(self):
+        self.planner_widget_tabs.currentChanged.connect(
+            self.planner_tab_changed)
+        self.planner_tab_changed()
+
     def go_current_pconfig(self, callback_done=None, parent=None):
         """
         parent: reservation the caller holds for this scan (see ScanService.run())
@@ -1838,6 +1843,10 @@ class PanoramaTab(ArgusTab):
     def die_mode(self):
         return self.planner_widget_tabs.currentWidget(
         ) is self.die_setup_widget
+
+    def planner_tab_changed(self, _index=None):
+        # Die mode scans with the settings from the XY3P tab
+        self.scan_widget.setVisible(not self.die_mode())
 
     def active_planner_widget(self):
         # Die mode scans the XY3P corners it found
