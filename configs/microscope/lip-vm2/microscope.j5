@@ -7,8 +7,10 @@ lip-m2 optics with lip-vm1 camera and motion
     ],
 
     "kinematics": {
+        //Autofocus Z steps show no vibration (2026-12-21); autofocus waits
+        //for frames exposed after this itself
+        "tsettle_autofocus": 0.1,
         //Taken from lip-vm1: not tuned for this camera
-        "tsettle_autofocus": 0.3,
         "tsettle_motion_na1": 0.5,
         "tsettle_motion_base": 0.4,
         "tsettle_hdr": 0.6,
