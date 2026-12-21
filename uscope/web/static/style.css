@@ -564,6 +564,12 @@ button.dir.active {
 /* Phone / narrow window: everything stacked, page scrolls, header (STOP) sticks */
 
 @media (max-width: 860px) {
+    /* A sticky header only sticks within body: let body grow with the page */
+    html, body {
+        height: auto;
+        min-height: 100%;
+    }
+
     main {
         display: block;
         height: auto;
