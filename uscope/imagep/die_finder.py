@@ -633,6 +633,19 @@ class Observation:
             ((cols.max() + 1) * self.bim.px_per_block, 0.0))[0]
         return float(x0), float(x1)
 
+    def die_y_range(self):
+        """
+        Stage (y min, y max) of the die mask or None if no die
+        """
+        rows = np.nonzero(self.mask.any(axis=1))[0]
+        if not len(rows):
+            return None
+        y0 = self.view.px_to_stage(
+            (0.0, (rows.max() + 1) * self.bim.px_per_block))[1]
+        y1 = self.view.px_to_stage(
+            (0.0, rows.min() * self.bim.px_per_block))[1]
+        return float(y0), float(y1)
+
     def edge(self, side):
         """
         Returns (stage point, stage unit direction) or None

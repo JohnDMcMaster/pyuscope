@@ -5,6 +5,7 @@ whose camera renders a synthetic die at the stage position
 """
 
 import json
+import math
 import os
 import shutil
 import tempfile
@@ -29,8 +30,10 @@ from uscope.scripting import (HeadlessScriptHost, ScriptRunner,
                               input_defaults)
 from uscope.session import HeadlessSession
 from uscope.script.die_setup import (METER_TARGET, SEARCH_MOSAIC, SEARCH_WALK,
-                                     highlight_level)
+                                     Runout, bottom_row, highlight_level,
+                                     left_row, top_row)
 from uscope import pushbroom
+from uscope.minimap import row_axis, row_pos
 
 from test_die_finder import SyntheticDie
 from test_die_finder_real import RealDie
@@ -413,6 +416,7 @@ class FakeSweeper:
     """
     pushbroom.Sweeper pasting the test's die rendered at mosaic resolution
     at the commanded positions (the mock stage doesn't move in real time)
+    Frames every 1 / 8 view, each passed to on_frame
     """
     die = None
     rows = []
@@ -420,25 +424,34 @@ class FakeSweeper:
     def __init__(self, session, args, log=None):
         self.args = args
 
-    def run(self, se, on_row):
+    def run(self, se, on_row, on_frame=None):
         args = self.args
         rows = args["rows"]
         FakeSweeper.rows = rows
         mm = args["mm_per_pix"]
         fov_w = args["x_view"]
         vw, vh = self.die.view_wh()
-        die = SyntheticDie(wh=(int(round(fov_w / mm)),
-                               int(round(fov_w * vh / vw / mm))),
+        fov_h = fov_w * vh / vw
+        die = SyntheticDie(wh=(int(round(fov_w / mm)), int(round(fov_h / mm))),
                            mm_per_px=mm,
                            seed=len(rows))
         die.ll, die.u, die.v = self.die.ll, self.die.u, self.die.v
         i = 0
         while i < len(rows):
             row = rows[i]
-            x0, x1 = sorted((row["start"], row["end"]))
-            n = max(1, int(np.ceil((x1 - x0) / (fov_w / 2)))) + 1
-            pastes = [(die.render((x, row["y"])), x, row["y"])
-                      for x in np.linspace(x0, x1, n)]
+            fov = fov_w if row_axis(row) == "x" else fov_h
+            a, b = row["start"], row["end"]
+            n = max(1, int(np.ceil(abs(b - a) / (fov / 8)))) + 1
+            pastes = []
+            for j, along in enumerate(np.linspace(a, b, n)):
+                pos = row_pos(row, float(along))
+                small = die.render((pos["x"], pos["y"]))
+                pastes.append((small, pos["x"], pos["y"]))
+                if on_frame and on_frame(i, row, small,
+                                         float(along)) and j > 0:
+                    row["end"] = float(along)
+                    row["halted"] = True
+                    break
             if on_row({
                     "i": i,
                     "n": len(rows),
@@ -490,19 +503,31 @@ class TestDieSetupMosaic(unittest.TestCase):
                              skew=0.5)
         plugin = self.run_mosaic(die, {"exposure": "Keep current"})
         self.check_corners(die)
-        kinds = [row["kind"] for row in FakeSweeper.rows]
-        self.assertEqual(kinds[0], "bottom")
-        self.assertIn("climb", kinds)
-        self.assertEqual(kinds[-1], "fill")
+        rows = FakeSweeper.rows
+        self.assertEqual([row["kind"] for row in rows],
+                         ["bottom", "left", "top"])
+        # Bottom / left stopped about a view past the die
+        c = die.corners()
+        vw, vh = die.view_wh()
+        self.assertTrue(rows[0]["halted"])
+        self.assertGreater(rows[0]["end"], c["lr"][0] + 0.5 * vw)
+        self.assertLess(rows[0]["end"], c["lr"][0] + 2 * vw)
+        self.assertTrue(rows[1]["halted"])
+        self.assertGreater(rows[1]["end"], c["ul"][1] + 0.5 * vh)
+        self.assertLess(rows[1]["end"], c["ul"][1] + 2 * vh)
+        # Top spans the die
+        self.assertGreater(rows[2]["start"],
+                           c["lr"][0] + c["ul"][0] - c["ll"][0])
+        self.assertLess(rows[2]["end"], c["ul"][0])
         self.assertAlmostEqual(plugin.summary["rotation"], 1.5, delta=0.2)
         files = os.listdir(plugin.debug_dir)
         for fn in ("mosaic.png", "mosaic.json", "mosaic_bottom_mask.png",
-                   "mosaic_top_mask.png"):
+                   "mosaic_left_mask.png", "mosaic_top_mask.png"):
             self.assertIn(fn, files)
 
     def test_mosaic_small(self):
         """
-        Die shorter than the climb step: top edge in the bottom row
+        Die about a view tall: top edge in the bottom row
         """
         self.session.xy3p.clear()
         die = self.setup_die(ll=(20.0, 30.0), width=2.0, height=1.0)
@@ -527,6 +552,71 @@ class TestDieSetupMosaic(unittest.TestCase):
             any("mosaic failed, walking the edges" in l for l in self.logs),
             self.logs)
         self.check_corners(die)
+
+
+class TestMosaicPlan(unittest.TestCase):
+    """Contour mosaic path: pure parts"""
+    VIEW = (1.0, 0.5)
+
+    def test_runout(self):
+        r = Runout(+1, past=1.0, step=0.25)
+        self.assertTrue(r.due(0.0))
+        self.assertFalse(r.update(0.0, (0.0, 0.5)))
+        self.assertFalse(r.due(0.1))
+        self.assertTrue(r.due(0.25))
+        self.assertFalse(r.update(2.0, (1.5, 2.5)))
+        # Die ended at 2.5: past it by more than a view
+        self.assertFalse(r.update(3.4, None))
+        self.assertTrue(r.update(3.6, None))
+        self.assertEqual(r.end, 2.5)
+        # Die further on (ex: debris) extends it
+        r = Runout(+1, past=1.0, step=0.25)
+        r.update(0.0, (0.0, 0.5))
+        self.assertFalse(r.update(1.6, (1.2, 1.7)))
+        self.assertEqual(r.end, 1.7)
+        # Never saw die: keep going
+        r = Runout(-1, past=1.0, step=0.25)
+        self.assertFalse(r.update(-5.0, None))
+        self.assertFalse(r.update(-3.0, (-3.5, -2.5)))
+        self.assertTrue(r.update(-4.6, None))
+
+    def test_rows(self):
+        ll = (10.0, 20.0)
+        row = bottom_row(ll, self.VIEW, 30.0, {})
+        self.assertEqual(row["axis"], "x")
+        self.assertEqual((row["y"], row["start"]), (20.0, 10.0))
+        self.assertEqual(row["end"], 41.0)
+        # Clamped to the soft limits
+        row = bottom_row(ll, self.VIEW, 30.0, {"maxs": {"x": 25.0}})
+        self.assertEqual(row["end"], 25.0)
+        row = left_row(ll, (0.0, 1.0), 12.0, self.VIEW, 30.0, {})
+        self.assertEqual(row["axis"], "y")
+        # A quarter view inside the left edge
+        self.assertEqual((row["x"], row["start"], row["end"]),
+                         (10.25, 20.0, 50.5))
+        # Rotated: from the left edge halfway up a square die
+        ydir = np.array(
+            (-math.sin(math.radians(1)), math.cos(math.radians(1))))
+        row = left_row(ll, ydir, 12.0, self.VIEW, 30.0, {})
+        self.assertAlmostEqual(row["x"],
+                               10.25 - 6.0 * math.tan(math.radians(1)))
+
+    def test_top_row(self):
+        # 12 x 14 rotated 1 degree
+        a = math.radians(1)
+        u = np.array((math.cos(a), math.sin(a)))
+        v = np.array((-math.sin(a), math.cos(a)))
+        ll = np.array((10.0, 20.0))
+        lr = ll + 12.0 * u
+        ul = ll + 14.0 * v
+        ur = lr + ul - ll
+        row = top_row(ll, lr, ul, self.VIEW, {})
+        self.assertEqual(row["axis"], "x")
+        # -X, half a view past each top corner
+        self.assertAlmostEqual(row["start"], ur[0] + 0.5)
+        self.assertAlmostEqual(row["end"], ul[0] - 0.5)
+        # On the top edge halfway across
+        self.assertAlmostEqual(row["y"], (ul[1] + ur[1]) / 2)
 
 
 class TestDieSetupCore(unittest.TestCase):
