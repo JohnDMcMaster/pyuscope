@@ -268,7 +268,7 @@ class ArgusCommon(QObject, SessionGeometry):
     imageGeometryChanged = pyqtSignal()
     # (enabled, (result list, threading.Event)), see set_crop_enabled()
     setCropEnabled = pyqtSignal(bool, object)
-    # (wh, persist, (result list, threading.Event)), see set_camera_resolution()
+    # (wh, persist, (result list, threading.Event, allow_busy)), see set_camera_resolution()
     setCameraResolution = pyqtSignal(object, bool, object)
     # list of scan hconfigs, see ScriptingPlugin.run_planner_hconfig()
     runPlannerHConfigs = pyqtSignal(object, object)
@@ -604,23 +604,29 @@ class ArgusCommon(QObject, SessionGeometry):
         finally:
             ev.set()
 
-    def set_camera_resolution(self, wh, persist=True):
+    def set_camera_resolution(self, wh, persist=True, allow_busy=()):
         """
         Thread safe: the pipeline is reconfigured in the GUI thread
         """
         if threading.get_ident() == self.main_thread:
-            return super().set_camera_resolution(wh, persist=persist)
+            return super().set_camera_resolution(wh,
+                                                 persist=persist,
+                                                 allow_busy=allow_busy)
         box = []
         ev = threading.Event()
-        self.setCameraResolution.emit(wh, bool(persist), (box, ev))
+        self.setCameraResolution.emit(wh, bool(persist),
+                                      (box, ev, tuple(allow_busy)))
         ev.wait()
         if box and isinstance(box[0], Exception):
             raise box[0]
 
     def _set_camera_resolution_slot(self, wh, persist, box_ev):
-        box, ev = box_ev
+        box, ev, allow_busy = box_ev
         try:
-            SessionGeometry.set_camera_resolution(self, wh, persist=persist)
+            SessionGeometry.set_camera_resolution(self,
+                                                  wh,
+                                                  persist=persist,
+                                                  allow_busy=allow_busy)
         except Exception as e:
             box.append(e)
         finally:

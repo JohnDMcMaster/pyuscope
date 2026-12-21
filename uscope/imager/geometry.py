@@ -24,7 +24,7 @@ class SessionGeometry:
             return None
         return self.vidpip.imager_aplugin.resolution_selector()
 
-    def reconfigure_geometry(self, resolution=None):
+    def reconfigure_geometry(self, resolution=None, allow_busy=()):
         """
         See GstImagerPipeline.reconfigure_geometry()
         Returns True if the geometry changed
@@ -33,16 +33,19 @@ class SessionGeometry:
         if self.imager is None or not hasattr(self.vidpip,
                                               "reconfigure_geometry"):
             return False
-        if not self.vidpip.reconfigure_geometry(resolution=resolution):
+        if not self.vidpip.reconfigure_geometry(resolution=resolution,
+                                                allow_busy=allow_busy):
             return False
         self.geometry_changed()
         return True
 
-    def set_camera_resolution(self, wh, persist=True):
+    def set_camera_resolution(self, wh, persist=True, allow_busy=()):
         """
         wh: (w, h) or None for the default (microscope.j5 or camera max)
         Applied immediately
         persist: False for a temporary change (ex: calibrating every resolution)
+        allow_busy: activities that may be running (see geometry_busy()), ex:
+            ("autofocus", ) for autofocus switching its own resolution
         """
         selector = self.resolution_selector()
         if selector is None:
@@ -51,7 +54,9 @@ class SessionGeometry:
         if not selector.can_select():
             raise ValueError(selector.unavailable_reason())
         selector.set_override(
-            wh, apply=lambda r: self.reconfigure_geometry(resolution=r))
+            wh,
+            apply=lambda r: self.reconfigure_geometry(resolution=r,
+                                                      allow_busy=allow_busy))
         if persist:
             self.camera_resolution_saved()
 

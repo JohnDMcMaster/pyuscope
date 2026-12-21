@@ -7,6 +7,7 @@ Used by the minimap tab (explore) and die setup (rough die mosaic)
 session: ArgusCommon or HeadlessSession
 """
 
+from uscope.imager.camera_hold import camera_hold
 from uscope.microscope import MicroscopeStop
 from uscope.minimap import (PositionTimeline, PushbroomRow, canonical_frame,
                             canonical_strip, fit_latency, frame_shifts,
@@ -22,8 +23,9 @@ import numpy as np
 
 # Vibration from the move to the start of a row
 TSETTLE = 0.2
-# Camera resolution switch (lip-vm2: 0.3 - 0.5 s measured)
-TCAMERA = 0.5
+# Camera resolution switch, settling included (lip-vm2: 0.3 - 0.5 s switch,
+# settled 0.7 s later)
+TCAMERA = 1.0
 # Use a row's latency fit if frames dead reckon within this many fields of view
 FIT_MAX_ERR = 0.05
 # Correlate / fit latency rounds per row
@@ -68,14 +70,16 @@ def sweep_direction(motion, axis="x"):
 
 def camera_wh(session, x_view, mm_per_pix):
     """Resolution pushbroom would switch the camera to, or None"""
-    selector = session.resolution_selector()
-    if selector is None or not selector.can_select():
+    hold = camera_hold(session)
+    selector = hold.selector()
+    if selector is None:
         return None
     min_w = int(math.ceil(x_view / mm_per_pix))
+    # Already lowered (ex: nested in an autofocus hold): pick from the user's
+    base = hold.base_wh()
     return pushbroom_resolution([(r["width"], r["height"])
-                                 for r in selector.resolutions],
-                                tuple(selector.selected_wh()),
-                                session.usc.imager.cropped_wh()[0], min_w)
+                                 for r in selector.resolutions], base,
+                                hold.cropped_wh(base)[0], min_w)
 
 
 def estimate(session, rows, velocity, camera):
@@ -302,10 +306,14 @@ class Sweeper:
         motion = self.session.motion_thread.motion
         motion.register_status_cb(motion_status)
         latency = self.args["latency"]
-        restore_wh = None
         try:
-            with se:
-                restore_wh = self.camera()
+            # Lowest camera resolution that still fills map frames: higher
+            # frame rate => smaller steps between frames
+            with se, camera_hold(self.session) as hold:
+                hold.switch(
+                    camera_wh(self.session, self.args["x_view"],
+                              self.args["mm_per_pix"]), self.log,
+                    "pushbroom")
                 wait_move = self.move(rows[0])
                 i = 0
                 while i < len(rows):
@@ -352,35 +360,3 @@ class Sweeper:
                         wait_move = self.move(rows[i])
         finally:
             motion.unregister_status_cb(motion_status)
-            if restore_wh is not None:
-                try:
-                    self.session.set_camera_resolution(restore_wh[0],
-                                                       persist=False)
-                except Exception as e:
-                    self.log("pushbroom: failed to restore camera resolution: %s"
-                             % (e, ))
-
-    def camera(self):
-        """
-        Temporarily switch to the lowest camera resolution that still fills
-        map frames: higher frame rate => smaller steps between frames
-        Return (resolution to restore, ) or None if not switched
-        """
-        session = self.session
-        selector = session.resolution_selector()
-        if selector is None or not selector.can_select():
-            return None
-        current = tuple(selector.selected_wh())
-        wh = camera_wh(session, self.args["x_view"], self.args["mm_per_pix"])
-        if wh is None:
-            return None
-        restore = selector.override
-        try:
-            session.set_camera_resolution(wh, persist=False)
-        except Exception as e:
-            self.log("pushbroom: keeping camera at %ux%u: %s" %
-                     (current[0], current[1], e))
-            return None
-        self.log("pushbroom: camera %ux%u (was %ux%u)" %
-                 (wh[0], wh[1], current[0], current[1]))
-        return (restore, )

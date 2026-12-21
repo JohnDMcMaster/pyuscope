@@ -526,9 +526,10 @@ class GstImagerPipeline:
             return None
         return ret
 
-    def geometry_busy(self):
+    def geometry_busy(self, allow=()):
         """
         Why the image geometry can't be changed right now, or None
+        allow: reasons to ignore (ex: "autofocus" switching its own resolution)
         """
         if self.recorder is not None and self.recorder.is_recording():
             return "video recording"
@@ -536,19 +537,22 @@ class GstImagerPipeline:
         if session.is_planner_running():
             return "scan"
         thread = getattr(session, "image_processing_thread", None)
-        if thread is not None and thread.autofocus_running:
+        if (thread is not None and thread.autofocus_running
+                and "autofocus" not in allow):
             return "autofocus"
         taking_snapshot = getattr(session, "is_taking_snapshot", None)
         if taking_snapshot is not None and taking_snapshot():
             return "snapshot"
         return None
 
-    def reconfigure_geometry(self, resolution=None):
+    def reconfigure_geometry(self, resolution=None, allow_busy=()):
         """
         Apply a new camera resolution and / or the current crop (crop_tblr())
         to the running pipeline
         resolution: {"width", "height", "esize"} (see ResolutionSelector), None => keep
             Optional "encoding": v4l2 stream encoding to request (see EncodingSelector)
+
+        allow_busy: see geometry_busy() allow
 
         Returns True if anything changed
         Raises GeometryBusy if a scan, snapshot, recording or autofocus is active
@@ -557,12 +561,15 @@ class GstImagerPipeline:
         Call from the thread that runs the pipeline / video widgets (Argus: GUI thread)
         """
         with self.restart_lock:
-            return self._reconfigure_geometry(resolution)
+            return self._reconfigure_geometry(resolution, allow_busy)
 
-    def _reconfigure_geometry(self, resolution):
-        busy = self.geometry_busy()
-        if busy:
-            raise GeometryBusy(f"Can't change image geometry during {busy}")
+    def _reconfigure_geometry(self, resolution, allow_busy=()):
+        def check_busy():
+            busy = self.geometry_busy(allow=allow_busy)
+            if busy:
+                raise GeometryBusy(
+                    f"Can't change image geometry during {busy}")
+
         imagerj = self.usc.imager.j
         old_imagerj = copy.deepcopy(imagerj)
         old_raw_wh = self.usc.imager.raw_wh()
@@ -576,6 +583,7 @@ class GstImagerPipeline:
                     resolution.get("encoding") is not None and
                     resolution["encoding"] != imagerj.get("v4l2_encoding"))
         if new_source:
+            check_busy()
             self.apply_resolution(resolution)
         try:
             crop = self.usc.imager.crop_tblr()
@@ -584,8 +592,12 @@ class GstImagerPipeline:
             imagerj.clear()
             imagerj.update(old_imagerj)
             raise
-        if not new_source and crop == self.videocrop_tblr():
-            return False
+        if not new_source:
+            # Ex: crop listeners following a resolution switch: nothing to do
+            # isn't busy
+            if crop == self.videocrop_tblr():
+                return False
+            check_busy()
 
         properties = getattr(self.session, "imager_properties", None)
         prop_cache = properties.get_prop_cache() if properties else None

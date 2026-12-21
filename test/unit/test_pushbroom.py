@@ -293,6 +293,37 @@ class TestSweeper(unittest.TestCase):
         mt.pos()
         self.assertLess(mt.motor["x"], 3.0)
 
+    def test_camera(self):
+        """
+        Lowest resolution still filling map frames (128 pixels), put back
+        after, also when the sweep fails
+        """
+        from test_camera_hold import FakeSelector, LIP_VM2
+        row = {"y": 2.5, "start": 1.0, "end": 6.0}
+        sweeper, mt = self.sweeper([row], 0.0, {"x": 1.0, "y": 2.5})
+        session = sweeper.session
+        selector = FakeSelector(session, LIP_VM2, (3840, 2160))
+        sets = []
+
+        def set_camera_resolution(wh, persist=True, allow_busy=()):
+            sets.append((wh, persist))
+            selector.override = wh
+
+        session.resolution_selector = lambda: selector
+        session.set_camera_resolution = set_camera_resolution
+        session.usc = types.SimpleNamespace(imager=types.SimpleNamespace(
+            cropped_wh=lambda: (selector.selected_wh()[0] * 3 // 4,
+                                selector.selected_wh()[1])))
+
+        def on_frame(i, row, small, along):
+            self.assertEqual(selector.selected_wh(), (640, 360))
+            if along is not None and along > 2.0:
+                raise ValueError("boom")
+
+        with self.assertRaises(ValueError):
+            sweeper.run(FakeStopEvent(), lambda _r: None, on_frame)
+        self.assertEqual(sets, [((640, 360), False), (None, False)])
+
 
 class TestHelpers(unittest.TestCase):
     def test_stopping_distance(self):

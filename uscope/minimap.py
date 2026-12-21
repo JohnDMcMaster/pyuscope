@@ -16,6 +16,8 @@ Coordinates
 Pure numpy / PIL: no Qt
 """
 
+from uscope.imager.camera_hold import binned_resolutions
+
 from collections import OrderedDict
 import bisect
 import itertools
@@ -231,22 +233,14 @@ def pushbroom_resolution(resolutions, current_wh, cropped_w, min_w):
     Lowest camera resolution whose frames are still at least min_w pixels
     wide after crop: faster frame rate
     resolutions: [(w, h), ...] the camera can select
-    Only binned versions of the current mode: same aspect ratio and evenly
-    dividing the largest such mode. Others may see a different part of the
-    sensor (field of view isn't recalculated per resolution)
+    Only binned versions of the current mode (see binned_resolutions())
     cropped_w: current frame width after crop
     Return (w, h) or None to keep the current resolution
     """
-    cw, ch = current_wh
-    same = [(w, h) for w, h in resolutions if w * ch == h * cw]
-    if not same:
-        return None
-    biggest = max(same)[0]
-    if biggest % cw:
-        return None
+    cw = current_wh[0]
     # Never up: slower
-    ok = [(w, h) for w, h in same
-          if w <= cw and biggest % w == 0 and cropped_w * w / cw >= min_w]
+    ok = [(w, h) for w, h in binned_resolutions(resolutions, current_wh)
+          if cropped_w * w / cw >= min_w]
     if not ok:
         return None
     ret = min(ok)

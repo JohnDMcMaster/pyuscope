@@ -108,7 +108,7 @@ class TestScripts(HeadlessTestCase):
         self.host.done_event.clear()
         # videotestsrc doesn't respond to Z motion. Supply a focus peak but
         # still exercise the real captures, moves and script completion.
-        def focus_curve(images, log=None, verbose=False):
+        def focus_curve(images, log=None, verbose=False, blur=None):
             return [(z, -abs(z)) for z, _image in images]
 
         with mock.patch("uscope.imager.autofocus.score_images", focus_curve):
@@ -475,6 +475,21 @@ class TestGeometry(HeadlessTestCase):
             del session.is_planner_running
         self.assertEqual(session.usc.imager.raw_wh(), (800, 750))
         self.assertEqual(self.pipeline_wh()["caps"], (800, 750))
+
+    def test_busy_allow(self):
+        """Autofocus switches its own resolution"""
+        session = self.session
+        thread = session.image_processing_thread
+        thread.autofocus_running = True
+        try:
+            with self.assertRaises(GeometryBusy):
+                session.reconfigure_geometry(resolution=self.HALF)
+            self.assertTrue(
+                session.reconfigure_geometry(resolution=self.HALF,
+                                             allow_busy=("autofocus", )))
+        finally:
+            thread.autofocus_running = False
+        self.assertEqual(self.image_size(), (400, 375))
 
     def test_revert(self):
         session = self.session
