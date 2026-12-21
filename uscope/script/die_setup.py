@@ -43,6 +43,7 @@ from uscope.imagep.die_finder import (
     xy3p_corners,
 )
 from uscope.imager.autofocus import AutoStacker
+from uscope.imager.camera_hold import camera_hold
 from uscope.microscope import MicroscopeStop, StopEvent
 from uscope.minimap import Minimap
 from uscope.planner.planner_util import microscope_to_planner_config
@@ -324,19 +325,21 @@ class Plugin(ScriptingPlugin):
 
         if self.has_z:
             z = start["z"]
-            for name in ("ul", "ll", "lr"):
-                pos = dict(positions[name])
-                seed = self.nearest_focus(pos)
-                if seed is not None:
-                    pos["z"] = seed
-                self.move_absolute(pos)
-                if vals["autofocus_corners"] == "Yes":
-                    self.log(f"Autofocusing {name}")
-                    self.autofocus_here()
-                    z = self.position()["z"]
-                elif seed is not None:
-                    z = seed
-                positions[name]["z"] = z
+            # One autofocus camera resolution switch for all corners
+            with camera_hold(self.session):
+                for name in ("ul", "ll", "lr"):
+                    pos = dict(positions[name])
+                    seed = self.nearest_focus(pos)
+                    if seed is not None:
+                        pos["z"] = seed
+                    self.move_absolute(pos)
+                    if vals["autofocus_corners"] == "Yes":
+                        self.log(f"Autofocusing {name}")
+                        self.autofocus_here()
+                        z = self.position()["z"]
+                    elif seed is not None:
+                        z = seed
+                    positions[name]["z"] = z
 
         for name in ("ll", "ul", "lr"):
             self.log("XY3P %s: %s" %

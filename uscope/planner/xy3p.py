@@ -7,11 +7,13 @@ corner (ie field of view centers). The planner wants the scan area itself:
 planner_corners() extends each by half a view
 """
 
+from uscope.imager.camera_hold import camera_hold
 from uscope.microscope import StopEvent, MicroscopeStop
 from uscope.planner.planner import Planner
 from uscope.planner.planner_util import microscope_to_planner_config
 
 from collections import OrderedDict
+import contextlib
 import threading
 
 CORNER_NAMES = ("ll", "ul", "lr")
@@ -115,26 +117,31 @@ def autofocus_corners_then(microscope,
                            autofocus,
                            set_corner,
                            then=None,
-                           corner_names=AF_CORNER_NAMES):
+                           corner_names=AF_CORNER_NAMES,
+                           hold=None):
     """
     Autofocus each corner then call then()
     go_corner(name): blocks until the stage is at the corner
     autofocus(): blocks until done
     set_corner(name): record the focused position as the corner
+    hold: context held around the corners, released before then(), ex:
+        camera_hold(session): the camera switches resolution once for all
+        corners
     Returns False if cancelled by a microscope stop
     Blocking, call from a worker thread
     """
     try:
         with StopEvent(microscope) as se:
-            for corner_name in corner_names:
-                se.poll()
-                go_corner(corner_name)
+            with hold or contextlib.nullcontext():
+                for corner_name in corner_names:
+                    se.poll()
+                    go_corner(corner_name)
 
-                se.poll()
-                autofocus()
+                    se.poll()
+                    autofocus()
 
-                se.poll()
-                set_corner(corner_name)
+                    se.poll()
+                    set_corner(corner_name)
 
             se.poll()
             if then:
@@ -295,4 +302,5 @@ class XY3PPlanner:
             go_corner=self.move_to_corner,
             autofocus=self.autofocus,
             set_corner=lambda corner_name: self.set_corner(corner_name),
-            then=run)
+            then=run,
+            hold=camera_hold(self.session))
