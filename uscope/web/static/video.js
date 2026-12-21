@@ -7,6 +7,7 @@
 // video.configure({width: 640});
 //
 // Reconnects by itself (server restart, camera restart, network drop)
+// except after a policy close (1008: bad token / options): stops
 // Disconnects while the page is hidden (saves bandwidth on phones)
 
 const PING_PERIOD = 5000;
@@ -14,6 +15,8 @@ const PING_PERIOD = 5000;
 const DEAD_TIMEOUT = 15000;
 const RETRY_MIN = 500;
 const RETRY_MAX = 5000;
+// Server closes: retrying won't help
+const CLOSE_POLICY = 1008;
 
 export function wsUrl(path, params = {}) {
     // Relative + ws / wss by scheme: works behind a reverse proxy
@@ -40,6 +43,8 @@ export class VideoStream {
         this.retryTimer = null;
         this.pingTimer = null;
         this.lastRx = 0;
+        // configure() while connecting: sent once open (the URL had the old options)
+        this.configDirty = false;
         // Latest frame wins here too: don't queue up blobs while the img decodes
         this.decoding = false;
         this.pending = null;
@@ -61,14 +66,25 @@ export class VideoStream {
     stop() {
         this.running = false;
         this.disconnect();
+        // The img keeps showing the decoded frame
+        if (this.url && !this.decoding) {
+            URL.revokeObjectURL(this.url);
+            this.url = null;
+        }
         this.setState("stopped");
     }
 
     // {width, height, quality, fps}: kept for reconnects
     configure(options) {
         Object.assign(this.options, options);
-        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        if (!this.ws) {
+            // Next connect() puts them in the URL
+            return;
+        }
+        if (this.ws.readyState === WebSocket.OPEN) {
             this.ws.send(JSON.stringify({type: "config", ...options}));
+        } else {
+            this.configDirty = true;
         }
     }
 
@@ -92,27 +108,47 @@ export class VideoStream {
         const ws = new WebSocket(wsUrl("api/v1/video", this.options));
         ws.binaryType = "blob";
         this.ws = ws;
+        this.configDirty = false;
         this.lastRx = Date.now();
+        ws.onopen = () => {
+            if (ws !== this.ws || !this.configDirty) {
+                return;
+            }
+            this.configDirty = false;
+            ws.send(JSON.stringify({type: "config", ...this.options}));
+        };
         ws.onmessage = (ev) => {
             if (ws !== this.ws) {
                 return;
             }
             this.lastRx = Date.now();
             if (typeof ev.data === "string") {
-                this.message(JSON.parse(ev.data));
+                let msg;
+                try {
+                    msg = JSON.parse(ev.data);
+                } catch (e) {
+                    console.warn("video: bad message", e);
+                    return;
+                }
+                if (msg && typeof msg === "object") {
+                    this.message(msg);
+                }
             } else {
                 this.retryDelay = RETRY_MIN;
                 this.setState("live");
                 this.frame(ev.data);
             }
         };
-        ws.onclose = () => {
+        ws.onclose = (ev) => {
             if (ws !== this.ws) {
                 return;
             }
-            this.ws = null;
-            clearInterval(this.pingTimer);
-            this.pingTimer = null;
+            this.disconnect();
+            if (ev.code === CLOSE_POLICY) {
+                console.warn("video: refused by the server, not retrying", ev.reason);
+                this.stop();
+                return;
+            }
             this.scheduleReconnect();
         };
         this.pingTimer = setInterval(() => this.ping(), PING_PERIOD);
@@ -123,6 +159,9 @@ export class VideoStream {
         this.retryTimer = null;
         clearInterval(this.pingTimer);
         this.pingTimer = null;
+        this.configDirty = false;
+        // From the old connection (may have another geometry)
+        this.pending = null;
         if (this.ws) {
             const ws = this.ws;
             this.ws = null;
@@ -188,6 +227,11 @@ export class VideoStream {
 
     frameShown() {
         this.decoding = false;
+        if (!this.running && this.url) {
+            // Stopped while decoding: release the last frame
+            URL.revokeObjectURL(this.url);
+            this.url = null;
+        }
         if (this.pending) {
             const blob = this.pending;
             this.pending = null;

@@ -264,6 +264,27 @@ class TestFallback(VideoTestCase):
             config = [m for m in messages if m["type"] == "config"][-1]
             self.assertEqual(config["options"]["quality"], 20)
 
+    def test_invalid_json(self):
+        with self.connect() as ws:
+            for send, payload, detail in (
+                (ws.send_text, "{", "invalid JSON"),
+                (ws.send_text, "null", "expected object"),
+                (ws.send_bytes, b'{"type": "ping"}', "text message"),
+            ):
+                send(payload)
+                messages, _frames = collect(
+                    ws, frames=0, pred=lambda m: m["type"] == "error")
+                errors = [m for m in messages if m["type"] == "error"]
+                self.assertIn(detail, errors[0]["detail"])
+            # Still streaming and configurable
+            ws.send_json({"type": "config", "quality": 30})
+            messages, frames = collect(ws,
+                                       pred=lambda m: m["type"] == "config")
+            config = [m for m in messages if m["type"] == "config"][-1]
+            self.assertEqual(config["options"]["quality"], 30)
+            self.assertEqual(len(frames), 1)
+        self.wait_no_streams()
+
     def test_busy_fps(self):
         stream = video.FallbackStream(self.manager,
                                       dict(video.DEFAULT_OPTIONS, fps=20))

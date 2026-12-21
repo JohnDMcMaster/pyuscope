@@ -16,6 +16,10 @@ The branch stays linked while the camera restarts: it stops / starts with the pi
 No pipeline (ex: mock imager): a thread grabs frames from the imager at a low rate
 
 Each client only keeps the latest frame: slow clients drop frames instead of lagging
+
+Camera work (stream start / stop: may wait out a camera restart) runs in the
+manager's own bounded workers, never in the event loop's default executor
+used by web control (jog, STOP)
 """
 
 from uscope.web.events import json_safe
@@ -24,6 +28,10 @@ from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
 from collections import deque
 from io import BytesIO
 import asyncio
+import anyio
+import concurrent.futures
+import json
+import queue
 import threading
 import time
 import traceback
@@ -49,6 +57,15 @@ OPTION_CAPS = {
 BUSY_FPS = 2.0
 # Imager.get() is a full capture: keep it slow
 FALLBACK_MAX_FPS = 2.0
+# VideoManager.close(): max wait for video workers (ex: stuck camera restart)
+CLOSE_TIMEOUT = 5.0
+
+
+class VideoUnavailable(RuntimeError):
+    """
+    Stream couldn't start or was shut down while starting
+    """
+    pass
 
 
 def parse_options(options, updates, strict=True):
@@ -176,6 +193,15 @@ class Stream:
         self.frame_wh = None
         self.frames = 0
         self.error = None
+        # Below: VideoManager state, under manager.lock
+        # Resolved once start() returned (exception: start failed)
+        self.started = concurrent.futures.Future()
+        # Clients waiting for start(): keep it from being stopped
+        self.pending = 0
+        # start() succeeded
+        self.running = False
+        # Out of manager.streams (unused, failed, shutdown): stopped once started
+        self.retired = False
 
     def max_wh(self):
         return self.options["width"], self.options["height"]
@@ -233,9 +259,11 @@ class Stream:
         """
         Unusable: clients reconnect and get a new stream
         """
-        if self.error is not None:
-            return
-        self.error = error
+        # Can be reported by several streaming threads at once
+        with self.lock:
+            if self.error is not None:
+                return
+            self.error = error
         self.manager.log(f"Video: stream failed: {error}")
         self.manager.stream_failed(self)
         for client in self._clients():
@@ -348,11 +376,13 @@ class GstStream(Stream):
                                   None) or self.tee.get_request_pad
             self.tee_pad = request_pad("src_%u")
             try:
+                # Activate the sink before the live tee can push into it.
+                # A push into an inactive pad can return FLUSHING upstream.
+                if not self.bin.sync_state_with_parent():
+                    raise RuntimeError("Failed to start video branch")
                 if self.tee_pad.link(self.bin.get_static_pad(
                         "sink")) != Gst.PadLinkReturn.OK:
                     raise RuntimeError("Failed to link video branch to tee")
-                if not self.bin.sync_state_with_parent():
-                    raise RuntimeError("Failed to start video branch")
             except Exception:
                 self.teardown()
                 raise
@@ -551,10 +581,78 @@ def PreviewBin(on_error):
     return _preview_bin_class(on_error)
 
 
+class VideoWorkers:
+    """
+    Bounded pool for blocking video work (stream start / stop)
+    Separate from the event loop's default executor: web jog / STOP never
+    wait behind a camera restart
+    Daemon threads: a stuck camera can't hang process exit
+    """
+
+    def __init__(self, max_workers, name="web-video"):
+        self.max_workers = max_workers
+        self.name = name
+        self.lock = threading.Lock()
+        self.queue = queue.SimpleQueue()
+        self.threads = []
+        self.closed = False
+
+    def submit(self, fn, *args):
+        """
+        Returns a concurrent.futures.Future
+        Raises RuntimeError after shutdown()
+        """
+        future = concurrent.futures.Future()
+        with self.lock:
+            if self.closed:
+                raise RuntimeError("video workers shut down")
+            self.queue.put((future, fn, args))
+            if len(self.threads) < self.max_workers:
+                thread = threading.Thread(
+                    target=self.run,
+                    name=f"{self.name}-{len(self.threads)}",
+                    daemon=True)
+                self.threads.append(thread)
+                thread.start()
+        return future
+
+    def run(self):
+        while True:
+            item = self.queue.get()
+            if item is None:
+                return
+            future, fn, args = item
+            if not future.set_running_or_notify_cancel():
+                continue
+            try:
+                result = fn(*args)
+            except BaseException as e:
+                future.set_exception(e)
+            else:
+                future.set_result(result)
+
+    def shutdown(self, timeout):
+        """
+        Queued work still runs. Waits up to timeout
+        Returns True if all workers exited
+        """
+        with self.lock:
+            self.closed = True
+            threads = list(self.threads)
+        for _thread in threads:
+            self.queue.put(None)
+        deadline = time.monotonic() + timeout
+        for thread in threads:
+            thread.join(max(0.0, deadline - time.monotonic()))
+        return not any(thread.is_alive() for thread in threads)
+
+
 class VideoManager:
     """
-    Streams by options. subscribe() / unsubscribe() block (attach / detach):
-    call them from a worker thread
+    Streams by options
+    subscribe_async() / unsubscribe() don't block on the camera: streams start
+    and stop in video workers. Concurrent subscribers to a starting stream
+    share its start
     """
     # More distinct option sets share the closest existing stream
     MAX_STREAMS = 4
@@ -562,8 +660,11 @@ class VideoManager:
     def __init__(self, session):
         self.session = session
         self.lock = threading.Lock()
-        # options_key() => Stream
+        # options_key() => Stream (including streams still starting)
         self.streams = {}
+        self.closed = False
+        # A start per stream at most, plus room for stops
+        self.workers = VideoWorkers(self.MAX_STREAMS + 2)
 
     def mode(self):
         return "gst" if self.session.vidpip is not None else "fallback"
@@ -575,87 +676,224 @@ class VideoManager:
         session = self.session
         if session.is_planner_running():
             return True
+        operations = getattr(session, "operations", None)
+        if operations is not None and any(
+                op["kind"] in ("die_setup", "scan", "source", "autofocus")
+                for op in operations.status()):
+            return True
         taking_snapshot = getattr(session, "is_taking_snapshot", None)
         return bool(taking_snapshot and taking_snapshot())
 
     def run_async(self, fn, *args):
-        threading.Thread(target=fn, args=args, daemon=True).start()
+        """
+        fn(*args) in a video worker. Never blocks the caller
+        (ex: streaming thread, event loop)
+        """
+        try:
+            self.workers.submit(fn, *args)
+        except RuntimeError:
+            # Shut down: still finish (ex: detach a branch)
+            threading.Thread(target=fn, args=args, daemon=True).start()
 
     def _new_stream(self, options):
+        """
+        Not started. Called with self.lock held: no blocking calls
+        """
         if self.session.vidpip is not None:
-            stream = GstStream(self, options)
-        else:
-            stream = FallbackStream(self, options)
-        stream.start()
-        return stream
+            return GstStream(self, options)
+        return FallbackStream(self, options)
 
-    def subscribe(self, client, options):
+    def _start_stream(self, stream):
+        """
+        Video worker. Slow: GstStream waits out a camera restart (restart_lock)
+        """
+        with self.lock:
+            cancelled = stream.retired
+        if cancelled:
+            # Ex: shutdown while queued
+            self._start_finished(stream,
+                                 VideoUnavailable("video stream cancelled"))
+            return
+        try:
+            stream.start()
+        except Exception as e:
+            traceback.print_exc()
+            self._start_finished(stream, e)
+            return
+        self._start_finished(stream)
+
+    def _start_finished(self, stream, error=None):
+        with self.lock:
+            if error is None:
+                stream.running = True
+                # Retired while starting (ex: shutdown): nobody else stops it
+                stop = stream.retired
+            else:
+                if stream.error is None:
+                    stream.error = f"start failed: {error}"
+                self._retire(stream)
+                stop = False
+        if error is not None and not isinstance(error, VideoUnavailable):
+            self.log(f"Video: stream start failed: {error}")
+        if stop:
+            stream.stop()
+        # Waiters attach (or fail) in _attach()
+        if error is None:
+            stream.started.set_result(None)
+        else:
+            stream.started.set_exception(error)
+
+    def _retire(self, stream):
+        """
+        Caller holds self.lock. Takes stream out of service
+        Returns True if the caller should stop it
+        (not started yet: _start_finished() does)
+        """
+        key = options_key(stream.options)
+        if self.streams.get(key) is stream:
+            del self.streams[key]
+        if stream.retired:
+            return False
+        stream.retired = True
+        return stream.running
+
+    def _subscribe(self, client, options):
         """
         Move client to a stream for options (created if needed)
         and send it a config message
-        Returns the options of the stream it got
+        Doesn't block on the camera: a new stream starts in a video worker
+        Returns a concurrent.futures.Future: the options of the stream it got
+        (VideoUnavailable: the stream couldn't start, client keeps its stream)
         """
         options = dict(options)
-        to_stop = None
+        done = concurrent.futures.Future()
         with self.lock:
+            if self.closed:
+                done.set_exception(VideoUnavailable("video shut down"))
+                return done
             if client.closed:
-                return dict(options)
+                done.set_result(options)
+                return done
             old = client.stream
-            if old is not None and old.error is None and options_key(
+            if old is not None and not old.retired and options_key(
                     old.options) == options_key(options):
                 client.offer_message({
                     "type": "config",
                     "options": dict(old.options)
                 })
-                return dict(old.options)
+                done.set_result(dict(old.options))
+                return done
             stream = self.streams.get(options_key(options))
+            # Starting streams count too
             if stream is None and len(self.streams) >= self.MAX_STREAMS:
                 stream = min(
                     self.streams.values(),
                     key=lambda s: options_distance(s.options, options))
-            if stream is None:
+            new = stream is None
+            if new:
                 stream = self._new_stream(options)
                 self.streams[options_key(options)] = stream
-            if old is not None:
-                to_stop = self._remove_client(old, client)
-            client.stream = stream
-            client.options = dict(stream.options)
-            client.offer_message({
-                "type": "config",
-                "options": dict(stream.options)
-            })
-            # Then info (if known)
-            stream.add_client(client)
-        if to_stop:
-            to_stop.stop()
-        return dict(stream.options)
+            stream.pending += 1
+        if new:
+            try:
+                self.workers.submit(self._start_stream, stream)
+            except RuntimeError as e:
+                # Shut down since the check above
+                self._start_finished(stream, VideoUnavailable(str(e)))
+        # Right away if already started
+        stream.started.add_done_callback(
+            lambda _f: self._attach(client, stream, done))
+        return done
+
+    def _attach(self, client, stream, done):
+        """
+        stream started (or failed to): move client to it
+        Runs in the thread that finished the start, or the subscriber's
+        Always resolves done, even if the subscriber is gone (cancelled)
+        """
+        to_stop = []
+        try:
+            with self.lock:
+                stream.pending -= 1
+                # Never retired for lack of clients while pending:
+                # failed or shut down
+                if stream.retired:
+                    raise VideoUnavailable(stream.error or
+                                           "video stream stopped")
+                old = client.stream
+                if client.closed:
+                    # Unsubscribed while it started
+                    if not stream.clients and not stream.pending and self._retire(
+                            stream):
+                        to_stop.append(stream)
+                elif old is not stream:
+                    if old is not None and self._remove_client(old, client):
+                        to_stop.append(old)
+                    client.stream = stream
+                    client.options = dict(stream.options)
+                    client.offer_message({
+                        "type": "config",
+                        "options": dict(stream.options)
+                    })
+                    # Then info (if known)
+                    stream.add_client(client)
+                else:
+                    # Ex: MAX_STREAMS: closest stream is the one it has
+                    client.offer_message({
+                        "type": "config",
+                        "options": dict(stream.options)
+                    })
+                options = dict(stream.options)
+            for s in to_stop:
+                self.run_async(s.stop)
+            done.set_result(options)
+        except BaseException as e:
+            done.set_exception(e)
+
+    def subscribe(self, client, options):
+        """
+        Blocking subscribe (call from a worker thread)
+        Returns the options of the stream it got
+        """
+        return self._subscribe(client, options).result()
+
+    async def subscribe_async(self, client, options):
+        """
+        Returns the options of the stream it got
+        Cancelling the caller doesn't cancel the subscription:
+        unsubscribe() to undo it
+        """
+        future = self._subscribe(client, options)
+        return await asyncio.shield(asyncio.wrap_future(future))
 
     def _remove_client(self, stream, client):
         """
-        Returns the stream if it should be stopped
+        Caller holds self.lock
+        Returns True if the stream should be stopped
         """
-        if stream.remove_client(client):
-            return None
-        if self.streams.get(options_key(stream.options)) is stream:
-            del self.streams[options_key(stream.options)]
-        return stream
+        if stream.remove_client(client) or stream.pending:
+            return False
+        return self._retire(stream)
 
     def unsubscribe(self, client):
+        """
+        Doesn't block: an unused stream stops in a video worker
+        """
         with self.lock:
             client.closed = True
             stream = client.stream
             client.stream = None
             if stream is None:
                 return
-            to_stop = self._remove_client(stream, client)
-        if to_stop:
-            to_stop.stop()
+            stop = self._remove_client(stream, client)
+        if stop:
+            self.run_async(stream.stop)
 
     def stream_failed(self, stream):
         with self.lock:
-            if self.streams.get(options_key(stream.options)) is stream:
-                del self.streams[options_key(stream.options)]
-        self.run_async(stream.stop)
+            stop = self._retire(stream)
+        if stop:
+            self.run_async(stream.stop)
 
     def settings(self):
         mode = self.mode()
@@ -678,12 +916,22 @@ class VideoManager:
             streams = [stream.status() for stream in self.streams.values()]
         return dict(self.settings(), streams=streams)
 
-    def close(self):
+    def close(self, timeout=CLOSE_TIMEOUT):
+        """
+        Stops all streams. Waits up to timeout for video work
+        (ex: a start waiting out a camera restart stops its stream when done)
+        Returns True if all video work finished
+        """
         with self.lock:
+            self.closed = True
             streams = list(self.streams.values())
-            self.streams = {}
-        for stream in streams:
-            stream.stop()
+            to_stop = [stream for stream in streams if self._retire(stream)]
+        for stream in to_stop:
+            self.run_async(stream.stop)
+        ret = self.workers.shutdown(timeout)
+        if not ret:
+            self.log("Video: shutdown timed out (camera busy?)")
+        return ret
 
 
 """
@@ -691,14 +939,21 @@ Routes
 """
 
 
-async def run_blocking(fn, *args):
+def parse_message(message):
     """
-    fn(*args) in a worker thread
-    Runs to completion even if the caller is cancelled (ex: client gone):
-    a cancelled run_in_executor() future that hasn't started never runs
+    Returns the dict in an ASGI websocket.receive message
+    Raises ValueError
     """
-    loop = asyncio.get_running_loop()
-    return await asyncio.shield(loop.run_in_executor(None, fn, *args))
+    text = message.get("text")
+    if text is None:
+        raise ValueError("expected a JSON text message")
+    try:
+        msg = json.loads(text)
+    except ValueError:
+        raise ValueError("invalid JSON")
+    if not isinstance(msg, dict):
+        raise ValueError("expected object")
+    return msg
 
 
 @router.get("/video")
@@ -711,20 +966,23 @@ def get_video(request: Request):
 
 async def video_rx(ws, client, manager):
     while True:
-        msg = await ws.receive_json()
+        message = await ws.receive()
+        if message["type"] == "websocket.disconnect":
+            raise WebSocketDisconnect(message.get("code", 1000),
+                                      message.get("reason"))
         try:
-            if not isinstance(msg, dict):
-                raise ValueError("expected object")
+            msg = parse_message(message)
             mtype = msg.get("type")
             if mtype == "config":
                 updates = {k: v for k, v in msg.items() if k != "type"}
                 options = parse_options(client.options, updates)
-                await run_blocking(manager.subscribe, client, options)
+                await manager.subscribe_async(client, options)
             elif mtype == "ping":
                 client.offer_message({"type": "pong"})
             else:
                 raise ValueError(f"Unknown message type {mtype!r}")
-        except ValueError as e:
+        except (ValueError, VideoUnavailable) as e:
+            # VideoUnavailable: keeps its current stream
             client.offer_message({"type": "error", "detail": str(e)})
 
 
@@ -773,11 +1031,13 @@ async def video(ws: WebSocket):
         return
     loop = asyncio.get_running_loop()
     client = VideoClient(loop, options)
+    tasks = []
     try:
         try:
-            await run_blocking(manager.subscribe, client, options)
+            await manager.subscribe_async(client, options)
         except Exception as e:
-            traceback.print_exc()
+            if not isinstance(e, VideoUnavailable):
+                traceback.print_exc()
             await ws.send_json({
                 "type": "error",
                 "detail": f"video unavailable: {e}"
@@ -788,17 +1048,19 @@ async def video(ws: WebSocket):
             asyncio.ensure_future(video_rx(ws, client, manager)),
             asyncio.ensure_future(video_tx(ws, client)),
         ]
-        try:
-            done, _pending = await asyncio.wait(
-                tasks, return_when=asyncio.FIRST_COMPLETED)
-            for task in done:
-                exc = task.exception()
-                if exc and not isinstance(exc, WebSocketDisconnect):
-                    raise exc
-        finally:
-            for task in tasks:
-                task.cancel()
+        done, _pending = await asyncio.wait(
+            tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            exc = task.exception()
+            if exc and not isinstance(exc, WebSocketDisconnect):
+                raise exc
     except WebSocketDisconnect:
         pass
     finally:
-        await run_blocking(manager.unsubscribe, client)
+        for task in tasks:
+            task.cancel()
+        # Doesn't block: also safe while this handler is being cancelled
+        manager.unsubscribe(client)
+        # Don't leave the tasks running past the handler
+        with anyio.CancelScope(shield=True):
+            await asyncio.gather(*tasks, return_exceptions=True)
