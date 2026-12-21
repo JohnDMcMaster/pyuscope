@@ -171,6 +171,40 @@ class TestScripts(HeadlessTestCase):
         self.assertEqual(len(self.host.images), 1)
         self.assertTrue(os.path.exists(self.host.images[0]))
 
+    def test_move_errors(self):
+        fn = self.write_script("""
+            from uscope.scripting import ScriptingPlugin
+            from uscope.motion.hal import AxisExceeded
+
+            class Plugin(ScriptingPlugin):
+                def expect(self, exc, f, *args, **kwargs):
+                    try:
+                        f(*args, **kwargs)
+                    except exc as e:
+                        return
+                    raise AssertionError(f"no {exc.__name__}: {args}")
+
+                def run_test(self):
+                    for move in (self.move_absolute, self.move_relative):
+                        for pos in ({"x": float("nan")}, {"x": "1"},
+                                    {"x": True}, {"bogus": 1.0}):
+                            self.expect(ValueError, move, pos, block=False)
+                    xmax = self.session.motion.get_soft_limits()["maxs"]["x"]
+                    self.move_absolute({"x": xmax - 1.0})
+                    self.expect(AxisExceeded, self.move_absolute,
+                                {"x": xmax + 1.0}, block=False)
+                    self.expect(AxisExceeded, self.move_relative, {"x": 2.0})
+                    self.move_relative({"x": 0.5})
+                    # Queued: each relative to where the previous one ends
+                    self.move_absolute({"x": 1.0}, block=False)
+                    self.move_relative({"x": 0.5}, block=False)
+                    self.move_relative({"x": 0.25})
+                    pos = self.position()
+                    assert abs(pos["x"] - 1.75) < 0.01, pos
+            """)
+        plugin = self.run_script(fn)
+        self.assertTrue(plugin.succeeded(), plugin.result_message)
+
     def test_prompt_default_cancels(self):
         fn = self.write_script("""
             from uscope.scripting import ScriptingPlugin

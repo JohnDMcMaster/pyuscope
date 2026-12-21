@@ -40,6 +40,7 @@ import threading
 import time
 import traceback
 import json
+import math
 import queue
 import numpy as np
 from PIL import Image
@@ -393,23 +394,40 @@ class ScriptJob:
     def pos(self):
         return self.position()
 
+    def _check_move(self, pos):
+        """
+        What can be checked without knowing where the stage will be
+        """
+        self.session.motion.validate_axes(pos)
+        for axis, val in pos.items():
+            if isinstance(val, bool) or not isinstance(val, (int, float)) \
+                    or not math.isfinite(val):
+                raise ValueError(f"axis {axis}: bad position {val!r}")
+
     def move_absolute(self, pos, block=True):
         """
         Set current position
         Pos can include one or more positions like:
         {"z": 4.5}
         {"x": 12.345, "y": 2.356, "z": 4.5}
+        Raises ValueError / AxisExceeded right away if outside the soft limits
         """
         self.check_running()
-
-        # TODO: find a way to get exceptions to bubble up here
+        self._check_move(pos)
         self.session.motion.check_valid_position(pos)
         self.session.motion_thread.move_absolute(pos, block=block)
         self.check_running()
 
     def move_relative(self, pos, block=True):
+        """
+        Move by pos (ex: {"x": 0.1}) from wherever the stage is when the move
+        runs: after any moves queued before it (block=False)
+        Soft limits are checked then, against the resulting absolute position
+        (moving back toward the range is allowed): AxisExceeded is raised
+        here if block, otherwise only logged
+        """
         self.check_running()
-        # TODO: find a way to get exceptions to bubble up here
+        self._check_move(pos)
         self.session.motion_thread.move_relative(pos, block=block)
         self.check_running()
 
