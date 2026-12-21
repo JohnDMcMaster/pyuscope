@@ -18,9 +18,9 @@ import time
 HELP = """\
 1. Center the die lower left corner in the view, roughly in focus, with bare \
 substrate in the lower left of the view and the die toward the upper right
-2. Find die: finds the die corners and sets the XY3P corners. Doesn't scan
-3. Scan button below: scans the corners from the last Find die
-Find + Scan: both, confirming the scan before Find die starts"""
+2. Find + Scan: confirms the scan, finds the die corners, then scans them
+Find die only sets the XY3P corners. Scan and stitch settings are on the \
+XY3P tab"""
 
 # result_freshness() level => label style
 FRESHNESS_STYLE = {
@@ -199,7 +199,7 @@ class DieSetupWidget(AWidget):
         if last["result"] == "ok":
             s = last["summary"]
             self.set_status(
-                "die %0.3f x %0.3f mm, rotation %0.2f deg. XY3P corners set: press Scan below to image it"
+                "die %0.3f x %0.3f mm, rotation %0.2f deg. XY3P corners set"
                 % (s["width"], s["height"], s["rotation"]))
             if scan:
                 self.scan_found()
