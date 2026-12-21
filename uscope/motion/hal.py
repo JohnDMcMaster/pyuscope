@@ -337,7 +337,12 @@ class BacklashMM(MotionModifier):
                 # without this movements can take a long time when mixing
                 # compensated and non-compensated movements
                 # self.motion.move_absolute(corrections_abs)
-                self.motion.move_absolute(all_abs)
+                # The overshoot does the traveling (ex: a sweep against the
+                # compensation direction): at the requested velocity too
+                sub_options = {}
+                if options.get("velocity"):
+                    sub_options["velocity"] = options["velocity"]
+                self.motion.move_absolute(all_abs, options=sub_options)
             finally:
                 self.recursing = False
             for axis in corrections_abs.keys():
@@ -973,12 +978,11 @@ class MotionHAL:
             path = [dst]
         ret = 0.0
         pos = dict(src)
-        for i, waypoint in enumerate(path):
-            final = i == len(path) - 1
+        for waypoint in path:
             segment = 0.0
             for axis, val in waypoint.items():
                 v = vmaxs[axis]
-                if final and velocity:
+                if velocity:
                     v = min(v, velocity)
                 elif axis in defaults:
                     v = min(v, defaults[axis])
@@ -1272,7 +1276,7 @@ class MotionHAL:
         '''
         Absolute move to positions specified by pos dict
         options["velocity"]: mm / sec feed rate instead of the default
-            Only the final move: backlash compensation submoves use the default
+            Including a backlash compensation overshoot
         '''
         assert self.jog_estimated_end is None, f"Can't move while jogging ({self.jog_estimated_end})"
         self.check_thread_safety()

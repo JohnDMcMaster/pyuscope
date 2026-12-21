@@ -324,6 +324,22 @@ class MotionThreadBase(CommandThreadBase):
     def jog_cancel(self):
         self.command("jog_cancel")
 
+    def halt_move(self, block=False, callback=None, done=None):
+        """
+        Thread safe: end the move in progress early (ex: a sweep that has
+        imaged enough). Unlike stop(), queued commands still run
+        The move ends with MicroscopeStop and the next move takes up backlash
+        again. Completes (block / callback / done) once the stage has stopped
+        """
+        with self._stop_lock:
+            motion = self.motion
+            if motion is not None:
+                motion.cancel_motion()
+        if motion is not None:
+            motion.async_stop()
+        # Waits for the stage to stop. GRBL: also releases the jog cancel freeze
+        self.command("jog_cancel", block=block, callback=callback, done=done)
+
     def get_jog_controller(self, period):
         return JogController(self, period=period)
 

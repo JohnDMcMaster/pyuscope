@@ -129,10 +129,10 @@ class MotionHALTestCase(TestCommon):
         self.assertAlmostEqual(
             motion.estimate_move_time(src, {"x": 1.0}, velocity=0.5),
             trapezoid_time(4.0, 0.5, a))
-        # Against it: overshoot then come back at the requested velocity
+        # Against it: overshoot then come back, both at the requested velocity
         self.assertAlmostEqual(
             motion.estimate_move_time(src, {"x": 9.0}, velocity=0.5),
-            trapezoid_time(4.1, v, a) + trapezoid_time(0.1, 0.5, a))
+            trapezoid_time(4.1, 0.5, a) + trapezoid_time(0.1, 0.5, a))
         # Backlash disabled: single leg
         motion = self.configure_mock(microscope)
         self.assertAlmostEqual(motion.estimate_move_time(src, {"x": 9.0}),
