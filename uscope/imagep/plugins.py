@@ -1,7 +1,8 @@
 from uscope.imager.imager_util import format_mm_3dec
 from uscope.imager import crop as cropmod
 from uscope.imager import pixel_format
-from uscope.cal.analysis.color import apply_gains_pil, effective_gains
+from uscope.imager.image_sequence import NATIVE_EXTENSIONS
+from uscope.cal.analysis.color import apply_gains, apply_gains_pil, effective_gains
 from uscope.cal.analysis.illumination import frame_full_scale
 
 import subprocess
@@ -18,7 +19,68 @@ import cv2
 from pathlib import Path
 """
 ImageProcessing plugin
+
+Native depth data
+Snapshots pass options["captured_image"]. A plugin that can process its
+native data (see CapturedImage.native_kind()) updates capim.data and sets
+data_out["native"] = True and data_out["native_applied"] to what it applied
+(None if nothing). SnapshotCSIP otherwise treats the plugin as 8 bit only
+Directory processing of >8 bit .tif / .png keeps the file depth where the
+plugin supports it (see read_high_depth())
 """
+
+
+def native_capim(options, kinds=("rgb", "gray")):
+    """CapturedImage whose native data the plugin should process, else None"""
+    capim = options.get("captured_image")
+    if capim is None or capim.native_kind() not in kinds:
+        return None
+    return capim
+
+
+def read_native_file(fn):
+    """File pixels at file depth, RGB(A) channel order"""
+    arr = cv2.imread(fn, cv2.IMREAD_UNCHANGED)
+    if arr is None:
+        raise IOError(f"Failed to read {fn}")
+    if arr.ndim == 3 and arr.shape[2] == 3:
+        arr = arr[:, :, ::-1]
+    elif arr.ndim == 3 and arr.shape[2] == 4:
+        arr = arr[:, :, [2, 1, 0, 3]]
+    return np.ascontiguousarray(arr)
+
+
+def write_native_file(fn, arr):
+    """Inverse of read_native_file()"""
+    if arr.ndim == 3 and arr.shape[2] == 3:
+        arr = arr[:, :, ::-1]
+    elif arr.ndim == 3 and arr.shape[2] == 4:
+        arr = arr[:, :, [2, 1, 0, 3]]
+    if not cv2.imwrite(fn, np.ascontiguousarray(arr)):
+        raise IOError(f"Failed to write {fn}")
+
+
+def read_high_depth(fn_in, fn_out):
+    """
+    Pixels of a >8 bit .tif / .png input that will be written to a .tif / .png
+    None: use the legacy 8 bit PIL path (in memory, JPEG and 8 bit files)
+    """
+    if not fn_in or not fn_out:
+        return None
+    for fn in (fn_in, fn_out):
+        if os.path.splitext(fn)[1].lower() not in NATIVE_EXTENSIONS:
+            return None
+    arr = read_native_file(fn_in)
+    if arr.dtype == np.uint8:
+        return None
+    return arr
+
+
+def file_input(image_in):
+    """File name of an EtherealImageR that is only on the filesystem"""
+    if getattr(image_in, "im", None) is not None:
+        return None
+    return getattr(image_in, "fn", None)
 
 
 class IPPlugin:
@@ -301,24 +363,40 @@ class StabilizationPlugin(IPPlugin):
                          default_options=default_options,
                          need_tmp_dir=True)
 
+    @staticmethod
+    def median(images_np):
+        """Per sample median, rounded back to the input dtype"""
+        # Works for both RGB (h, w, 3) and grayscale (h, w)
+        image_stack = np.stack(images_np, axis=-1)
+        median_array = np.median(image_stack, axis=-1)
+        dtype = images_np[0].dtype
+        if np.issubdtype(dtype, np.integer):
+            info = np.iinfo(dtype)
+            median_array = np.clip(np.rint(median_array), info.min, info.max)
+        return median_array.astype(dtype)
+
     def _run(self, data_in, data_out, options={}):
         # https://stackoverflow.com/questions/34865765/finding-the-median-of-a-set-of-pictures-using-pil-and-numpy-gives-a-black-and-wh
 
+        fns = [image_in.get_filename() for image_in in data_in["images"]]
+        fn_out = data_out["image"].get_filename()
+        first = read_high_depth(fns[0], fn_out)
+        if first is not None:
+            # >8 bit: keep the depth. OpenCV can't carry EXIF
+            images_np = [first] + [read_native_file(fn) for fn in fns[1:]]
+            write_native_file(fn_out, self.median(images_np))
+            return
+
         images_np = []
         exif = None
-        for image_in in data_in["images"]:
-            fn = image_in.get_filename()
+        for fn in fns:
             with Image.open(fn) as im:
                 image_matrix = np.array(im)
                 if exif is None:
                     exif = im.info.get('exif')
             images_np.append(image_matrix)
 
-        # Works for both RGB (h, w, 3) and grayscale (h, w)
-        image_stack = np.stack(images_np, axis=-1)
-        median_array = np.median(image_stack, axis=-1)
-        median_array = median_array.astype(np.uint8)
-        median_image = Image.fromarray(median_array)
+        median_image = Image.fromarray(self.median(images_np))
         median_image.save(data_out["image"].get_filename(),
                           quality=90,
                           exif=exif)
@@ -450,12 +528,46 @@ class CorrectFF1Plugin(IPPlugin):
                                  capim.pixel_format,
                                  bayer_pattern=capim.bayer_pattern))
 
+    def _run_array(self, arr, fn_out, data_out):
+        """Flat field a file's native depth pixels (RGB order)"""
+        try:
+            self.tables = self.usc.imager.illumination_tables()
+        except Exception:
+            self.tables = None
+        tables = None
+        if self.tables is None:
+            self.log("WARNING: flat field calibration missing: skipping "
+                     "flat field correction")
+        else:
+            self._check_response(self.tables)
+            size = (arr.shape[1], arr.shape[0])
+            tables = self._tables_for(self.tables, size, arr.shape,
+                                      frame_full_scale(arr))
+            if tables is None:
+                self.log("WARNING: flat field size %uw x %uh doesn't match "
+                         "image %uw x %uh: skipping flat field correction" %
+                         (self.tables.size[0], self.tables.size[1], size[0],
+                          size[1]))
+        if tables is not None:
+            arr = tables.apply(arr)
+            data_out["applied"] = True
+        write_native_file(fn_out, arr)
+
     def _run(self, data_in, data_out, options={}):
         self.verbose and self.log("FF1: run")
 
         # Lets the caller know if the image was really corrected
         data_out["applied"] = False
         image_in = data_in["image"]
+        capim = options.get("captured_image")
+        fn_out = data_out["image"].get_filename()
+        # Directory processing of a >8 bit file: correct at file depth
+        arr = None
+        if capim is None:
+            arr = read_high_depth(file_input(image_in), fn_out)
+        if arr is not None:
+            self._run_array(arr, fn_out, data_out)
+            return
         im = image_in.to_mutable_im()
 
         # Objective / resolution / calibration may have changed (cached by file)
@@ -468,7 +580,6 @@ class CorrectFF1Plugin(IPPlugin):
                      "flat field correction")
             im.save(data_out["image"].get_filename(), quality=90)
             return
-        capim = options.get("captured_image")
         self._check_response(self.tables)
         final_im = self._correct(im, capim)
         if final_im is None:
@@ -502,14 +613,64 @@ class CorrectWhiteBalancePlugin(IPPlugin):
         if gains is None:
             gains = effective_gains(self.usc.imager.white_balance_gains(),
                                     self.usc.imager.software_gain())
+        fn_out = data_out["image"].get_filename()
+        capim = native_capim(options, kinds=("rgb", "gray", "raw"))
+        if capim is None:
+            arr = read_high_depth(file_input(data_in["image"]), fn_out)
+            if arr is not None:
+                write_native_file(fn_out, apply_gains(arr, gains))
+                return
         im = data_in["image"].to_mutable_im()
         final_im = apply_gains_pil(im, gains)
-        final_im.save(data_out["image"].get_filename(), quality=90)
+        final_im.save(fn_out, quality=90)
+        if capim is not None:
+            self._run_native(capim, gains, options, data_out)
+
+    def _run_native(self, capim, gains, options, data_out):
+        data_out["native"] = True
+        data_out["native_applied"] = None
+        if capim.native_kind() == "rgb":
+            if gains is not None:
+                capim.data = apply_gains(capim.data, gains)
+                data_out["native_applied"] = "correct-wb"
+            return
+        # Gray or raw mosaic: can't balance, only scale
+        gain = options.get("software_gain")
+        if gain is None:
+            gain = self.usc.imager.software_gain()
+        if gain != 1.0:
+            capim.data = apply_gains(capim.data, [gain] * 3)
+            data_out["native_applied"] = "software-gain"
 
 
 """
 Sharpen image using a kernel
+
+2023-08-20
+This "seemed about right" for 20x
+It's not particularly tuned
+In general I see shadows going further so shrug maybe should be bigger?
+
+Originally written as a 5x4 kernel by missing commas (ex: -0.50 - 0.25)
+The row comments give the intended off center sums: each row was intended
+as 5 taps. Symmetric 5x5, DC gain 1 (same as before), centered on 15
 """
+SHARP1_KERNEL = np.array([
+    [-0.25, -0.50, -0.50, -0.50, -0.25],  # -2
+    [-0.50, -0.75, -1.00, -0.75, -0.50],  # -3.5
+    [-0.50, -1.00, 15.00, -1.00, -0.50],  # -3.0
+    [-0.50, -0.75, -1.00, -0.75, -0.50],  # -3.5
+    [-0.25, -0.50, -0.50, -0.50, -0.25],  # -2
+])
+
+
+def sharpen(arr, kernel=SHARP1_KERNEL):
+    """
+    Filter each channel with kernel, returning the input dtype
+    Integer samples are rounded and clipped to the dtype range
+    Borders are reflected (OpenCV default)
+    """
+    return cv2.filter2D(arr, -1, kernel)
 
 
 class CorrectSharp1Plugin(IPPlugin):
@@ -519,29 +680,28 @@ class CorrectSharp1Plugin(IPPlugin):
                          microscope=microscope,
                          default_options=default_options,
                          need_tmp_dir=True)
-        """
-        2023-08-20
-        This "seemed about right" for 20x
-        It's not particularly tuned
-        In general I see shadows going further so shrug maybe should be bigger?
-        """
-        self.kernel = np.array([
-            [-0.25, -0.50, -0.50, -0.50 - 0.25],  # -2
-            [-0.50, -0.75, -1.00, -0.75 - 0.50],  # -3.5
-            [-0.50, -1.00, 15.00, -1.00 - 0.50],  # -3.0
-            [-0.50, -0.75, -1.00, -0.75 - 0.50],  # -3.5
-            [-0.25, -0.50, -0.50, -0.50 - 0.25],  # -2
-        ])
+        self.kernel = SHARP1_KERNEL
 
     def _run(self, data_in, data_out, options={}):
         assert self.kernel is not None
 
-        print("SHARP1: run")
+        self.verbose and self.log("SHARP1: run")
+        fn_out = data_out["image"].get_filename()
+        capim = native_capim(options)
+        if capim is None:
+            arr = read_high_depth(file_input(data_in["image"]), fn_out)
+            if arr is not None:
+                write_native_file(fn_out, sharpen(arr, self.kernel))
+                return
         pil_im = data_in["image"].to_im()
         cv_im = np.array(pil_im.convert('RGB'))[:, :, ::-1].copy()
-        result = cv2.filter2D(cv_im, -1, self.kernel)
-        cv2.imwrite(data_out["image"].get_filename(), result,
-                    [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+        result = sharpen(cv_im, self.kernel)
+        cv2.imwrite(fn_out, result, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+        # Raw mosaics aren't sharpened: neighbors are different colors
+        if capim is not None:
+            capim.data = sharpen(capim.data, self.kernel)
+            data_out["native"] = True
+            data_out["native_applied"] = "correct-sharp1"
 
 
 """
@@ -647,6 +807,19 @@ def text_wh(draw, text, font):
     """
     left, top, right, bottom = draw.textbbox((0, 0), text, font=font)
     return right - left, bottom - top
+
+
+def append_band(data, band_im):
+    """
+    Append an 8 bit PIL band below native data
+    Values are widened so they come back out exactly from to_rgb8()
+    """
+    band = np.array(band_im.convert("RGB" if data.ndim == 3 else "L"))
+    if data.dtype == np.uint16:
+        band = band.astype(np.uint16) * 257
+    else:
+        band = band.astype(data.dtype)
+    return np.concatenate([data, band], axis=0)
 
 
 def nice_scalebar_um(target_um):
@@ -795,6 +968,16 @@ class AnnotateScalebarPlugin(IPPlugin):
         draw_text()
 
         modified_image.save(data_out["image"].get_filename(), quality=90)
+
+        # Native data gets the same band, rendered in 8 bit and widened
+        capim = native_capim(options)
+        if capim is not None and capim.data.shape[:2] == (original_height,
+                                                          width):
+            band = modified_image.crop(
+                (0, original_height, width, new_image_height))
+            capim.data = append_band(capim.data, band)
+            data_out["native"] = True
+            data_out["native_applied"] = "annotate-scalebar"
 
 
 def get_plugin_ctors():

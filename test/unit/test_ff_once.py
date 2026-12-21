@@ -45,6 +45,8 @@ def tearDownModule():
 
 
 def write_ff_cal():
+    # Do not reuse TestCalEndToEnd's cropped, half-scale mock configuration.
+    uconfig.usc = None
     m = Microscope(name="mock-grbl",
                    log=lambda *a, **k: None,
                    make_imager=False,

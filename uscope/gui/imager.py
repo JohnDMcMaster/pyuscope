@@ -13,6 +13,7 @@ from uscope.imagep.util import TaskBarrier
 import threading
 from uscope import temp_file
 import glob
+import os
 
 
 class GstGUIImager(GstImager):
@@ -178,8 +179,11 @@ class CompositeImageGrabber:
             self.run_request_plugins(capim, processing_options)
             # Now save it and/or return it
             if save_filename is not None:
-                # XXX: might re-compress things
-                capim.save(save_filename)
+                kwargs = {}
+                if os.path.splitext(save_filename)[1].lower() in (".jpg", ".jpeg"):
+                    kwargs["quality"] = processing_options.get(
+                        "save_quality", self.ac.usc.imager.save_quality())
+                capim.save(save_filename, **kwargs)
                 capim.set_meta_kv("save_filename", save_filename)
                 # self.ac.microscope.log(f"Composite snapshot: saved to {save_filename}")
             capim.set_meta_kv("objective_config", self.ac.objective_config())

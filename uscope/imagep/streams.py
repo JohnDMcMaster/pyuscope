@@ -5,11 +5,13 @@ from uscope import config
 from uscope.imagep.util import TaskBarrier, EtherealImageR, remove_intermediate_directories, find_qr_code_match, check_valid_image_dir
 from uscope.imagep.summary import write_html_viewer, write_snapshot_grid, write_quick_pano
 from uscope.util import writej, readj
-from uscope.cal.analysis.color import apply_gains, effective_gains
+from uscope.cal.analysis.color import effective_gains
+from uscope.imager import pixel_format
 from uscope.imager.imager_util import get_scaled
 import glob
 import shutil
 import os
+import numpy as np
 from PIL import Image
 """
 Support the following:
@@ -544,6 +546,18 @@ class DirCSIP:
                     shutil.rmtree(delete_jpg_dir, ignore_errors=True)
 
 
+def resize_nearest(data, wh):
+    """Use Pillow's exact nearest-neighbor coordinates without narrowing samples."""
+    w, h = wh
+    rows, cols = data.shape[:2]
+    if (cols, rows) == wh:
+        return data
+    def indices(src, dst):
+        line = Image.fromarray(np.arange(src, dtype=np.int32)[None, :])
+        return np.asarray(line.resize((dst, 1), Image.NEAREST))[0]
+    return data[indices(rows, h)[:, None], indices(cols, w)]
+
+
 class SnapshotCSIP:
     def __init__(self,
                  csip,
@@ -568,8 +582,11 @@ class SnapshotCSIP:
             self.log(f"WARNING: ignoring bad white balance / gain: {e}")
             return None
 
-    def to_final_geometry(self, image, options):
-        """Configured output scale and any flip the imager didn't do"""
+    def to_final_geometry(self, image, options, capim=None, native=None):
+        """
+        Configured output scale and any flip the imager didn't do
+        Native data, if any, gets the same geometry (see native_geometry())
+        """
         if "scale_factor" in options:
             image = get_scaled(image,
                                options["scale_factor"],
@@ -583,7 +600,61 @@ class SnapshotCSIP:
         if videoflip_method:
             assert videoflip_method == "rotate-180"
             image = image.rotate(180)
+        if capim is not None and capim.data is not None:
+            self.native_geometry(capim, options, image.size, native)
         return image
+
+    def native_geometry(self, capim, options, wh, native):
+        """
+        Processed (rgb / gray) data: resampled exactly like the preview
+        Raw data is never resampled: a mosaic would be corrupted
+        It stays at sensor geometry and native["geometry"] says so
+        """
+        raw = capim.native_kind() == "raw"
+        factor = options.get("scale_factor", 1.0)
+        if factor != 1.0:
+            if raw:
+                native["geometry"] = "sensor"
+                native["skipped"].append("scale")
+                self.log("WARNING: raw sensor data can't be scaled: native "
+                         "output keeps the sensor geometry")
+            else:
+                capim.data = resize_nearest(capim.data, wh)
+        if options.get("videoflip_method") == "rotate-180":
+            h, w = capim.data.shape[:2]
+            if raw and capim.bayer_pattern and (w % 2 or h % 2):
+                native["skipped"].append("rotate-180")
+                self.log("WARNING: odd sized bayer mosaic can't be rotated: "
+                         "native output is not rotated")
+            else:
+                capim.data = np.ascontiguousarray(capim.data[::-1, ::-1])
+                if raw:
+                    capim.bayer_pattern = pixel_format.bayer_transform(
+                        capim.bayer_pattern, "rotate-180")
+                    native["bayer_pattern"] = capim.bayer_pattern
+
+    def check_native(self, capim, plugin, data_out, native):
+        """
+        After an 8 bit plugin step: keep native data consistent with it
+        """
+        if capim.data is None or native is None:
+            return
+        if data_out.get("native"):
+            applied = data_out.get("native_applied")
+            if applied:
+                native["applied"].append(applied)
+            elif native["kind"] == "raw":
+                native["skipped"].append(plugin)
+            return
+        if native["kind"] == "raw":
+            # Intentional raw export: never pass a mosaic through 8 bit
+            native["skipped"].append(plugin)
+            self.log(f"WARNING: {plugin}: not applied to raw sensor data")
+            return
+        # Do not silently export stale native pixels or reduce the file to
+        # eight bits. The preview and JPEG path can still use this plugin.
+        native["skipped"].append(plugin)
+        self.log(f"WARNING: {plugin} only supports 8 bit output")
 
     def run(self, options):
         # TODO: Write this part
@@ -625,6 +696,21 @@ class SnapshotCSIP:
         if add_meta:
             add_meta(capim)
 
+        # What native depth data (saved for .png / .tif) went through
+        native = None
+        if capim.data is not None:
+            native = {
+                "kind": capim.native_kind(),
+                "dtype": str(capim.data.dtype),
+                "pixel_format": capim.pixel_format,
+                "bit_depth": capim.bit_depth,
+                "bayer_pattern": capim.bayer_pattern,
+                # "final": same geometry as the preview, "sensor": as captured
+                "geometry": "final",
+                "applied": [],
+                "skipped": [],
+            }
+
         def run_1_to_1(plugin, plugin_options=None):
             self.verbose and self.log(f"{plugin}: start")
             tb = TaskBarrier()
@@ -635,6 +721,7 @@ class SnapshotCSIP:
                 tb=tb,
                 options=options if plugin_options is None else plugin_options)
             tb.wait()
+            self.check_native(capim, plugin, data_out, native)
             return data_out["image"].get_im()
 
         # Copy: snapshot_correction() returns the live config list
@@ -660,8 +747,14 @@ class SnapshotCSIP:
             current_image = data_out["image"].get_im()
             if data_out.get("applied"):
                 corrections.append("correct-ff1")
+                # FF corrects native data itself (when it applies at all)
+                if native is not None:
+                    native["applied"].append("correct-ff1")
 
-        current_image = self.to_final_geometry(current_image, options)
+        current_image = self.to_final_geometry(current_image,
+                                               options,
+                                               capim=capim,
+                                               native=native)
 
         if len(ipp) == 0:
             self.verbose and self.log("Post corrections: skip")
@@ -675,19 +768,15 @@ class SnapshotCSIP:
         if color_gains is None or "correct-wb" in config_plugins:
             self.verbose and self.log("Color correction: skip")
         else:
-            current_image = run_1_to_1("correct-wb",
-                                       plugin_options=dict(
-                                           options, color_gains=color_gains))
+            # The plugin also corrects native depth data
+            # (saved for .tif / .png): raw / gray data only gets the scalar gain
+            current_image = run_1_to_1(
+                "correct-wb",
+                plugin_options=dict(
+                    options,
+                    color_gains=color_gains,
+                    software_gain=config.get_usc().imager.software_gain()))
             corrections.append("correct-wb")
-            # Native depth data is what gets saved for .tif / .png
-            data = getattr(capim, "data", None)
-            if data is not None:
-                if data.ndim == 2:
-                    # Raw bayer mosaic: can't balance, only scale
-                    capim.data = apply_gains(
-                        data, [config.get_usc().imager.software_gain()] * 3)
-                else:
-                    capim.data = apply_gains(data, color_gains)
 
         capim.set_meta_kv("corrections", corrections)
 
@@ -697,6 +786,13 @@ class SnapshotCSIP:
             if plugin in config_plugins:
                 continue
             current_image = run_1_to_1(plugin)
+
+        # Processed native data is authoritative: derive the preview from it
+        # so the saved .png / .tif and the preview / .jpg can't disagree
+        if native and native["kind"] != "raw" and not native["skipped"]:
+            current_image = capim.refresh_image()
+        if native is not None:
+            capim.set_meta_kv("native", native)
 
         return current_image
 

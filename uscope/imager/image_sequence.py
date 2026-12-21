@@ -1,9 +1,13 @@
 import os
 from PIL import Image
+from uscope.imager import pixel_format as pixel_format_mod
 """
 PIL im objects are core
 However EXIF and stuff isn't written until end in some API contexts
 """
+
+# Formats written from native depth data when present
+NATIVE_EXTENSIONS = (".png", ".tif", ".tiff")
 
 
 class CapturedImage:
@@ -15,6 +19,15 @@ class CapturedImage:
     pixel_format: gstreamer format name the frame was captured as (ex: "RGB", "GRAY16_LE")
     bit_depth: significant bits per sample in data (ex: 12). None if unknown
     bayer_pattern: ex "RGGB" for raw captures from a color camera
+
+    Native data conventions (see native_kind())
+    -Channel order is RGB (written as BGR by OpenCV, read back the same way)
+    -16 bit samples are left (MSB) aligned at any sensor bit depth
+    -"rgb" / "gray" data is processed: it is authoritative for .png / .tif and
+     image (the preview) is derived from it after processing
+    -"raw" data is sensor data (bayer mosaic or unknown CFA). It is never
+     resampled or annotated, so a .png / .tif is an intentional raw export
+     which may not match the preview. meta["native"] records what was applied
     """
     def __init__(self,
                  image,
@@ -40,23 +53,90 @@ class CapturedImage:
         """
         return self.data is not None
 
+    def native_kind(self):
+        """
+        None: no native data
+        "rgb": (h, w, 3) processed color
+        "gray": (h, w) processed monochrome
+        "raw": (h, w) sensor data: bayer mosaic, or a raw pixel format whose
+            CFA is unknown. Treated conservatively so a mosaic isn't corrupted
+        """
+        if self.data is None:
+            return None
+        if self.data.ndim == 3:
+            return "rgb"
+        if self.bayer_pattern:
+            return "raw"
+        if (pixel_format_mod.is_valid(self.pixel_format)
+                and pixel_format_mod.is_raw(self.pixel_format)):
+            return "raw"
+        return "gray"
+
+    def refresh_image(self):
+        """
+        Derive the 8 bit preview from processed native data
+        Raw data is left alone: the preview may have had operations the
+        mosaic can't (ex: scaling)
+        """
+        if self.native_kind() in ("rgb", "gray"):
+            self.image = Image.fromarray(
+                pixel_format_mod.to_rgb8(self.data,
+                                         self.pixel_format,
+                                         bayer_pattern=self.bayer_pattern))
+        return self.image
+
+    def native_mismatch(self):
+        """
+        Reason processed native data can't stand in for the preview, else None
+        """
+        kind = self.native_kind()
+        if kind not in ("rgb", "gray"):
+            return None
+        skipped = (self.meta or {}).get("native", {}).get("skipped")
+        if skipped:
+            return "unsupported native processing: " + ", ".join(skipped)
+        h, w = self.data.shape[:2]
+        if (w, h) != tuple(self.image.size):
+            return "native %uw x %uh but image %uw x %uh" % (
+                w, h, self.image.size[0], self.image.size[1])
+        if kind == "rgb" and self.data.shape[2] != 3:
+            return "native data has %u channels" % (self.data.shape[2], )
+        return None
+
     def save(self, fn, **kwargs):
         """
         Save the image
         If native depth data is present and the format supports it
         (.png, .tif, .tiff) the full depth data is written
         Otherwise the 8 bit RGB image is written
+
+        Native writes go through OpenCV which can't embed EXIF
+        meta["save_info"] records what was actually written
         """
-        if self.data is not None and self._save_data(fn, **kwargs):
+        info = {"source": "image", "exif": self.exif_bytes is not None}
+        ext = os.path.splitext(fn)[1].lower() if isinstance(
+            fn, (str, os.PathLike)) else ""
+        if self.data is not None and ext in NATIVE_EXTENSIONS:
+            reason = self.native_mismatch()
+            if reason:
+                raise ValueError(f"Cannot save native image {fn}: {reason}")
+            self._save_data(fn)
+            info = {
+                "source": "native",
+                "kind": self.native_kind(),
+                "dtype": str(self.data.dtype),
+                "exif": False,
+            }
+            if self.exif_bytes is not None:
+                info["exif_dropped"] = True
+            self.set_meta_kv("save_info", info)
             return
         if self.exif_bytes is not None:
             kwargs["exif"] = self.exif_bytes
         self.image.save(fn, **kwargs)
+        self.set_meta_kv("save_info", info)
 
-    def _save_data(self, fn, **kwargs):
-        ext = os.path.splitext(fn)[1].lower()
-        if ext not in (".png", ".tif", ".tiff"):
-            return False
+    def _save_data(self, fn):
         import cv2
         data = self.data
         if data.ndim == 3:
@@ -64,7 +144,6 @@ class CapturedImage:
             data = data[:, :, ::-1]
         if not cv2.imwrite(fn, data):
             raise IOError(f"Failed to write {fn}")
-        return True
 
     def set_meta(self, meta):
         self.meta = meta
