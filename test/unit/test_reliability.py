@@ -1116,6 +1116,20 @@ class GrblProtocolTestCase(unittest.TestCase):
         gs.tilda.assert_not_called()
         gs.j.assert_called_once()
 
+    def test_jog_cancel_releases_idle_freeze(self):
+        """
+        Regression: jog cancel left line commands frozen while reporting Idle
+        ($I etc timed out until the next cycle start, even across restarts)
+        """
+        gs = mock.Mock(critical_alarm=False)
+        grbl = GRBL(gs=gs, probe=False)
+        gs.question.return_value = "Idle|MPos:0,0,0"
+        grbl.jog_cancel()
+        gs.tilda.assert_called_once()
+        gs.tilda.reset_mock()
+        self.assertEqual(grbl.general_recover(), "Idle")
+        gs.tilda.assert_called_once()
+
     def test_stop_during_recovery(self):
         gs = mock.Mock(critical_alarm=False)
         grbl = GRBL(gs=gs, probe=False)

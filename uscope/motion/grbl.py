@@ -1364,7 +1364,7 @@ class GRBL:
     def general_recover(self, retry=True):
         """
         Recover after communication issue when not in reset
-        Never sends cycle start (~): a feed hold is the operator's to resume
+        Never sends cycle start (~) in Hold: a feed hold is the operator's to resume
         """
         tries = 3
         for tryi in range(tries):
@@ -1377,7 +1377,12 @@ class GRBL:
                 # Clear any commands in progress
                 self.gs.flush()
                 # Try a simple command
-                return self.qstatus(retry=retry)["status"]
+                status = self.qstatus(retry=retry)["status"]
+                # Frozen after a jog cancel (see jog_cancel())
+                if not status_is_hold(status):
+                    self.gs.tilda()
+                    self.gs.flush()
+                return status
             # Talking fine, but the user needs to fix something (ex: limit switch)
             except MotionAlarm:
                 raise
@@ -1677,10 +1682,10 @@ class GRBL:
                     if status == "Idle":
                         dt = time.time() - main_tstart
                         # print(f"cancel jog after {cancels} attempts, {dt} seconds")
-                        return
+                        return status
                     # Already halted and will never report Idle
                     if status_is_alarm(status) or status == "Hold:0":
-                        return
+                        return status
                     self.verbose and print("cancel: not idle yet")
             except MotionAlarm:
                 raise
@@ -1693,8 +1698,11 @@ class GRBL:
                 self.general_recover()
 
     def jog_cancel(self):
-        # Cycle start would also release an operator's feed hold.
-        self.do_jog_cancel()
+        # Jog cancel leaves line commands frozen (buffered, no ok) while
+        # status still reports Idle. Cycle start releases that. Never send it
+        # in Hold: that would release an operator's feed hold
+        if self.do_jog_cancel() == "Idle":
+            self.gs.tilda()
 
     def i_parsed(self):
         # xxx: could cache this info. Its fixed
