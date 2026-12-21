@@ -1,5 +1,6 @@
 import time
 import os
+import contextlib
 from collections import OrderedDict
 from uscope.util import time_str
 from uscope.motion.motion_util import parse_move
@@ -67,6 +68,25 @@ class MotionAlarm(Exception):
     pass
 
 
+class MotionHeld(Exception):
+    """
+    Controller is in a feed hold (ex: operator pressed the hold button)
+    Not a fault: motion stays halted until the operator explicitly resumes
+    (cycle start). Software never resumes it automatically
+    """
+    pass
+
+
+def motion_cancelled(msg="Motion stopped"):
+    """
+    Exception for motion that was cancelled (ex: STOP) before completing
+    Callers already handle MicroscopeStop as a graceful abort
+    """
+    # Lazy: uscope.microscope imports this module
+    from uscope.microscope import MicroscopeStop
+    return MicroscopeStop(msg)
+
+
 class MotionModifier:
 
     def __init__(self, motion):
@@ -97,6 +117,13 @@ class MotionModifier:
     def update_status(self, status):
         """
         General metadata broadcast
+        """
+        pass
+
+    def invalidate(self):
+        """
+        Position may not be where a move left it (ex: interrupted move, alarm)
+        Drop any state derived from completed moves
         """
         pass
 
@@ -169,6 +196,12 @@ class BacklashMM(MotionModifier):
     def set_compensation(self, compensation):
         self.compensation = compensation
         self.compensated = {}
+
+    def invalidate(self):
+        # Take up backlash again on the next move
+        for axis in self.compensated:
+            self.compensated[axis] = False
+        self.pending_compensation = None
 
     def should_compensate(self, move_to, cur_pos=None):
         if cur_pos is None:
@@ -656,6 +689,12 @@ class MotionHAL:
 
         # Used to cache position while computing motion modifiers
         self._cur_pos_cache = None
+
+        # Bumped by cancel_motion() (any thread)
+        self._cancel_lock = threading.Lock()
+        self._cancel_gen = 0
+        # Generation the outermost cancel_scope() started under, else None
+        self._scope_cancel_gen = None
 
         # dict containing (min, min) for each axis
         if log is None:
@@ -1151,7 +1190,8 @@ class MotionHAL:
         self.validate_axes(pos.keys())
         self.verbose and print("motion: move_absolute(%s)" % (pos_str(pos)))
         self.cur_pos_cache_invalidate()
-        self._move_absolute_wrap(pos, options=options)
+        with self.cancel_scope():
+            self._move_absolute_wrap(pos, options=options)
 
     def _move_absolute_wrap(self, pos, options={}):
         '''Absolute move to positions specified by pos dict'''
@@ -1159,12 +1199,67 @@ class MotionHAL:
         try:
             for modifier in self.iter_active_modifiers():
                 modifier.move_absolute_pre(pos, options=options)
+            # Ex: STOP during a backlash compensation submove
+            self.check_cancelled()
             _ret = self._move_absolute(pos)
+            # A halted move (ex: GRBL jog cancel) can end Idle like one that
+            # arrived
+            self.check_cancelled()
             for modifier in self.iter_active_modifiers():
                 modifier.move_absolute_post(True, options=options)
             self.mv_lastt = time.time()
+        except BaseException:
+            # Unknown how far we got
+            self.invalidate_modifiers()
+            raise
         finally:
             self.cur_pos_cache_invalidate()
+
+    def cancel_motion(self):
+        """
+        Thread safe: cancel the move in progress, if any (ex: STOP)
+        Remaining submoves (ex: backlash compensation) aren't issued and the
+        move raises MicroscopeStop instead of returning normally
+        Call before async_stop() so a halted move can't look like it arrived
+        """
+        with self._cancel_lock:
+            self._cancel_gen += 1
+
+    def cancel_generation(self):
+        """Thread safe: changes whenever cancel_motion() is called"""
+        return self._cancel_gen
+
+    @contextlib.contextmanager
+    def cancel_scope(self, gen=None):
+        """
+        Motion inside is cancelled by any cancel_motion() after gen was read
+        from cancel_generation() (default: now)
+        Nested scopes (ex: backlash submoves) use the outermost generation
+        """
+        if self._scope_cancel_gen is not None:
+            yield
+            return
+        self._scope_cancel_gen = self._cancel_gen if gen is None else gen
+        try:
+            self.check_cancelled()
+            yield
+        finally:
+            self._scope_cancel_gen = None
+
+    def check_cancelled(self):
+        """Raise MicroscopeStop if the current cancel_scope() was cancelled"""
+        gen = self._scope_cancel_gen
+        if gen is not None and gen != self._cancel_gen:
+            self.invalidate_modifiers()
+            raise motion_cancelled()
+
+    def invalidate_modifiers(self):
+        """
+        Position isn't where the last move left it (ex: interrupted, alarm)
+        Includes disabled modifiers: they may be re-enabled later
+        """
+        for modifier in (self.modifiers or {}).values():
+            modifier.invalidate()
 
     def _move_absolute(self, pos):
         '''Absolute move to positions specified by pos dict'''
@@ -1200,7 +1295,8 @@ class MotionHAL:
         # Relative move full stack just too hard to support well for now
         # Ex: setting up w/ backlash compensation is difficult
         # And don't see a real reason to support it
-        return self._move_absolute_wrap(final_abs_pos, options=options)
+        with self.cancel_scope():
+            return self._move_absolute_wrap(final_abs_pos, options=options)
         """
         try:
             for modifier in self.iter_active_modifiers():
@@ -1399,6 +1495,13 @@ class MotionHAL:
         self.check_thread_safety()
         self._jog_cancel()
         # No longer jogging
+        self.jog_forget()
+
+    def jog_forget(self):
+        """
+        Drop jog bookkeeping without talking to the controller
+        Ex: an alarm, homing or reset already ended any jog
+        """
         self.jog_estimated_end = None
         self.last_jog_time = None
 
@@ -1432,8 +1535,7 @@ class MotionHAL:
 
     def stop(self):
         self._stop()
-        self.jog_estimated_end = None
-        self.last_jog_time = None
+        self.jog_forget()
 
     def emergency_stop(self):
         """

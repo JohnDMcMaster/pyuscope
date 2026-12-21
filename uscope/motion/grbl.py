@@ -5,7 +5,7 @@ ok
 Case insensitive best I can tell
 """
 
-from uscope.motion.hal import MotionHAL, MotionCritical, MotionAlarm
+from uscope.motion.hal import MotionHAL, MotionCritical, MotionAlarm, MotionHeld
 from uscope import util
 from uscope.motion.motion_util import parse_move
 from uscope.util import tobytes, tostr
@@ -330,6 +330,14 @@ def status_is_alarm(status):
     Alarm, Door:0 .. Door:3
     """
     return status == "Alarm" or status.startswith("Door")
+
+
+def status_is_hold(status):
+    """
+    Feed hold: Hold:1 (decelerating) or Hold:0 (halted)
+    Stays halted until an explicit cycle start (~). Not a fault
+    """
+    return status.startswith("Hold")
 
 
 def parse_dollar_settings(lines):
@@ -1250,6 +1258,8 @@ class GRBL:
 
         self.gs = None
         self.qstatus_updated_cb = None
+        # Raises if the motion in progress was cancelled (see check_cancel())
+        self.cancel_check = None
         self.pos_cache = None
         self.verbose = verbose if verbose is not None else bool(
             int(os.getenv("GRBL_VERBOSE", "0")))
@@ -1310,6 +1320,10 @@ class GRBL:
                 self.verbose and print(
                     f"WARNING: stop with controller in {status}")
                 break
+            # Halted by the operator. Resuming is up to them
+            if status == "Hold:0":
+                self.stats.event("stop_held", status=status)
+                break
             if time.time() - tstart > timeout:
                 raise Timeout(
                     f"Failed to stop within {timeout} sec (status: {status})")
@@ -1350,6 +1364,7 @@ class GRBL:
     def general_recover(self, retry=True):
         """
         Recover after communication issue when not in reset
+        Never sends cycle start (~): a feed hold is the operator's to resume
         """
         tries = 3
         for tryi in range(tries):
@@ -1359,14 +1374,10 @@ class GRBL:
                 self.stats.event("recover", attempt=tryi + 1)
                 # Hard limit: GRBL ignores everything until reset
                 self.clear_critical_alarm()
-                # might have been put into hold
-                self.gs.tilda()
                 # Clear any commands in progress
                 self.gs.flush()
                 # Try a simple command
-                self.qstatus(retry=retry)
-                # Success!
-                return
+                return self.qstatus(retry=retry)["status"]
             # Talking fine, but the user needs to fix something (ex: limit switch)
             except MotionAlarm:
                 raise
@@ -1469,9 +1480,15 @@ class GRBL:
         pins = self.qstatus().get("Pn", "")
         return "Y" in pins or "Z" in pins
 
+    def check_cancel(self):
+        """Raise (ex: MicroscopeStop) if the motion in progress was cancelled"""
+        if self.cancel_check:
+            self.cancel_check()
+
     def move_absolute(self, pos, f, blocking=True):
         tries = 3
         for i in range(tries):
+            self.check_cancel()
             try:
                 # implies G1
                 ax_str = ''.join([
@@ -1488,10 +1505,16 @@ class GRBL:
             except Exception as e:
                 self.verbose and print("WARNING: bad absolute move")
                 self.stats.event("move_failure", error=exc_str(e))
+                # Also re-raises a cancellation from wait_idle()
+                self.check_cancel()
                 if i == tries - 1:
                     raise
+                status = self.general_recover()
+                if status_is_hold(status):
+                    raise MotionHeld(f"Controller in feed hold ({status})") from e
+                if status_is_alarm(status):
+                    raise GrblAlarm(f"Controller in {status}") from e
                 self.stats.inc("move_retries")
-                self.general_recover()
 
     def soft_move_relative(self, pos, f, blocking=True):
         # Could use old cache but probably an over optimization
@@ -1527,15 +1550,20 @@ class GRBL:
 
         timeout: overall limit in seconds. None => unbounded (long moves)
         stall_timeout: raise if not Idle and the position hasn't changed
-            for this long. Catches Hold (ex: door / feed hold) and lost
-            motion without putting an arbitrary cap on legitimate long moves
+            for this long. Catches lost motion without putting an arbitrary
+            cap on legitimate long moves
+        A feed hold isn't a stall: wait for the operator to resume. Only
+        cancellation (see check_cancel()) or timeout ends the wait early
         Raises GrblAlarm if the controller enters Alarm / Door
         """
         tstart = time.time()
         tlast_change = tstart
         last_mpos = None
+        held = False
         while True:
+            self.check_cancel()
             qstatus = self.qstatus()
+            self.check_cancel()
             status = qstatus["status"]
             if status == "Idle":
                 break
@@ -1544,7 +1572,14 @@ class GRBL:
                     f"Controller in {status} while waiting for idle")
             now = time.time()
             mpos = qstatus.get("MPos")
-            if mpos != last_mpos:
+            if status_is_hold(status):
+                if not held:
+                    self.stats.inc("holds")
+                    self.stats.event("hold", status=status)
+                held = True
+                last_mpos = mpos
+                tlast_change = now
+            elif mpos != last_mpos:
                 last_mpos = mpos
                 tlast_change = now
             elif stall_timeout is not None and now - tlast_change > stall_timeout:
@@ -1644,7 +1679,7 @@ class GRBL:
                         # print(f"cancel jog after {cancels} attempts, {dt} seconds")
                         return
                     # Already halted and will never report Idle
-                    if status_is_alarm(status):
+                    if status_is_alarm(status) or status == "Hold:0":
                         return
                     self.verbose and print("cancel: not idle yet")
             except MotionAlarm:
@@ -1658,9 +1693,8 @@ class GRBL:
                 self.general_recover()
 
     def jog_cancel(self):
+        # Cycle start would also release an operator's feed hold.
         self.do_jog_cancel()
-        # Remove the feed hold a jog cancel causes
-        self.gs.tilda()
 
     def i_parsed(self):
         # xxx: could cache this info. Its fixed
@@ -1822,6 +1856,7 @@ class GrblHal(MotionHAL):
             self.grbl = grbl
         else:
             self.grbl = GRBL(port=port, verbose=verbose)
+        self.grbl.cancel_check = self.check_cancelled
         """
         # Hack, move out of here to Microscope or similar
         # Run early before any config is overriten though

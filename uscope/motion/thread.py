@@ -1,5 +1,5 @@
 from uscope.motion.plugins import get_motion_hal
-from uscope.motion.hal import AxisExceeded, MotionHAL, MotionCritical, MotionAlarm
+from uscope.motion.hal import AxisExceeded, MotionHAL, MotionCritical, MotionAlarm, MotionHeld
 from uscope.threads import CommandThreadBase, CommandThreadDead, SimpleThread
 from uscope.microscope import MicroscopeStop
 
@@ -159,9 +159,14 @@ class JogController:
 
             period = dt
 
+        # Controller died: nothing to jog. dead reports why
+        motion = self.motion_thread.motion
+        if motion is None:
+            self.jogging = False
+            return
         # Most of the time these will be 0
         for axis, value in list(axes.items()):
-            if self.motion_thread.motion.is_zero(axis, value):
+            if motion.is_zero(axis, value):
                 del axes[axis]
 
         if len(axes):
@@ -209,6 +214,7 @@ class MotionThreadBase(CommandThreadBase):
         # It can request updates
         self._pos_cache = None
         # Not _stop: would shadow threading.Thread._stop() (breaks join())
+        self._stop_lock = threading.Lock()
         self._stop_requested = False
         self._estop = False
         # XXX: add config directive
@@ -322,22 +328,31 @@ class MotionThreadBase(CommandThreadBase):
         return JogController(self, period=period)
 
     def stop(self):
-        # self.command("stop")
-        self._stop_requested = True
+        self._request_stop()
+
+    def _request_stop(self, emergency=False, interrupt=False):
+        # Publish cancellation before an out-of-band cancel can produce Idle.
+        # Never wait on a running move or on any command callback here.
+        with self._stop_lock:
+            if emergency:
+                self._estop = True
+            else:
+                self._stop_requested = True
+            motion = self.motion
+            if motion is not None:
+                motion.cancel_motion()
+        if interrupt and motion is not None:
+            motion.async_stop()
 
     def stop_now(self):
         """
         Thread safe: also interrupt a move the thread is currently blocked on
         Ex: user STOP button (see Microscope.stop())
         """
-        motion = self.motion
-        if motion is not None:
-            motion.async_stop()
-        self.stop()
+        self._request_stop(interrupt=True)
 
     def estop(self):
-        # self.command("estop")
-        self._estop = True
+        self._request_stop(emergency=True, interrupt=True)
 
     def home(self, block=False):
         self.command("home", block=block)
@@ -408,6 +423,8 @@ class MotionThreadBase(CommandThreadBase):
         self.command("alarm_recover", block=block, callback=done)
 
     def _alarm_latch(self, e, command):
+        self.motion.jog_forget()
+        self.motion.invalidate_modifiers()
         if self._alarm is None or self._alarm["message"] != str(e):
             self.log(f"MOTION ALARM: {e}")
         self._alarm = {"time": time.time(), "message": str(e)}
@@ -536,12 +553,38 @@ class MotionThreadBase(CommandThreadBase):
         print("ERROR: motion controller crashed w/ critical error",
               file=sys.stderr)
         traceback.print_exc()
+        # Before motion = None: pollers read dead as the cause
+        self.dead = CommandThreadDead(f"Motion controller dead: {e}")
         try:
             self.motion.close()
         except Exception:
             pass
         self.motion = None
-        self.fail_pending(CommandThreadDead(f"Motion controller dead: {e}"))
+        self.fail_pending(self.dead)
+
+    def _handle_stop(self):
+        with self._stop_lock:
+            if not (self._stop_requested or self._estop):
+                return False
+            command = "estop" if self._estop else "stop"
+            self._stop_requested = self._estop = False
+        self._diag_inc(command + "s")
+        try:
+            if command == "estop":
+                self.motion.estop()
+            else:
+                self.motion.stop()
+            self.motion.invalidate_modifiers()
+        except MotionAlarm as e:
+            self._alarm_latch(e, command)
+        except Exception as e:
+            self._diag_inc("critical_errors")
+            self._diag_event("critical_error", command=command,
+                             error=f"{type(e).__name__}: {e}")
+            self._motion_died(MotionCritical(f"{command} failed: {e}"))
+        else:
+            self.queue_clear()
+        return True
 
     def run(self):
         if self.microscope.bc.check_threads():
@@ -580,24 +623,7 @@ class MotionThreadBase(CommandThreadBase):
                             time.sleep(3)
                         continue
 
-                if self._estop:
-                    self._diag_inc("estops")
-                    try:
-                        self.motion.estop()
-                    except MotionAlarm as e:
-                        self._alarm_latch(e, "estop")
-                    self.queue_clear()
-                    self._estop = False
-                    continue
-
-                if self._stop_requested:
-                    self._diag_inc("stops")
-                    try:
-                        self.motion.stop()
-                    except MotionAlarm as e:
-                        self._alarm_latch(e, "stop")
-                    self.queue_clear()
-                    self._stop_requested = False
+                if self._handle_stop():
                     continue
 
                 if not self.normal_running.is_set():
@@ -613,6 +639,17 @@ class MotionThreadBase(CommandThreadBase):
                     self.lock.set()
 
                 self.idle.clear()
+                # STOP may have arrived during queue.get(). Take the generation
+                # and check admission atomically with respect to _request_stop.
+                with self._stop_lock:
+                    stopped = self._stop_requested or self._estop
+                    generation = self.motion.cancel_generation()
+                if stopped:
+                    self._handle_stop()
+                    if command_done:
+                        command_done(command, args,
+                                     self.dead or MicroscopeStop("Motion stopped"))
+                    continue
 
                 def default(*args):
                     raise Exception("Bad command %s" % (command, ))
@@ -675,7 +712,9 @@ class MotionThreadBase(CommandThreadBase):
                 ret = None
                 try:
                     try:
-                        ret = f(*args)
+                        with self.motion.cancel_scope(generation):
+                            ret = f(*args)
+                            self.motion.check_cancelled()
                     # Lost the controller (ex: USB unplugged): won't recover
                     except (serial.SerialException, OSError) as e:
                         raise MotionCritical(
@@ -696,6 +735,15 @@ class MotionThreadBase(CommandThreadBase):
                 # Ex: limit switch hit. Controller is fine but needs the user
                 except MotionAlarm as e:
                     self._alarm_latch(e, command)
+                    ret = e
+                except MicroscopeStop as e:
+                    ret = e
+                # Operator feed hold: not a fault, they resume it
+                except MotionHeld as e:
+                    self.log(f"Motion command held: {command}: {e}")
+                    self._diag_inc("held")
+                    self._diag_event("held", command=command, error=str(e))
+                    self.motion.jog_forget()
                     ret = e
                 except AxisExceeded as e:
                     # Expected / routine: ex soft limit trimmed a jog
@@ -734,10 +782,14 @@ class MotionThreadBase(CommandThreadBase):
                 0 and print(f"motion command {command} completed in",
                             time.time() - tstart)
 
+                # Finish a STOP that interrupted this command before waking
+                # its caller: anything it queues in response must survive
+                self._handle_stop()
                 if command_done:
                     command_done(command, args, ret)
 
         finally:
+            self.running.clear()
             if self.motion:
                 try:
                     self.motion.stop()
