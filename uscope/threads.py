@@ -55,6 +55,7 @@ class CommandThreadBase:
         block: don't return until offloaded task completes?
             If the command raised an exception, it is re-raised here
         callback: callback(command, args, ret_or_exception)
+            Exceptions it raises are logged: they don't affect the thread
         done: threading.Event()
         """
         command_done = None
@@ -65,10 +66,15 @@ class CommandThreadBase:
             def command_done(command, args, ret_e):
                 ret.append(ret_e)
                 ready.set()
-                if callback:
-                    callback(command, args, ret_e)
-                if done:
-                    done.set()
+                try:
+                    if callback:
+                        callback(command, args, ret_e)
+                except Exception:
+                    print(f"WARNING: {command} callback raised")
+                    traceback.print_exc()
+                finally:
+                    if done:
+                        done.set()
 
         if self.dead is not None:
             # Fail fast instead of queueing something that will never run
@@ -119,7 +125,15 @@ class CommandThreadBase:
         self.verbose and print("Task thread started: %s" %
                                (threading.get_ident(), ))
         self.running.set()
+        try:
+            self._run_loop()
+        finally:
+            # Shutdown or crash: anything still queued / arriving later must not hang
+            if self.dead is None:
+                self.fail_pending(
+                    CommandThreadDead(f"{self.__class__.__name__} exited"))
 
+    def _run_loop(self):
         while self.running.is_set():
             self.check_stress()
             self.loop_poll()
@@ -187,8 +201,15 @@ class CBSync:
         if done is None:
             done = threading.Event()
         self.done = done
+        self._lock = threading.Lock()
+        self._called = False
 
     def callback(self, *args, **kwargs):
+        # Only the first result counts
+        with self._lock:
+            if self._called:
+                return
+            self._called = True
         self.done_args = args
         self.done_kwargs = kwargs
         # better to set condition before callback?
@@ -196,16 +217,25 @@ class CBSync:
         if self._callback:
             self._callback(*args, **kwargs)
 
-    def wait_done(self):
-        self.done.wait()
+    def wait_done(self, check=None, poll=0.1):
+        """
+        check: called every poll seconds while waiting. Raise to stop waiting
+            (ex: ScriptJob.check_running)
+        """
+        if check is None:
+            self.done.wait()
+            return
+        while not self.done.wait(poll):
+            check()
 
-    def check_return_kw1(self):
+    def check_return_kw1(self, check=None):
         """
         Call when launching the job
         Some context may choose to immediately block
+        check: see wait_done()
         """
         if self.block:
-            self.done.wait()
+            self.wait_done(check=check)
             # Return the single kwarg value
             assert len(self.done_args) == 0, "Expect kwargs only"
             assert len(self.done_kwargs) == 1, "Expect single kwarg"
