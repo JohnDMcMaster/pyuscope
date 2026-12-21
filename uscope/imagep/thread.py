@@ -9,8 +9,12 @@ import os.path
 
 
 class ImageProcessingThreadBase(CommandThreadBase):
-    def __init__(self, microscope):
+    """
+    session: lets autofocus lower the camera resolution, see Autofocus
+    """
+    def __init__(self, microscope, session=None):
         super().__init__(microscope)
+        self.session = session
         self.command_map = {
             "auto_focus": self._do_auto_focus,
             "process_image": self._do_process_image,
@@ -51,7 +55,8 @@ class ImageProcessingThreadBase(CommandThreadBase):
                 pos=self.microscope.motion_thread.pos,
                 imager=self.microscope.imager,
                 kinematics=self.microscope.kinematics,
-                log=self.log)
+                log=self.log,
+                session=self.session)
             af.coarse(j["objective_config"])
         except MicroscopeStop:
             self.log("Autofocus cancelled")
@@ -109,6 +114,6 @@ class ImageProcessingThreadBase(CommandThreadBase):
 
 class SimpleImageProcessingThreadBase(ImageProcessingThreadBase,
                                       SimpleThread):
-    def __init__(self, microscope):
+    def __init__(self, microscope, session=None):
         SimpleThread.__init__(self)
-        ImageProcessingThreadBase.__init__(self, microscope)
+        ImageProcessingThreadBase.__init__(self, microscope, session=session)

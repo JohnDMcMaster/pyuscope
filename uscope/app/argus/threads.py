@@ -223,7 +223,9 @@ class QImageProcessingThread(ImageProcessingThreadBase, ArgusThread):
     def __init__(self, ac, parent=None):
         self.ac = ac
         ArgusThread.__init__(self, parent)
-        ImageProcessingThreadBase.__init__(self, microscope=ac.microscope)
+        ImageProcessingThreadBase.__init__(self,
+                                           microscope=ac.microscope,
+                                           session=ac)
 
     def log(self, msg=""):
         self.log_msg.emit(msg)

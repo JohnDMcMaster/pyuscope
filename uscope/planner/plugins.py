@@ -616,6 +616,9 @@ class PointGenerator3P(PlannerPlugin):
             self.log("WARNING: refocus needs the objective NA: keeping the "
                      "planned corner Z")
             return
+        # No session: stays at the scan's camera resolution. The geometry is
+        # locked while a scan runs (see geometry_busy()) and a failed switch
+        # back would image the rest of the scan at the wrong resolution
         af = Autofocus(self.microscope,
                        move_absolute=self.motion.move_absolute,
                        pos=self.planner.motion.pos,

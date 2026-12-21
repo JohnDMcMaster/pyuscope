@@ -197,7 +197,7 @@ class HeadlessSession(SessionGeometry):
         self.microscope.set_kinematics_ts(self.microscope.kinematics)
 
         self.image_processing_thread = SimpleImageProcessingThreadBase(
-            self.microscope)
+            self.microscope, session=self)
         self.image_processing_thread.start()
         self.imager_control_thread = SimpleImagerControlThread(self.microscope)
         self.imager_control_thread.start()
