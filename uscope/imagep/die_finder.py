@@ -71,10 +71,14 @@ class BlockImage:
     An image reduced to analysis blocks
     px_per_block: original image pixels per block
     """
-    def __init__(self, im, blocks_width=BLOCKS_WIDTH):
+    def __init__(self, im, blocks_width=BLOCKS_WIDTH, block=None):
+        """
+        block: analysis block size in image pixels, no downscaling
+            (ex: a mosaic at a fixed resolution)
+        """
         a = image_to_array(im)
         self.h, self.w = a.shape[:2]
-        scale = min(1.0, ANALYSIS_WIDTH / self.w)
+        scale = 1.0 if block else min(1.0, ANALYSIS_WIDTH / self.w)
         if scale < 1.0:
             a = cv2.resize(a, (max(1, int(round(self.w * scale))),
                                max(1, int(round(self.h * scale)))),
@@ -82,7 +86,8 @@ class BlockImage:
             if a.ndim == 2:
                 a = a[:, :, None]
         ah, aw = a.shape[:2]
-        block = max(2, aw // blocks_width)
+        if not block:
+            block = max(2, aw // blocks_width)
         self.rows = ah // block
         self.cols = aw // block
         self.px_per_block = block * self.w / aw
@@ -118,6 +123,16 @@ class BlockImage:
         return f.reshape(-1, f.shape[2])
 
 
+def block_all(valid, bim):
+    """
+    Per pixel bool array => per BlockImage block: all pixels True
+    Image must not have been downscaled (BlockImage block=)
+    """
+    block = int(round(bim.px_per_block))
+    v = np.asarray(valid, dtype=bool)[:bim.rows * block, :bim.cols * block]
+    return v.reshape(bim.rows, block, bim.cols, block).all(axis=(1, 3))
+
+
 class SubstrateClassifier:
     """
     One class model of the substrate: squared Mahalanobis distance on
@@ -128,7 +143,13 @@ class SubstrateClassifier:
     # chi2 99.9% for 6 features is about 22.5; real substrate is messier
     MIN_THRESHOLD = 25.0
 
-    def __init__(self):
+    def __init__(self, min_rel_scale=0.0):
+        """
+        min_rel_scale: feature scale at least this fraction of its substrate
+            mean. Ex: a mosaic of a large area where the lighting varies more
+            than within the training view
+        """
+        self.min_rel_scale = min_rel_scale
         self.threshold = None
         # sqrt(median die distance / threshold): > 1 => die mostly classified die
         self.separation = None
@@ -141,7 +162,8 @@ class SubstrateClassifier:
         if len(s) < 8:
             raise DieFindError("Not enough substrate samples")
         self.offset = s.mean(axis=0)
-        self.scale = s.std(axis=0) + 1e-6
+        self.scale = np.maximum(s.std(axis=0),
+                                self.min_rel_scale * np.abs(self.offset)) + 1e-6
         z = (s - self.offset) / self.scale
         cov = np.atleast_2d(np.cov(z, rowvar=False)) + 1e-2 * np.eye(
             z.shape[1])
@@ -172,7 +194,7 @@ class SubstrateClassifier:
         return self.score(bim) > 0
 
 
-def trimmed_fit(samples, die, keep=0.6, iterations=3):
+def trimmed_fit(samples, die, keep=0.6, iterations=3, min_rel_scale=0.0):
     """
     Fit the substrate model on samples that may be partly die:
     iteratively refit on the keep fraction closest to the model
@@ -182,11 +204,11 @@ def trimmed_fit(samples, die, keep=0.6, iterations=3):
     median = np.median(samples, axis=0)
     mad = 1.4826 * np.median(np.abs(samples - median), axis=0) + 1e-6
     dist = (((samples - median) / mad)**2).sum(axis=1)
-    clf = SubstrateClassifier()
+    clf = SubstrateClassifier(min_rel_scale)
     clf.fit(substrate=samples[np.argsort(dist)[:n]], die=die)
     for _ in range(iterations):
         kept = samples[np.argsort(clf.d2(samples))[:n]]
-        clf = SubstrateClassifier()
+        clf = SubstrateClassifier(min_rel_scale)
         clf.fit(substrate=kept, die=die)
     return clf
 
@@ -213,7 +235,7 @@ def substrate_training_region(bim, size=0.2):
     return best[1]
 
 
-def train_classifier(bim, region_frac=0.2, refine=True):
+def train_classifier(bim, region_frac=0.2, refine=True, min_rel_scale=0.0):
     """
     Train from a view at the die lower left corner:
     die in the upper right, substrate in the lower left
@@ -223,13 +245,15 @@ def train_classifier(bim, region_frac=0.2, refine=True):
     """
     f = region_frac
     die = bim.region(1.0 - f, 0.0, 1.0, f)
-    clf = trimmed_fit(substrate_training_region(bim, f), die)
+    clf = trimmed_fit(substrate_training_region(bim, f),
+                      die,
+                      min_rel_scale=min_rel_scale)
     if refine:
         mask = clean_mask(clf.classify(bim))
         kernel = np.ones((3, 3), np.uint8)
         bg = cv2.erode((~mask).astype(np.uint8), kernel, iterations=2) > 0
         if bg.sum() >= 16:
-            clf2 = SubstrateClassifier()
+            clf2 = SubstrateClassifier(min_rel_scale)
             clf2.fit(substrate=bim.features[bg], die=die)
             if clf2.separation > clf.separation / 2:
                 clf = clf2
@@ -401,14 +425,20 @@ SIDE_DIRECTION = {
 }
 
 
-def find_edge(mask, side, px_per_block=1.0, min_samples=4, min_span=0.15):
+def find_edge(mask,
+              side,
+              px_per_block=1.0,
+              min_samples=4,
+              min_span=0.15,
+              window=None):
     """
     Fit a die edge
     Returns (point, unit direction) in pixels or None
     Direction is oriented toward image right (top / bottom) or up (left / right)
     min_span: required sample extent as a fraction of the image dimension along the edge
+    window: see edge_samples()
     """
-    pts = edge_samples(mask, side)
+    pts = edge_samples(mask, side, window=window)
     if len(pts) < min_samples:
         return None
     fit = fit_line(pts)
@@ -559,22 +589,49 @@ class Observation:
     """
     Die analysis of one image in stage coordinates
     """
-    def __init__(self, im, center, mm_per_px, classifier=None):
+    def __init__(self,
+                 im,
+                 center,
+                 mm_per_px,
+                 classifier=None,
+                 block=None,
+                 valid=None,
+                 min_rel_scale=0.0):
         """
         im: PIL image or numpy array
         center: stage (x, y) at the image center
         mm_per_px: of im
         classifier: None => train assuming the lower left die corner view
+        block: see BlockImage
+        valid: per pixel bool array, False => not imaged: treated as substrate
+        min_rel_scale: training, see SubstrateClassifier
         """
-        self.bim = BlockImage(im)
+        self.bim = BlockImage(im, block=block)
         self.view = ViewGeometry(center, (self.bim.w, self.bim.h), mm_per_px)
         if classifier is None:
-            classifier = train_classifier(self.bim)
+            classifier = train_classifier(self.bim,
+                                          min_rel_scale=min_rel_scale)
         self.classifier = classifier
-        self.mask = clean_mask(classifier.classify(self.bim))
+        mask = classifier.classify(self.bim)
+        if valid is not None:
+            mask &= block_all(valid, self.bim)
+        self.mask = clean_mask(mask)
 
     def die_fraction(self):
         return float(self.mask.mean())
+
+    def die_x_range(self):
+        """
+        Stage (x min, x max) of the die mask or None if no die
+        """
+        cols = np.nonzero(self.mask.any(axis=0))[0]
+        if not len(cols):
+            return None
+        x0 = self.view.px_to_stage(
+            (cols.min() * self.bim.px_per_block, 0.0))[0]
+        x1 = self.view.px_to_stage(
+            ((cols.max() + 1) * self.bim.px_per_block, 0.0))[0]
+        return float(x0), float(x1)
 
     def edge(self, side):
         """
@@ -586,6 +643,15 @@ class Observation:
             return None
         p, d = line
         return self.view.px_to_stage(p), self.view.dir_to_stage(d)
+
+    def edge_points(self, side, window=None):
+        """
+        Stage (N, 2) die edge sample points (see edge_samples())
+        """
+        pts = edge_samples(self.mask, side, window=window)
+        return np.array([
+            self.view.px_to_stage(p * self.bim.px_per_block) for p in pts
+        ]).reshape(-1, 2)
 
     def corner(self, corner):
         p = find_corner(self.mask, corner, px_per_block=self.bim.px_per_block)
@@ -715,13 +781,12 @@ def walk_to_corner(observe,
     raise DieFindError("No %s corner within %0.3f mm" % (corner, max_distance))
 
 
-def find_die(observe, start, view_wh, step_frac=0.6, max_size=50.0, log=None):
+def find_ll(observe, start, log=None):
     """
-    Find the die lower left, lower right and upper left corners
+    Lower left die corner, measured from a view centered on it
     start: stage (x, y) with the die lower left corner in view
-    view_wh: (x, y) mm field of view
     observe(center) => Observation (classifier already trained)
-    Returns dict of corner name => stage (x, y) numpy array
+    Returns (ll, bottom edge direction, left edge direction)
     """
     obs = observe(start)
     c = obs.corner("ll")
@@ -744,30 +809,137 @@ def find_die(observe, start, view_wh, step_frac=0.6, max_size=50.0, log=None):
     bottom = obs.edge("bottom")
     left = obs.edge("left")
     log and log("  ll corner at %0.4f, %0.4f" % (ll[0], ll[1]))
-
     xdir = bottom[1] if bottom else np.array((1.0, 0.0))
     ydir = left[1] if left else np.array((0.0, 1.0))
-    log and log("Walking bottom edge to the lower right corner")
-    lr = walk_to_corner(observe,
-                        ll,
-                        xdir,
-                        "bottom",
-                        "lr",
-                        step=step_frac * view_wh[0],
-                        max_distance=max_size,
-                        log=log)
-    log and log("  lr corner at %0.4f, %0.4f" % (lr[0], lr[1]))
-    log and log("Walking left edge to the upper left corner")
-    ul = walk_to_corner(observe,
-                        ll,
-                        ydir,
-                        "left",
-                        "ul",
-                        step=step_frac * view_wh[1],
-                        max_distance=max_size,
-                        log=log)
-    log and log("  ul corner at %0.4f, %0.4f" % (ul[0], ul[1]))
+    return ll, xdir, ydir
+
+
+def find_die(observe, start, view_wh, step_frac=0.6, max_size=50.0, log=None):
+    """
+    Find the die lower left, lower right and upper left corners
+    by walking the edges
+    start: stage (x, y) with the die lower left corner in view
+    view_wh: (x, y) mm field of view
+    observe(center) => Observation (classifier already trained)
+    Returns dict of corner name => stage (x, y) numpy array
+    """
+    ll, xdir, ydir = find_ll(observe, start, log=log)
+    lr = walk_edge(observe, ll, xdir, "lr", view_wh, step_frac, max_size,
+                   log)
+    ul = walk_edge(observe, ll, ydir, "ul", view_wh, step_frac, max_size,
+                   log)
     return {"ll": ll, "lr": lr, "ul": ul}
+
+
+def walk_edge(observe, ll, direction, corner, view_wh, step_frac, max_size,
+              log):
+    """
+    lr or ul corner by walking the bottom / left edge from ll
+    """
+    if corner == "lr":
+        side, step = "bottom", step_frac * view_wh[0]
+        log and log("Walking bottom edge to the lower right corner")
+    else:
+        side, step = "left", step_frac * view_wh[1]
+        log and log("Walking left edge to the upper left corner")
+    ret = walk_to_corner(observe,
+                         ll,
+                         direction,
+                         side,
+                         corner,
+                         step=step,
+                         max_distance=max_size,
+                         log=log)
+    log and log("  %s corner at %0.4f, %0.4f" % (corner, ret[0], ret[1]))
+    return ret
+
+
+def fit_offset(pts, direction, tol):
+    """
+    Robust line with a given direction through pts: the offset most points
+    are within tol of, refined to their mean
+    Returns (point, direction, inlier points) or None
+    """
+    pts = np.asarray(pts, dtype=np.float64).reshape(-1, 2)
+    if not len(pts):
+        return None
+    d = np.asarray(direction, dtype=np.float64)
+    d = d / np.linalg.norm(d)
+    n = np.array((-d[1], d[0]))
+    offs = pts @ n
+    counts = (np.abs(offs[:, None] - offs[None, :]) <= tol).sum(axis=0)
+    best = offs[np.argmax(counts)]
+    keep = np.abs(offs - best) <= tol
+    return float(offs[keep].mean()) * n, d, pts[keep]
+
+
+def rough_corners(points, tol, min_points=8):
+    """
+    Die corners (ll, lr, ul, ur) from edge sample points: edge line intersections
+    points: side => stage (N, 2) points (ex: Observation.edge_points() of
+        mosaic areas where that side was imaged)
+        The bottom and left edges should be sampled along most of their length
+    tol: line fit inlier distance (mm)
+    The top / right edges are fit parallel to the bottom / left edges
+    (a parallelogram, as XY3P scans): they may only be sampled near their ends
+    Returns dict of corner name => stage (x, y) numpy array
+    Raises DieFindError if an edge isn't found
+    """
+    edges = {}
+    for side, parallel in (("bottom", None), ("left", None),
+                           ("top", "bottom"), ("right", "left")):
+        pts = np.asarray(points.get(side, ()),
+                         dtype=np.float64).reshape(-1, 2)
+        if parallel:
+            fit = fit_offset(pts, edges[parallel][1], tol)
+        else:
+            fit = fit_line(pts, tol=tol, min_points=min_points)
+        if fit is None or len(fit[2]) < min_points:
+            raise DieFindError("Die %s edge not found in the mosaic (%u points)"
+                               % (side, len(pts)))
+        edges[side] = fit[:2]
+    ret = {}
+    for corner, (s1, s2) in CORNER_SIDES.items():
+        p = intersect_lines(*edges[s1], *edges[s2])
+        if p is None:
+            raise DieFindError("Die %s / %s edges don't intersect" % (s1, s2))
+        ret[corner] = p
+    return ret
+
+
+def refine_corner(observe, rough, corner, view_wh, recenter=0.2, log=None):
+    """
+    Measure a corner from a view centered on its rough position
+    rough: stage (x, y) estimate (ex: rough_corners())
+    recenter: measure again centered on the corner if it's further than
+        this fraction of the view from the rough position
+    Returns the corner stage position
+    Raises DieFindError if the corner isn't found
+    """
+    rough = np.asarray(rough, dtype=np.float64)
+    obs = observe(rough)
+    c = obs.corner(corner)
+    if c is None:
+        # Too close to the frame edge? Center on the die extent and retry
+        guess = obs.die_bbox_corner(corner)
+        if guess is not None and 0.0 < obs.die_fraction() < 0.95:
+            log and log("  %s corner not found, retrying near %0.4f, %0.4f" %
+                        (corner, guess[0], guess[1]))
+            c = observe(guess).corner(corner)
+    if c is None:
+        raise DieFindError(
+            "%s corner not found near %0.4f, %0.4f (die fraction %0.2f)" %
+            (corner, rough[0], rough[1], obs.die_fraction()))
+    off = np.linalg.norm(c - rough)
+    log and log("  %s corner %0.4f mm from the rough position" %
+                (corner, off))
+    if off > recenter * min(view_wh):
+        refined = observe(c).corner(corner)
+        if refined is None:
+            log and log("  WARNING: lost %s corner while centering" % corner)
+        else:
+            c = refined
+    return c
 
 
 def die_summary(corners):

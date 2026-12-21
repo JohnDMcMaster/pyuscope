@@ -17,6 +17,7 @@ os.environ["PYUSCOPE_DATA_DIR"] = os.path.join(_TMP_ROOT, "data")
 os.environ["PYUSCOPE_MICROSCOPE"] = "mock-grbl"
 
 import unittest
+import unittest.mock
 
 import numpy as np
 from PIL import Image
@@ -27,7 +28,9 @@ from uscope.operations import OperationBusy
 from uscope.scripting import (HeadlessScriptHost, ScriptRunner,
                               input_defaults)
 from uscope.session import HeadlessSession
-from uscope.script.die_setup import METER_TARGET, highlight_level
+from uscope.script.die_setup import (METER_TARGET, SEARCH_MOSAIC, SEARCH_WALK,
+                                     highlight_level)
+from uscope import pushbroom
 
 from test_die_finder import SyntheticDie
 from test_die_finder_real import RealDie
@@ -144,10 +147,12 @@ class TestDieSetup(unittest.TestCase):
             patch(plugin)
         input_ = input_defaults(plugin.input_config())
         # Autofocus on a flat synthetic image is slow and meaningless
+        # Mock stage can't pushbroom: see FakeSweeper
         input_.update({
             "autofocus_start": "No",
             "autofocus_corners": "No",
             "refocus_views": 0,
+            "search": SEARCH_WALK,
         })
         input_.update(overrides)
         self.runner.run(input_)
@@ -402,6 +407,126 @@ class TestDieSetup(unittest.TestCase):
             uscan = json.load(f)
         self.assertGreater(
             uscan["pconfig"]["app"]["objective"]["um_per_pixel"], 0)
+
+
+class FakeSweeper:
+    """
+    pushbroom.Sweeper pasting the test's die rendered at mosaic resolution
+    at the commanded positions (the mock stage doesn't move in real time)
+    """
+    die = None
+    rows = []
+
+    def __init__(self, session, args, log=None):
+        self.args = args
+
+    def run(self, se, on_row):
+        args = self.args
+        rows = args["rows"]
+        FakeSweeper.rows = rows
+        mm = args["mm_per_pix"]
+        fov_w = args["x_view"]
+        vw, vh = self.die.view_wh()
+        die = SyntheticDie(wh=(int(round(fov_w / mm)),
+                               int(round(fov_w * vh / vw / mm))),
+                           mm_per_px=mm,
+                           seed=len(rows))
+        die.ll, die.u, die.v = self.die.ll, self.die.u, self.die.v
+        i = 0
+        while i < len(rows):
+            row = rows[i]
+            x0, x1 = sorted((row["start"], row["end"]))
+            n = max(1, int(np.ceil((x1 - x0) / (fov_w / 2)))) + 1
+            pastes = [(die.render((x, row["y"])), x, row["y"])
+                      for x in np.linspace(x0, x1, n)]
+            if on_row({
+                    "i": i,
+                    "n": len(rows),
+                    "row": row,
+                    "pastes": pastes,
+                    "log": "fake row",
+            }) is False:
+                break
+            i += 1
+
+
+class TestDieSetupMosaic(unittest.TestCase):
+    """
+    Mosaic edge search with FakeSweeper. Walking the edges is a failure
+    """
+    setUpClass = classmethod(TestDieSetup.setUpClass.__func__)
+    tearDownClass = classmethod(TestDieSetup.tearDownClass.__func__)
+    setUp = TestDieSetup.setUp
+    setup_die = TestDieSetup.setup_die
+    run_script = TestDieSetup.run_script
+    expected_xy3p = TestDieSetup.expected_xy3p
+    check_corners = TestDieSetup.check_corners
+
+    def run_mosaic(self, die, overrides={}):
+        FakeSweeper.die = die
+
+        def patch(plugin):
+            def walk_edge(*args, **kwargs):
+                raise AssertionError("walked the edge")
+
+            plugin.find_die_mosaic.__func__.__globals__[
+                "walk_edge"] = walk_edge
+
+        input_ = {"after": "Set corners only", "search": SEARCH_MOSAIC}
+        input_.update(overrides)
+        with unittest.mock.patch.object(pushbroom, "Sweeper", FakeSweeper):
+            plugin = self.run_script(input_, patch=patch)
+        self.assertTrue(plugin.succeeded(),
+                        "%s\n%s" % (plugin.result_message, "\n".join(
+                            self.logs)))
+        return plugin
+
+    def test_mosaic(self):
+        self.session.xy3p.clear()
+        die = self.setup_die(ll=(20.0, 30.0),
+                             width=4.0,
+                             height=5.0,
+                             rotation=1.5,
+                             skew=0.5)
+        plugin = self.run_mosaic(die, {"exposure": "Keep current"})
+        self.check_corners(die)
+        kinds = [row["kind"] for row in FakeSweeper.rows]
+        self.assertEqual(kinds[0], "bottom")
+        self.assertIn("climb", kinds)
+        self.assertEqual(kinds[-1], "fill")
+        self.assertAlmostEqual(plugin.summary["rotation"], 1.5, delta=0.2)
+        files = os.listdir(plugin.debug_dir)
+        for fn in ("mosaic.png", "mosaic.json", "mosaic_bottom_mask.png",
+                   "mosaic_top_mask.png"):
+            self.assertIn(fn, files)
+
+    def test_mosaic_small(self):
+        """
+        Die shorter than the climb step: top edge in the bottom row
+        """
+        self.session.xy3p.clear()
+        die = self.setup_die(ll=(20.0, 30.0), width=2.0, height=1.0)
+        self.run_mosaic(die, {"exposure": "Keep current"})
+        self.check_corners(die)
+
+    def test_mosaic_fallback(self):
+        """
+        Mosaic shows no die: walk the edges
+        """
+        self.session.xy3p.clear()
+        die = self.setup_die(ll=(20.0, 30.0), width=2.0, height=1.5)
+        FakeSweeper.die = SyntheticDie(ll=(100.0, 100.0))
+        with unittest.mock.patch.object(pushbroom, "Sweeper", FakeSweeper):
+            plugin = self.run_script({
+                "after": "Set corners only",
+                "exposure": "Keep current",
+                "search": SEARCH_MOSAIC,
+            })
+        self.assertTrue(plugin.succeeded(), "\n".join(self.logs))
+        self.assertTrue(
+            any("mosaic failed, walking the edges" in l for l in self.logs),
+            self.logs)
+        self.check_corners(die)
 
 
 class TestDieSetupCore(unittest.TestCase):

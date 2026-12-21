@@ -309,5 +309,127 @@ class TestSynthetic(unittest.TestCase):
             find_die(die.observer(obs.classifier), start, die.view_wh())
 
 
+class TestMosaic(unittest.TestCase):
+    """
+    Rough corners from a low resolution mosaic, then measured from views
+    """
+    # Mosaic: 4 pixel analysis blocks, 64 per view as the full resolution views
+    BLOCK = 4
+
+    def edge_points(self, die, side, t0, t1, n=50, noise=0.001, rng=None):
+        """
+        n points along a side of die between fractions t0 and t1 of its length
+        """
+        c = die.corners()
+        a, b = {
+            "bottom": ("ll", "lr"),
+            "top": ("ul", "ur"),
+            "left": ("ll", "ul"),
+            "right": ("lr", "ur"),
+        }[side]
+        ts = np.linspace(t0, t1, n)[:, None]
+        pts = c[a] + ts * (c[b] - c[a])
+        return pts + rng.normal(0.0, noise, pts.shape)
+
+    def test_fit_offset(self):
+        rng = np.random.default_rng(0)
+        pts = np.stack((np.full(20, 5.0), np.linspace(0, 10, 20)), axis=1)
+        pts += rng.normal(0.0, 0.001, pts.shape)
+        # Outliers: die structure next to the edge
+        pts = np.vstack((pts, ((1.0, 1.0), (1.1, 2.0), (2.0, 3.0))))
+        p, d, inliers = die_finder.fit_offset(pts, (0.0, 1.0), 0.01)
+        self.assertEqual(len(inliers), 20)
+        self.assertAlmostEqual(abs(p[0]), 5.0, delta=0.002)
+
+    def test_rough_corners(self):
+        """
+        Bottom / left sampled along their length, top / right only near the
+        ends (bottom row, top rows) with outliers: still close
+        """
+        rng = np.random.default_rng(1)
+        die = SyntheticDie(width=13.0, height=14.0, rotation=0.5, skew=0.2)
+        points = {
+            "bottom": self.edge_points(die, "bottom", 0.0, 1.0, rng=rng),
+            "left": self.edge_points(die, "left", 0.0, 1.0, rng=rng),
+            "top": self.edge_points(die, "top", 0.0, 1.0, rng=rng),
+            "right": np.vstack((
+                self.edge_points(die, "right", 0.0, 0.02, n=10, rng=rng),
+                self.edge_points(die, "right", 0.95, 1.0, n=20, rng=rng),
+                # Die structure next to the bottom edge
+                die.corners()["lr"] + rng.uniform(-9.0, -0.5, (8, 2)) *
+                (1.0, 0.0),
+            )),
+        }
+        got = die_finder.rough_corners(points, tol=0.02)
+        for k in ("ll", "lr", "ul", "ur"):
+            np.testing.assert_allclose(got[k], die.corners()[k], atol=0.01)
+        points["top"] = points["top"][:3]
+        with self.assertRaises(DieFindError):
+            die_finder.rough_corners(points, tol=0.02)
+
+    def mosaic(self, die, x0, y0, x1, y1, mm_per_px, valid=None):
+        """
+        Observation of a stage area of die at mosaic resolution
+        """
+        center = ((x0 + x1) / 2, (y0 + y1) / 2)
+        art = SyntheticDie(ll=die.ll,
+                           width=np.linalg.norm(die.u),
+                           height=np.linalg.norm(die.v),
+                           wh=(int(round((x1 - x0) / mm_per_px)),
+                               int(round((y1 - y0) / mm_per_px))),
+                           mm_per_px=mm_per_px)
+        art.u, art.v = die.u, die.v
+        return art, center, art.render(center)
+
+    def test_observation_block_valid(self):
+        """
+        Fixed block size (no downscale) and unimaged area as substrate
+        """
+        die = SyntheticDie(width=3.0, height=2.0)
+        mm = 0.004
+        # Training view: centered on ll
+        vw = 1.0
+        art, center, im = self.mosaic(die, 10.0 - vw / 2, 20.0 - vw / 2,
+                                      10.0 + vw / 2, 20.0 + vw / 2, mm)
+        train = Observation(im, center, mm, block=self.BLOCK)
+        self.assertEqual(train.bim.px_per_block, self.BLOCK)
+        # Row across the bottom edge, past the die right edge not imaged (black)
+        art, center, im = self.mosaic(die, 9.0, 19.8, 14.0, 20.2, mm)
+        valid = np.ones(im.shape[:2], dtype=bool)
+        valid[:, -250:] = False
+        im[~valid] = 0
+        obs = Observation(im,
+                          center,
+                          mm,
+                          classifier=train.classifier,
+                          block=self.BLOCK,
+                          valid=valid)
+        x0, x1 = obs.die_x_range()
+        self.assertAlmostEqual(x0, 10.0, delta=2 * self.BLOCK * mm)
+        self.assertAlmostEqual(x1, 13.0, delta=2 * self.BLOCK * mm)
+        pts = obs.edge_points("bottom", window=8)
+        self.assertGreater(len(pts), 100)
+        self.assertAlmostEqual(np.median(pts[:, 1]),
+                               20.0,
+                               delta=self.BLOCK * mm)
+
+    def test_refine_corner(self):
+        die = SyntheticDie(rotation=1.0)
+        _start, obs = die.start_observation()
+        observe = die.observer(obs.classifier)
+        vw, vh = die.view_wh()
+        lr = die.corners()["lr"]
+        for off, views in (((0.05, -0.03), 1), ((0.3, 0.2), 2)):
+            die.views = 0
+            got = die_finder.refine_corner(observe, lr + (off[0] * vw, off[1] * vh),
+                                           "lr", die.view_wh())
+            np.testing.assert_allclose(got, lr, atol=0.02 * vw)
+            # Recentered only when far off
+            self.assertEqual(die.views, views)
+        with self.assertRaises(DieFindError):
+            die_finder.refine_corner(observe, lr + (-1.5, 0.8), "lr",
+                                     die.view_wh())
+
+
 if __name__ == "__main__":
     unittest.main()

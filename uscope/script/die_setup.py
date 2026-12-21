@@ -4,7 +4,12 @@ Automatic die (chip) panorama setup
 Start with the die lower left corner in view: loosely in focus with the die
 in the upper right part of the image and substrate in the lower left
 The script then:
--Walks the die bottom and left edges to find the lower right and upper left corners
+-Finds the lower left corner
+-Finds the lower right and upper left corners. Either:
+    -Mosaic: images the die at low resolution with fast pushbroom sweeps
+        (uscope/pushbroom.py) for rough corners, then measures each corner
+        from a still view. Falls back to walking the edge
+    -Walk: steps along the die bottom and left edges
 -Adds a border around the die (default 20% of the view)
 -Samples exposure around the die and locks the median: camera auto exposure
  then metered so the die highlights are at METER_TARGET
@@ -26,18 +31,26 @@ from uscope.imagep.die_finder import (
     Observation,
     die_summary,
     find_die,
+    find_ll,
     image_to_array,
     predict_ur,
+    refine_corner,
+    rough_corners,
     scan_corners,
     ur_outside,
+    walk_edge,
     xy3p_corners,
 )
 from uscope.imager.autofocus import AutoStacker
+from uscope.microscope import MicroscopeStop, StopEvent
+from uscope.minimap import Minimap
 from uscope.planner.planner_util import microscope_to_planner_config
+from uscope import pushbroom
 
 from PIL import Image
 import datetime
 import json
+import math
 import numpy as np
 import os
 import statistics
@@ -53,6 +66,35 @@ STACK_MODES = {
 
 # Exposure sampling puts the highlights (see highlight_level()) here
 METER_TARGET = 0.8
+
+SEARCH_MOSAIC = "Mosaic, then measure corners"
+SEARCH_WALK = "Walk edges"
+# Mosaic map pixels per field of view and die_finder analysis block size:
+# 64 blocks per view as a full resolution view
+MOSAIC_FOV_PIX = 256
+MOSAIC_BLOCK = 4
+# Sweep speed (fields of view / sec): faster blurs the die texture
+MOSAIC_FOVS = 4.0
+# Row overlap (fraction of view)
+MOSAIC_OVERLAP = 0.05
+# A row with less die than this (fraction of blocks) is past the top edge
+# Rows inside the die are mostly die: climb rows about 2/3, fill rows more
+# Substrate past the die may have debris / other parts that classify as die
+MOSAIC_DIE_MIN = 0.25
+# Climb rows: die left edge further than this (views) from the row below's
+# isn't the die's
+MOSAIC_LEFT_JUMP = 0.5
+# Climb rows this many views apart
+MOSAIC_CLIMB = 3
+# Edge sample window (blocks): less than the substrate imaged past an edge
+MOSAIC_EDGE_WINDOW = 8
+# Edge line fit inlier distance (blocks)
+MOSAIC_FIT_TOL = 1.5
+# Lighting varies more across a die than within the training view:
+# see SubstrateClassifier
+MOSAIC_MIN_REL_SCALE = 0.2
+# SubstrateClassifier.separation below this: mosaic too blurred / dark
+MOSAIC_MIN_SEPARATION = 1.0
 
 AFTER_SET = "Set corners only"
 AFTER_ASK = "Set corners, ask to start scan"
@@ -77,6 +119,12 @@ class Plugin(ScriptingPlugin):
                 "type": float,
                 "default": "30.0",
             },
+            "Edge search": {
+                "widget": "QComboBox",
+                "key": "search",
+                "values": [SEARCH_MOSAIC, SEARCH_WALK],
+                "default": SEARCH_MOSAIC,
+            },
             "Edge step (fraction of view)": {
                 "widget": "QLineEdit",
                 "key": "step",
@@ -90,6 +138,7 @@ class Plugin(ScriptingPlugin):
                 "default": "Yes",
             },
             # Follow die tilt during long edge walks. 0 to disable
+            # Mosaic: refocus at each rough corner unless 0
             "Refocus every N views": {
                 "widget": "QLineEdit",
                 "key": "refocus_views",
@@ -229,12 +278,15 @@ class Plugin(ScriptingPlugin):
             )
 
         try:
-            corners = find_die(self.observe,
-                               (start["x"], start["y"]),
-                               view_wh,
-                               step_frac=vals["step"],
-                               max_size=vals["max_size"],
-                               log=self.log)
+            if vals.get("search", SEARCH_MOSAIC) == SEARCH_MOSAIC:
+                corners = self.find_die_mosaic((start["x"], start["y"]),
+                                               view_wh, vals)
+            else:
+                corners = find_die(self.observe, (start["x"], start["y"]),
+                                   view_wh,
+                                   step_frac=vals["step"],
+                                   max_size=vals["max_size"],
+                                   log=self.log)
         except DieFindError as e:
             self.log(f"Die search failed: {e}")
             self.log("Returning to start position")
@@ -339,6 +391,260 @@ class Plugin(ScriptingPlugin):
                  (self.views, center[0], center[1], obs.die_fraction()))
         self.save_view(im, obs, "view_%02u" % self.views)
         return obs
+
+    def find_die_mosaic(self, start, view_wh, vals):
+        """
+        ll as find_die(), lr / ul from a rough mosaic then measured
+        Returns dict of corner name => stage (x, y) numpy array
+        """
+        ll, xdir, ydir = find_ll(self.observe, start, log=self.log)
+        rough = None
+        try:
+            rough = self.mosaic(ll, view_wh, vals["max_size"])
+        except DieFindError as e:
+            self.log("WARNING: mosaic failed, walking the edges: %s" % (e, ))
+        corners = {"ll": ll}
+        for corner, direction in (("lr", xdir), ("ul", ydir)):
+            c = None
+            if rough is not None:
+                self.log("Measuring the %s corner" % corner)
+                if self.refocus_views > 0:
+                    pos = {
+                        "x": float(rough[corner][0]),
+                        "y": float(rough[corner][1])
+                    }
+                    seed = self.nearest_focus(pos)
+                    if seed is not None:
+                        pos["z"] = seed
+                    self.move_absolute(pos)
+                    self.autofocus_here()
+                try:
+                    c = refine_corner(self.observe,
+                                      rough[corner],
+                                      corner,
+                                      view_wh,
+                                      log=self.log)
+                    self.log("  %s corner at %0.4f, %0.4f" %
+                             (corner, c[0], c[1]))
+                except DieFindError as e:
+                    self.log("WARNING: %s, walking the edge" % (e, ))
+            if c is None:
+                c = walk_edge(self.observe, ll, direction, corner, view_wh,
+                              vals["step"], vals["max_size"], self.log)
+            corners[corner] = c
+        return corners
+
+    def mosaic(self, ll, view_wh, max_size):
+        """
+        Pushbroom the die edges at map resolution, then fit them
+        -bottom: one row centered on ll, max_size wide. Trains the classifier
+            and finds the die's x extent
+        -climb: narrow rows up the left edge, MOSAIC_CLIMB views apart,
+            until one has no die
+        -fill: full width rows from the last climb row with die up past
+            the top edge
+        Returns rough_corners()
+        """
+        fov_w, fov_h = view_wh
+        mm_per_pix = fov_w / MOSAIC_FOV_PIX
+        motion = self.session.motion_thread.motion
+        direction = pushbroom.sweep_direction(motion)
+        velocity = pushbroom.sweep_velocity(motion, fov_w, MOSAIC_FOVS)
+        limits = motion.get_soft_limits() or {}
+        mins = limits.get("mins", {})
+        maxs = limits.get("maxs", {})
+
+        def make_row(kind, y, xa, xb):
+            # Frame centers covering [xa, xb], within the soft limits
+            ca = max(xa + fov_w / 2, mins.get("x", -float("inf")))
+            cb = min(xb - fov_w / 2, maxs.get("x", float("inf")))
+            if ca > cb:
+                ca = cb = (ca + cb) / 2
+            start, end = (ca, cb) if direction > 0 else (cb, ca)
+            return {
+                "kind": kind,
+                "y": y,
+                "start": start,
+                "end": end,
+                "xa": ca - fov_w / 2,
+                "xb": cb + fov_w / 2,
+            }
+
+        step = fov_h * (1 - MOSAIC_OVERLAP)
+        climb = MOSAIC_CLIMB * fov_h
+        y_max = ll[1] + max_size + fov_h
+        rows = [
+            make_row("bottom", ll[1], ll[0] - fov_w, ll[0] + max_size + fov_w)
+        ]
+        layer = Minimap(mm_per_pix, max_bytes=None)
+        points = {"bottom": [], "top": [], "left": [], "right": []}
+        state = {
+            "classifier": None,
+            # Die x extent in the bottom row
+            "x": None,
+            # Last climb row with die and its die left edge
+            "die_y": None,
+            "left": None,
+            # A fill row had die / the die_y row was filled
+            "fill_die": False,
+            "refilled": False,
+        }
+        window = MOSAIC_EDGE_WINDOW
+
+        def add_points(obs, sides):
+            for side in sides:
+                points[side].append(obs.edge_points(side, window=window))
+
+        def next_row(kind, y, xa, xb):
+            if y > y_max:
+                raise DieFindError("Die taller than %0.1f mm" % max_size)
+            rows.append(make_row(kind, y, xa, xb))
+
+        def fill_row(y):
+            next_row("fill", y, state["x"][0] - fov_w, state["x"][1] + fov_w)
+
+        def on_row(result):
+            self.check_running()
+            self.log("  " + result["log"])
+            for small, x, y in result["pastes"]:
+                layer.paste(small, x, y)
+            row = result["row"]
+            kind = row["kind"]
+            if state["classifier"] is None:
+                # Classifier trained on mosaic pixels: same blur / scale as the rows
+                train = self.mosaic_observation(layer, ll[0] - fov_w / 2,
+                                                ll[1] - fov_h / 2,
+                                                ll[0] + fov_w / 2,
+                                                ll[1] + fov_h / 2, None)
+                state["classifier"] = train.classifier
+                self.log("  mosaic classifier separation %0.1f" %
+                         (train.classifier.separation, ))
+                if train.classifier.separation < MOSAIC_MIN_SEPARATION:
+                    raise DieFindError(
+                        "mosaic doesn't separate die from substrate")
+            obs = self.mosaic_observation(layer, row["xa"],
+                                          row["y"] - fov_h / 2, row["xb"],
+                                          row["y"] + fov_h / 2,
+                                          state["classifier"])
+            xr = obs.die_x_range()
+            # Bottom row: the die is half the row at most and may be narrow
+            empty = xr is None or (kind != "bottom" and
+                                   obs.die_fraction() < MOSAIC_DIE_MIN)
+            if kind == "climb" and not empty and abs(
+                    xr[0] - state["left"]) > MOSAIC_LEFT_JUMP * fov_w:
+                empty = True
+            self.log("  %s row y %0.3f: die fraction %0.3f, x %s%s" %
+                     (kind, row["y"], obs.die_fraction(), "none" if xr is None
+                      else "%0.3f to %0.3f" % xr, ", no die" if empty else ""))
+            if kind == "bottom":
+                if empty:
+                    raise DieFindError("No die in the bottom mosaic row")
+                self.save_mosaic_mask(obs, "mosaic_bottom")
+                add_points(obs, ("bottom", "left", "right"))
+                state["x"] = xr
+            elif kind == "climb" and not empty:
+                add_points(obs, ("left", ))
+            elif kind == "fill" and not empty:
+                state["fill_die"] = True
+            if kind in ("bottom", "climb") and not empty:
+                state["die_y"] = row["y"]
+                state["left"] = xr[0]
+                next_row("climb", row["y"] + climb, xr[0] - fov_w,
+                         xr[0] + 2 * fov_w)
+            elif kind == "climb":
+                # Top edge is between the last climb row with die and this one
+                fill_row(state["die_y"] + step)
+            elif not empty:
+                fill_row(row["y"] + step)
+            elif not state["fill_die"] and not state["refilled"]:
+                # Top edge is in the last climb row with die: image it full width
+                state["refilled"] = True
+                fill_row(state["die_y"])
+            else:
+                return False
+            return True
+
+        args = {
+            "rows": rows,
+            "direction": direction,
+            "velocity": velocity,
+            "mm_per_pix": mm_per_pix,
+            "downscaler": layer,
+            "x_view": fov_w,
+            "latency": self.session.usc.imager.frame_latency(),
+        }
+        tstart = time.time()
+        self.log("Mosaic: %0.3f mm/s, %0.4f mm/pix" % (velocity, mm_per_pix))
+        se = StopEvent(self.session.microscope)
+        try:
+            pushbroom.Sweeper(self.session, args,
+                              log=self.log).run(se, on_row)
+        except MicroscopeStop:
+            self.check_running()
+            raise
+        finally:
+            self.save_mosaic(layer)
+        fills = [row for row in rows if row["kind"] == "fill"]
+        top = self.mosaic_observation(
+            layer, min(row["xa"] for row in fills),
+            min(row["y"] for row in fills) - fov_h / 2,
+            max(row["xb"] for row in fills),
+            max(row["y"] for row in fills) + fov_h / 2, state["classifier"])
+        self.save_mosaic_mask(top, "mosaic_top")
+        add_points(top, ("top", "left", "right"))
+        self.log("Mosaic: %u rows in %0.1f s" % (len(rows),
+                                                time.time() - tstart))
+        rough = rough_corners(
+            {side: np.concatenate(pts)
+             for side, pts in points.items()},
+            tol=MOSAIC_FIT_TOL * MOSAIC_BLOCK * mm_per_pix)
+        for corner in ("ll", "lr", "ul", "ur"):
+            self.log("  rough %s: %0.4f, %0.4f" %
+                     (corner, rough[corner][0], rough[corner][1]))
+        return rough
+
+    def mosaic_observation(self, layer, x0, y0, x1, y1, classifier):
+        """
+        Observation of the mosaic stage area (x0, y0) to (x1, y1)
+        """
+        u0, v0 = layer.stage_to_map(x0, y1)
+        u1, v1 = layer.stage_to_map(x1, y0)
+        u0, v0 = int(math.floor(u0)), int(math.floor(v0))
+        w = max(1, int(math.ceil(u1)) - u0)
+        h = max(1, int(math.ceil(v1)) - v0)
+        rgba = layer.render(u0, v0, w, h)
+        center = layer.map_to_stage(u0 + w / 2, v0 + h / 2)
+        return Observation(rgba[:, :, :3],
+                           center,
+                           layer.mm_per_pix,
+                           classifier=classifier,
+                           block=MOSAIC_BLOCK,
+                           valid=rgba[:, :, 3] > 0,
+                           min_rel_scale=MOSAIC_MIN_REL_SCALE)
+
+    def save_mosaic(self, layer):
+        if not self.debug_dir:
+            return
+        b = layer.bounds()
+        if b is None:
+            return
+        Image.fromarray(layer.render(b[0], b[1], b[2] - b[0],
+                                     b[3] - b[1])).save(
+                                         os.path.join(self.debug_dir,
+                                                      "mosaic.png"))
+        # Stage position of the image's upper left corner
+        x0, y0 = layer.map_to_stage(b[0], b[1])
+        with open(os.path.join(self.debug_dir, "mosaic.json"), "w") as f:
+            json.dump({
+                "x0": x0,
+                "y0": y0,
+                "mm_per_pix": layer.mm_per_pix
+            }, f)
+
+    def save_mosaic_mask(self, obs, name):
+        if self.debug_dir:
+            Image.fromarray(obs.mask_image()).save(
+                os.path.join(self.debug_dir, name + "_mask.png"))
 
     def autofocus_here(self):
         self.autofocus()
