@@ -130,6 +130,27 @@ class CbSink(GstBase.BaseSink):
         return Gst.FlowReturn.OK
 
 
+class CaptureRequest:
+    """
+    Handle returned by CaptureSink.request_image()
+    State only changes under the sink's capture lock
+    """
+    # Waiting for a frame
+    PENDING = "pending"
+    # Frame stored as image_id but callback not yet started
+    STORED = "stored"
+    # Callback started: image_id belongs to the requester
+    CALLED = "called"
+    # Withdrawn: callback will never run, no image retained
+    CANCELLED = "cancelled"
+
+    def __init__(self, cb, meta):
+        self.cb = cb
+        self.meta = meta
+        self.state = self.PENDING
+        self.image_id = None
+
+
 # NOTE: this was a jpg capture sink, now its a raw capture sink
 class CaptureSink(CbSink):
     """
@@ -146,7 +167,7 @@ class CaptureSink(CbSink):
         # Requests come from arbitrary threads (planner, scripting, GUI)
         # while frames arrive in the gstreamer streaming thread
         self._capture_lock = threading.Lock()
-        # [(cb, meta), ...] waiting for the next frame
+        # [CaptureRequest, ...] waiting for the next frame
         self.pending = []
         self.next_image_id = 0
         self.images_actual = {}
@@ -163,9 +184,30 @@ class CaptureSink(CbSink):
         (its own copy of) the next frame
         NOTE: callback executes in gstreamer thread context
         It does not (necessarily) execute in main thread
+        Returns a CaptureRequest that can be passed to cancel_request()
+        '''
+        request = CaptureRequest(cb, meta)
+        with self._capture_lock:
+            self.pending.append(request)
+        return request
+
+    def cancel_request(self, request):
+        '''
+        Withdraw a request (ex: the requester timed out)
+        Returns True if the callback will never run. Any frame already
+        stored for it is released
+        Returns False if the callback already started: request.image_id
+        then belongs to the requester, who must pop / delete it
         '''
         with self._capture_lock:
-            self.pending.append((cb, meta))
+            if request.state == CaptureRequest.PENDING:
+                self.pending.remove(request)
+            elif request.state == CaptureRequest.STORED:
+                self.images_actual.pop(request.image_id, None)
+            elif request.state == CaptureRequest.CALLED:
+                return False
+            request.state = CaptureRequest.CANCELLED
+            return True
 
     def get_image(self, image_id):
         '''Fetch the image but keep it in the buffer'''
@@ -234,8 +276,7 @@ class CaptureSink(CbSink):
                 # Copy buffer so that even as object is reused we don't lose it
                 # type <class 'bytes'>
                 data = bytearray(buffer)
-                served = []
-                for cb, meta in pending:
+                for request in pending:
                     image_id = self.next_image_id
                     self.next_image_id += 1
                     self.images_actual[image_id] = {
@@ -245,14 +286,12 @@ class CaptureSink(CbSink):
                         # None => source plugin's legacy default
                         "format": vi.get("format"),
                         "stride": vi.get("stride"),
-                        "meta": meta,
+                        "meta": request.meta,
                     }
-                    served.append((cb, image_id))
+                    request.image_id = image_id
+                    request.state = CaptureRequest.STORED
             self.verbose and print(
-                'Processing %u image request(s)' % len(served))
-            # Callbacks outside the lock: they may call back into us
-            for cb, image_id in served:
-                cb(image_id)
+                'Processing %u image request(s)' % len(pending))
         except Exception:
             # Exceptions here would otherwise be swallowed by gstreamer
             # and silently stall every capture
@@ -260,6 +299,23 @@ class CaptureSink(CbSink):
             # os._exit() skips atexit: cancel any jog in progress first
             util.run_emergency_stops()
             os._exit(1)
+        # Callbacks outside the lock: they may call back into us
+        for request in pending:
+            self._run_callback(request)
+
+    def _run_callback(self, request):
+        with self._capture_lock:
+            # Cancelled after its frame was stored
+            if request.state != CaptureRequest.STORED:
+                return
+            request.state = CaptureRequest.CALLED
+        try:
+            request.cb(request.image_id)
+        except Exception:
+            # One bad requester must not kill the process or starve the others
+            traceback.print_exc()
+            with self._capture_lock:
+                self.images_actual.pop(request.image_id, None)
 
 
 # XXX: these aren't properly registering anymore, but good enough

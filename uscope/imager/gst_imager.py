@@ -259,10 +259,8 @@ class GstImager(SessionImager):
         # Per call state: concurrent callers (ex: GUI snapshot during a
         # script) must not clobber each other
         image_ready = threading.Event()
-        got = {}
 
         def got_image(image_id):
-            got["image_id"] = image_id
             image_ready.set()
 
         # Format we expect frames to arrive in
@@ -272,15 +270,17 @@ class GstImager(SessionImager):
         want_wh = (vidpip.incoming_w, vidpip.incoming_h)
         tstart = time.time()
         while True:
-            got.pop("image_id", None)
             image_ready.clear()
-            capture_sink.request_image(got_image)
+            request = capture_sink.request_image(got_image)
             remaining = timeout - (time.time() - tstart)
             if remaining <= 0 or not image_ready.wait(timeout=remaining):
-                raise ImageTimeout(
-                    "Failed to get raw image within timeout %0.1f sec" %
-                    (timeout, ))
-            image_id = got["image_id"]
+                # Withdraw so a late frame isn't stored and never claimed
+                # Lost the race => the frame arrived: use it
+                if capture_sink.cancel_request(request):
+                    raise ImageTimeout(
+                        "Failed to get raw image within timeout %0.1f sec" %
+                        (timeout, ))
+            image_id = request.image_id
             # After a capture format / geometry switch frames already in the
             # pipeline (queues between the source and us) may still be in the
             # old format / size
