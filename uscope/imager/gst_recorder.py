@@ -173,6 +173,8 @@ class RecordingBin(Gst.Bin):
     Keeps recording errors from reaching the pipeline bus
     (the video pipeline shuts down on any error)
     and reports when the file has been finalized
+    Callbacks get this bin: a late message from an old recording
+    must not end the current one
     """
     def __init__(self, on_error, on_eos):
         super().__init__()
@@ -183,10 +185,10 @@ class RecordingBin(Gst.Bin):
     def do_handle_message(self, message):
         if message.type == Gst.MessageType.ERROR:
             err, debug = message.parse_error()
-            self.on_error(f"{err} ({debug})")
+            self.on_error(self, f"{err} ({debug})")
             return
         if message.type == Gst.MessageType.EOS and message.src == self.filesink:
-            self.on_eos()
+            self.on_eos(self)
         Gst.Bin.do_handle_message(self, message)
 
 
@@ -393,10 +395,12 @@ class GstVideoRecorder:
         sinkpad.set_offset(offset)
         if self.audio_src is not None:
             self.audio_src.get_static_pad("src").set_offset(offset)
-        if self.tee_pad.link(sinkpad) != Gst.PadLinkReturn.OK:
-            raise RecordError("Failed to link recording branch to tee")
+        # Running before linked: a frame pushed into a still stopped branch
+        # gets FLUSHING and the branch may never see a frame
         if not self.bin.sync_state_with_parent():
             raise RecordError("Failed to start recording branch")
+        if self.tee_pad.link(sinkpad) != Gst.PadLinkReturn.OK:
+            raise RecordError("Failed to link recording branch to tee")
         if self.audio_src is not None:
             self.player.recalculate_latency()
 
@@ -418,7 +422,8 @@ class GstVideoRecorder:
                     self.audio_src.send_event(Gst.Event.new_eos())
                 # ex: pipeline not PLAYING => EOS never makes it through
                 self.stop_timer = threading.Timer(timeout,
-                                                  self._stop_timeout)
+                                                  self._stop_timeout,
+                                                  args=(self.bin, ))
                 self.stop_timer.daemon = True
                 self.stop_timer.start()
         if wait:
@@ -433,25 +438,26 @@ class GstVideoRecorder:
             sinkpad.send_event(Gst.Event.new_eos())
         return Gst.PadProbeReturn.REMOVE
 
-    def _stop_timeout(self):
-        self._finish_async(error="timed out waiting for file to finalize")
+    def _stop_timeout(self, rbin):
+        self._finish_async(rbin,
+                           error="timed out waiting for file to finalize")
 
-    def _on_eos(self):
-        self._finish_async(error=None)
+    def _on_eos(self, rbin):
+        self._finish_async(rbin, error=None)
 
-    def _on_error(self, error):
-        self._finish_async(error=error)
+    def _on_error(self, rbin, error):
+        self._finish_async(rbin, error=error)
 
-    def _finish_async(self, error):
+    def _finish_async(self, rbin, error):
         # Called from streaming threads which can't tear down their own elements
         threading.Thread(target=self._finish,
-                         args=(error, ),
+                         args=(rbin, error),
                          name="recording-stop",
                          daemon=True).start()
 
-    def _finish(self, error):
+    def _finish(self, rbin, error):
         with self.lock:
-            if self.bin is None:
+            if self.bin is None or self.bin is not rbin:
                 return
             if self.stop_timer:
                 self.stop_timer.cancel()
