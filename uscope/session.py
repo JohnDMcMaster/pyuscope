@@ -87,8 +87,7 @@ class HeadlessSession(SessionGeometry):
         self._imager_poll_thread = None
         self._imager_poll_stop = threading.Event()
         self.scan_runner = ScanRunner(self, scan_dir=self.scan_dir())
-        # Last ScriptingPlugin.planner_set_xy3p_corners() (no GUI to show it)
-        self.planner_xy3p_corners = None
+        # XY3P corners (ex: from ScriptingPlugin.planner_set_xy3p_corners())
         self.xy3p = None
         # One snapshot at a time
         self._snapshot_lock = threading.Lock()
@@ -386,7 +385,6 @@ class HeadlessSession(SessionGeometry):
             self.scan_runner.run(hconfigs)
 
     def set_planner_xy3p_corners(self, corners):
-        self.planner_xy3p_corners = dict(corners)
         self.xy3p.set_corners(corners)
         for name, pos in corners.items():
             self.log("XY3P %s: %s" %
