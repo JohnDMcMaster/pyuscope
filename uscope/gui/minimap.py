@@ -5,6 +5,7 @@ Click on the map to move the stage there
 """
 
 from uscope.gui.widgets import ArgusTab
+from uscope.imager.camera_hold import camera_hold
 from uscope.microscope import MicroscopeStop, StopEvent
 from uscope.minimap import MapCoords, MinimapStack, nice_mm_per_pix, DEFAULT_MAX_BYTES
 from uscope.minimap import explore_points, selection_to_centers, xy2p_roi, xy3p_roi
@@ -852,7 +853,13 @@ class MinimapTab(ArgusTab):
         points = args["points"]
         status = "done"
         try:
-            with se:
+            # Map tiles don't need more pixels than the map: frames come
+            # faster at a lower resolution
+            with se, camera_hold(ac) as hold:
+                hold.switch(
+                    pushbroom.camera_wh(ac, args["x_view"],
+                                        args["mm_per_pix"]),
+                    lambda s: ac.microscope.log("Minimap: " + s), "explore")
                 for i, (x, y) in enumerate(points):
                     se.poll()
                     # Same path as the planner: motion HAL backlash compensates
