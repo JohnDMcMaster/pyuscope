@@ -72,7 +72,8 @@ def focus_score(arr, roi=None, sigma=1.0):
     score higher by itself. Both 0 for a flat image
     """
     g = to_gray(crop(arr, roi))
-    if g.size < 9:
+    # Flat: exactly 0, not float rounding noise from the blur
+    if g.size < 9 or g.min() == g.max():
         return 0.0, 0.0
     if sigma > 0:
         g = cv2.GaussianBlur(g, (0, 0), sigma)
