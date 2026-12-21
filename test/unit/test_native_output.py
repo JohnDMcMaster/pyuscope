@@ -134,6 +134,18 @@ class TestNativeOutput(unittest.TestCase):
                                       (self.rgb + 1)[:, :, ::-1])
         self.assertEqual(exposure(dst), (12345, 1000000))
 
+    def test_stabilize_jpegs_without_exif(self):
+        srcs = []
+        for i, level in enumerate([20, 100, 220]):
+            src = os.path.join(self.directory, "input_%u.jpg" % i)
+            Image.new("RGB", (16, 16), (level,) * 3).save(src)
+            srcs.append(EtherealImageR(fn=src))
+        dst = os.path.join(self.directory, "stabilized.jpg")
+        StabilizationPlugin(log=Mock()).run(
+            {"images": srcs}, {"image": EtherealImageW(want_fn=dst)})
+        with Image.open(dst) as im:
+            self.assertEqual(im.getpixel((0, 0)), (100, 100, 100))
+
     def test_unsupported_native_plugin(self):
         capim = CapturedImage(Image.new("RGB", (12, 8)), data=self.rgb,
                               meta={"native": {"skipped": ["preview-only"]}})

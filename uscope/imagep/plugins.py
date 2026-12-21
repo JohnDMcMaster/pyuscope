@@ -436,9 +436,9 @@ class StabilizationPlugin(IPPlugin):
             images_np.append(image_matrix)
 
         median_image = Image.fromarray(self.median(images_np))
-        median_image.save(data_out["image"].get_filename(),
-                          quality=90,
-                          exif=exif)
+        # Pillow's JPEG writer expects bytes and rejects an explicit None.
+        kwargs = {"exif": exif} if exif else {}
+        median_image.save(fn_out, quality=90, **kwargs)
 
 
 """
