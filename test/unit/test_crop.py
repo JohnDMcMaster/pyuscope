@@ -68,6 +68,13 @@ CONFIG_CROP_PIXELS = {
         "left": 160,
         "right": 160
     },
+    # Same crop as lip-vm1 (see its config FIXME)
+    "lip-vm2": {
+        "top": 0,
+        "bottom": 0,
+        "left": 160,
+        "right": 160
+    },
     "lip-x1": {
         "top": 393,
         "bottom": 393,
