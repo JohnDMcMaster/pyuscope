@@ -170,8 +170,8 @@ class TestDieSetup(unittest.TestCase):
     def check_corners(self, die, tol=None):
         if tol is None:
             tol = 0.03 * self.x_view
-        got = self.session.planner_xy3p_corners
-        self.assertIsNotNone(got, "\n".join(self.logs))
+        got = self.session.xy3p.get_corners()
+        self.assertEqual(sorted(got), ["ll", "lr", "ul"], "\n".join(self.logs))
         expected = self.expected_xy3p(die)
         for name in ("ll", "lr", "ul"):
             p = np.array((got[name]["x"], got[name]["y"]))
@@ -180,7 +180,7 @@ class TestDieSetup(unittest.TestCase):
             self.assertIn("z", got[name])
 
     def test_rotated_die(self):
-        self.session.planner_xy3p_corners = None
+        self.session.xy3p.clear()
         die = self.setup_die(ll=(20.0, 30.0),
                              width=2.0,
                              height=1.5,
@@ -201,7 +201,7 @@ class TestDieSetup(unittest.TestCase):
         """
         WLCSP fixture: bumps and circuit grid must not stop the edge walk early
         """
-        self.session.planner_xy3p_corners = None
+        self.session.xy3p.clear()
         die = RealDie(ll=(20.0, 30.0), wh=(800, 750), mm_per_px=self.mm_per_px)
         self.imager.die = die
         self.imager.auto_exposure = False
@@ -229,7 +229,7 @@ class TestDieSetup(unittest.TestCase):
         Camera auto exposure leaves the highlights at a quarter of full scale:
         the locked exposure brings them up to METER_TARGET
         """
-        self.session.planner_xy3p_corners = None
+        self.session.xy3p.clear()
         die = self.setup_die(ll=(20.0, 30.0), width=1.2, height=1.0)
         start = self.session.motion_thread.get_pos_cache()
         # Classifier trains at the starting exposure
@@ -251,7 +251,7 @@ class TestDieSetup(unittest.TestCase):
         Tilted die and an autofocus with limited range: each corner autofocus
         must start from the Z of the nearest edge walk autofocus
         """
-        self.session.planner_xy3p_corners = None
+        self.session.xy3p.clear()
         die = self.setup_die(ll=(20.0, 30.0), width=2.0, height=1.5)
         start = self.session.motion_thread.get_pos_cache()
 
@@ -279,18 +279,64 @@ class TestDieSetup(unittest.TestCase):
             patch=patch)
         self.assertTrue(plugin.succeeded(), "\n".join(self.logs))
         self.check_corners(die)
-        got = self.session.planner_xy3p_corners
+        got = self.session.xy3p.get_corners()
         for name in ("ll", "lr", "ul"):
             self.assertAlmostEqual(got[name]["z"],
                                    focus_z(got[name]["x"], got[name]["y"]),
                                    delta=0.002,
                                    msg=name)
 
+    def test_scan_geometry(self):
+        """
+        Die setup records view centers, the planner expands them by half a
+        view: the scan area is the die plus the border, adjusted once
+        Same view size, scale and objective on both sides
+        """
+        from uscope.imagep.die_finder import scan_corners
+        from uscope.planner import xy3p
+        self.session.xy3p.clear()
+        die = self.setup_die(ll=(20.0, 30.0),
+                             width=1.6,
+                             height=1.2,
+                             rotation=1.5)
+        plugin = self.run_script({"after": "Set corners only"})
+        self.assertTrue(plugin.succeeded(), "\n".join(self.logs))
+        self.check_corners(die)
+        objective = self.session.objective_config()
+        self.assertEqual(plugin.objective, objective["name"])
+        self.assertEqual(plugin.corners, dict(self.session.xy3p.get_corners()))
+
+        # Script view (from the captured image) == planner view (config)
+        im = self.imager.get().image
+        x_view, y_view = xy3p.view_wh(self.session.usc, objective["x_view"])
+        self.assertAlmostEqual(x_view, self.x_view)
+        self.assertAlmostEqual(y_view, self.x_view * im.height / im.width)
+
+        pconfig = self.session.xy3p.make_hconfig()["pconfig"]
+        self.assertEqual(pconfig["imager"]["x_view"], objective["x_view"])
+        self.assertEqual(pconfig["app"]["objective"]["name"],
+                         plugin.objective)
+        vw, vh = die.view_wh()
+        expected = scan_corners(die.corners(), (0.2 * vw, 0.2 * vh))
+        got = pconfig["points-xy3p"]["corners"]
+        tol = 0.03 * self.x_view
+        for name in ("ll", "lr", "ul"):
+            p = np.array((got[name]["x"], got[name]["y"]))
+            err = np.linalg.norm(p - expected[name])
+            self.assertLess(err, tol, f"{name}: {p} vs {expected[name]}")
+        plan = self.session.xy3p.plan()
+        self.assertAlmostEqual(plan["width"],
+                               np.linalg.norm(expected["lr"] -
+                                              expected["ll"]),
+                               delta=tol + x_view)
+        self.assertGreaterEqual(plan["cols"], 2)
+        self.assertGreaterEqual(plan["rows"], 2)
+
     def test_bad_start_view(self):
         """
         No substrate in view: refuse before walking
         """
-        self.session.planner_xy3p_corners = None
+        self.session.xy3p.clear()
         die = self.setup_die(ll=(20.0, 30.0), width=2.0, height=1.5)
         center = die.ll + (1.0, 0.75)
         self.session.motion_thread.move_absolute(
@@ -304,7 +350,7 @@ class TestDieSetup(unittest.TestCase):
         self.assertEqual(plugin.views, 0)
 
     def test_no_die(self):
-        self.session.planner_xy3p_corners = None
+        self.session.xy3p.clear()
         self.setup_die(ll=(20.0, 30.0))
         self.imager.die = SyntheticDie(ll=(50.0, 50.0),
                                        wh=(800, 750),
@@ -312,7 +358,7 @@ class TestDieSetup(unittest.TestCase):
         start = self.session.motion_thread.get_pos_cache()
         plugin = self.run_script()
         self.assertFalse(plugin.succeeded())
-        self.assertIsNone(self.session.planner_xy3p_corners)
+        self.assertEqual(dict(self.session.xy3p.get_corners()), {})
         pos = self.session.motion_thread.get_pos_cache()
         self.assertAlmostEqual(pos["x"], start["x"], places=3)
         self.assertAlmostEqual(pos["y"], start["y"], places=3)
@@ -321,7 +367,7 @@ class TestDieSetup(unittest.TestCase):
         """
         Non-interactive host answers the prompt with the safe choice (No)
         """
-        self.session.planner_xy3p_corners = None
+        self.session.xy3p.clear()
         die = self.setup_die(ll=(20.0, 30.0), width=1.2, height=1.0)
         plugin = self.run_script({"exposure": "Keep current"})
         self.assertTrue(plugin.succeeded(), "\n".join(self.logs))
@@ -330,7 +376,7 @@ class TestDieSetup(unittest.TestCase):
         self.assertFalse(any("Starting scan" in l for l in self.logs))
 
     def test_start_scan(self):
-        self.session.planner_xy3p_corners = None
+        self.session.xy3p.clear()
         die = self.setup_die(ll=(20.0, 30.0), width=1.2, height=1.0)
         self.host.assume_yes = True
         basename = "die_" + os.path.basename(self.tmp)
