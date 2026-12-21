@@ -28,17 +28,20 @@ from unittest import mock
 import serial
 
 from uscope.config import USCMotion
+from uscope.imager.autofocus import Autofocus, AutofocusError
 from uscope.imager.image_sequence import CapturedImage
 from uscope.imager.imager import MockImager
 from uscope.joystick import Joystick
 from uscope.microscope import Microscope, MicroscopeStop
-from uscope.motion.grbl import (GRBL, GRBLSer, GrblAlarm, GrblStats,
-                                LimitSwitchActive, settings_rates,
+from uscope.motion.grbl import (GRBL, GRBLSer, GrblAlarm, GrblError, GrblStats,
+                                Timeout, LimitSwitchActive, settings_rates,
                                 settings_commands, check_rc_commands)
-from uscope.motion.hal import AxisExceeded, MotionAlarm, MotionCritical
+from uscope.motion.hal import (AxisExceeded, MotionAlarm, MotionCritical,
+                               MotionHeld)
 from uscope.motion.thread import SimpleMotionThread
+from uscope.threads import CommandThreadDead
 from uscope.planner.planner_util import microscope_to_planner_config, get_planner
-from uscope.planner.plugins import PlannerStacker
+from uscope.planner.plugins import PlannerStacker, PointGenerator3P
 
 
 def quiet_log(msg="", *args, **kwargs):
@@ -250,6 +253,327 @@ class MotionThreadTestCase(TestCommon):
             mt.stop_now()
         async_stop.assert_called_once_with()
         mt.wait_idle(timeout=5.0)
+
+    def test_stop_fault(self):
+        for action in ("stop", "estop"):
+            for failure in (Timeout("timeout"), serial.SerialException("gone")):
+                with self.subTest(action=action, failure=failure):
+                    _, mt = self.make_thread(start=False)
+                    stop = mock.patch.object(mt.motion, "_stop", side_effect=failure)
+                    stop.start()
+                    self.addCleanup(stop.stop)
+                    got = []
+                    mt.command("pos", callback=lambda c, a, r: got.append(r))
+                    getattr(mt, action)()
+                    mt.start()
+                    mt.join(5)
+                    self.assertFalse(mt.is_alive())
+                    self.assertIsNone(mt.motion)
+                    self.assertFalse(mt.running.is_set())
+                    self.assertEqual(got, [mt.dead])
+                    self.assertIn(action, str(mt.dead))
+                    self.assertIn(str(failure), mt.diagnostics()["dead"])
+                    with self.assertRaises(CommandThreadDead):
+                        mt.move_absolute({"x": 1}, block=True)
+
+    def stop_fault(self, mt, failure):
+        """Make the motion thread's next stop fail with failure"""
+        p = mock.patch.object(mt.motion, "_stop", side_effect=failure)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_stop_now_fault(self):
+        """STOP button path: async interrupt, then the stop itself fails"""
+        for failure in (Timeout("timeout"), serial.SerialException("gone")):
+            with self.subTest(failure=failure):
+                _, mt = self.make_thread(start=False)
+                self.stop_fault(mt, failure)
+                got = []
+                mt.command("pos", callback=lambda c, a, r: got.append(r))
+                with mock.patch.object(mt.motion,
+                                       "async_stop") as async_stop:
+                    mt.stop_now()
+                async_stop.assert_called_once_with()
+                mt.start()
+                mt.join(5)
+                self.assertFalse(mt.is_alive())
+                self.assertIsNone(mt.motion)
+                self.assertFalse(mt.running.is_set())
+                self.assertEqual(got, [mt.dead])
+                self.assertIn("stop failed", str(mt.dead))
+                self.assertIn(str(failure), mt.diagnostics()["dead"])
+                with self.assertRaises(CommandThreadDead):
+                    mt.move_absolute({"x": 1}, block=True)
+
+    def test_stop_now_fault_during_move(self):
+        """
+        STOP interrupts a running move, then the stop fails
+        Interrupted move: MicroscopeStop. Queued commands: the fault
+        """
+        for failure in (Timeout("timeout"), serial.SerialException("gone")):
+            with self.subTest(failure=failure):
+                _, mt = self.make_thread(start=False)
+                hal = mt.motion
+                self.stop_fault(mt, failure)
+                moving = threading.Event()
+                halted = threading.Event()
+
+                def slow_move(pos):
+                    moving.set()
+                    halted.wait(5)
+
+                hal._move_absolute = slow_move
+                hal.async_stop = halted.set
+                mt.start()
+                self.addCleanup(mt.shutdown)
+                thread, result = self.blocking_move(mt, {"x": 1.0})
+                self.assertTrue(moving.wait(5))
+                queued = []
+                mt.command("pos", callback=lambda c, a, r: queued.append(r))
+                mt.stop_now()
+                thread.join(5)
+                self.assertFalse(thread.is_alive(), "blocked caller never woke")
+                self.assertIsInstance(result.get("exception"), MicroscopeStop)
+                mt.join(5)
+                self.assertFalse(mt.is_alive())
+                self.assertIsNotNone(mt.dead)
+                self.assertEqual(queued, [mt.dead])
+
+    def test_jog_after_stop_fault(self):
+        """Jogging after the controller died: dropped, nothing hangs"""
+        _, mt = self.make_thread()
+        controller = mt.get_jog_controller(0.1)
+        controller.update({"x": 0.5})
+        # Blocking command: FIFO => everything before it has run
+        mt.pos()
+        self.assertIsNotNone(mt.motion.jog_estimated_end)
+        self.stop_fault(mt, serial.SerialException("gone"))
+        mt.stop()
+        mt.join(5)
+        self.assertIsNotNone(mt.dead)
+        self.assertIsNone(mt.motion)
+        self.assertFalse(mt.wait_idle(timeout=1.0))
+        mt.jog_fractioned({"x": 0.5})
+        mt.jog_cancel()
+        # Released key: cancel only
+        controller.update({})
+        self.assertFalse(controller.jogging)
+        self.assertEqual(mt.qsize(), 0)
+
+    def test_jog_held_after_stop_fault(self):
+        _, mt = self.make_thread()
+        controller = mt.get_jog_controller(0.1)
+        self.stop_fault(mt, serial.SerialException("gone"))
+        mt.stop()
+        mt.join(5)
+        self.assertIsNone(mt.motion)
+        controller.update({"x": 0.5})
+        self.assertEqual(mt.qsize(), 0)
+
+    def test_stop_fault_cause_visible(self):
+        """
+        Argus polls motion_thread.motion: dead must already hold the cause
+        when it reads None (see ArgusCommon.poll_misc())
+        """
+        seen = []
+
+        class Recording(SimpleMotionThread):
+
+            def __setattr__(self, name, value):
+                if name == "motion" and value is None and self.__dict__.get(
+                        "recording"):
+                    seen.append(self.dead)
+                super().__setattr__(name, value)
+
+        microscope = self.make_microscope(make_motion=False)
+        mt = Recording(microscope)
+        mt.recording = True
+        microscope.set_motion(mt.motion)
+        microscope.configure()
+        self.stop_fault(mt, serial.SerialException("gone"))
+        mt.stop()
+        mt.start()
+        mt.join(5)
+        self.assertTrue(seen)
+        for dead in seen:
+            self.assertIs(dead, mt.dead)
+        self.assertIn("gone", str(mt.dead))
+
+        from uscope.gui.common import ArgusCommon, ArgusShutdown
+        ac = types.SimpleNamespace(motion_thread=mt, vidpip=None)
+        with self.assertRaises(ArgusShutdown) as cm:
+            ArgusCommon.poll_misc(ac)
+        self.assertIn("stop failed: gone", str(cm.exception))
+
+    def test_stop_at_completion(self):
+        """
+        STOP lands as a move completes: the caller gets the target position
+        or MicroscopeStop, never a short position as a normal result
+        """
+        _, mt = self.make_thread(start=False)
+        hal = mt.motion
+        move = hal._move_absolute
+        pos = hal._pos
+
+        def halted(target):
+            # Controller stopped short of the target
+            move({"x": 0.4})
+            mt.stop_now()
+
+        def arrived(target):
+            move(target)
+            mt.stop_now()
+
+        def read_then_stop():
+            ret = pos()
+            mt.stop_now()
+            return ret
+
+        mt.start()
+        self.addCleanup(mt.shutdown)
+        for name, patches in (
+            ("halted", {
+                "_move_absolute": halted
+            }),
+            ("arrived", {
+                "_move_absolute": arrived
+            }),
+            ("final pos", {
+                "_pos": read_then_stop
+            }),
+        ):
+            with self.subTest(name):
+                mt.move_absolute({"x": 0.0}, block=True)
+                with mock.patch.multiple(hal, **patches):
+                    try:
+                        # The position handed to the caller
+                        ret = mt.command("move_absolute", {"x": 1.0},
+                                         block=True)
+                    except MicroscopeStop:
+                        ret = None
+                if ret is not None:
+                    self.assertAlmostEqual(ret["x"], 1.0)
+                if name == "halted":
+                    self.assertIsNone(ret)
+                # STOP fully handled (queue drained) before the next move
+                self.assertTrue(mt.wait_idle(timeout=5.0))
+                mt.move_absolute({"x": 2.0}, block=True)
+                self.assertAlmostEqual(mt.pos()["x"], 2.0)
+                self.assertIsNone(mt.dead)
+
+    def test_move_after_stop_seen(self):
+        _, mt = self.make_thread(start=False)
+        hal = mt.motion
+        move = hal._move_absolute
+        mt.start()
+        self.addCleanup(mt.shutdown)
+        results = []
+        done = threading.Event()
+
+        def stopped(command, args, ret):
+            results.append(ret)
+            # Ex: GUI reacting to the stop with a new move
+            mt.move_absolute({"x": 2.0},
+                             done=done,
+                             callback=lambda c, a, r: results.append(r))
+
+        stops = []
+
+        def arrived(target):
+            move(target)
+            # Only the first move is stopped
+            if not stops:
+                stops.append(target)
+                mt.stop_now()
+
+        with mock.patch.object(hal, "_move_absolute", arrived):
+            mt.move_absolute({"x": 1.0}, callback=stopped)
+            self.assertTrue(done.wait(5))
+        self.assertIsInstance(results[0], MicroscopeStop)
+        self.assertNotIsInstance(results[1], BaseException)
+        self.assertAlmostEqual(mt.pos()["x"], 2.0)
+
+    def test_persistent_hold(self):
+        """
+        Operator feed hold that never clears: refused with MotionHeld,
+        never resumed (~) or reissued, thread keeps running
+        """
+        _, mt = self.make_thread("mock-grbl")
+        gs = mt.motion.grbl.gs
+        mt.move_absolute({"x": 0.5}, block=True)
+        gs.state = "Hold:0"
+        # Real GRBL rejects $J= unless Idle / Jog; jog cancel can't end a hold
+        with mock.patch.object(gs, "j", side_effect=GrblError("error:8")) as j, \
+                mock.patch.object(gs, "tilda") as tilda, \
+                mock.patch.object(gs, "jog_cancel") as jog_cancel:
+            with self.assertRaises(MotionHeld):
+                mt.move_absolute({"x": 1.0}, block=True)
+            j.assert_called_once()
+            mt.jog_cancel()
+            self.assertAlmostEqual(mt.pos()["x"], 0.5)
+            jog_cancel.assert_called()
+            mt.stop_now()
+            # Commands queued before the thread handles the STOP are dropped
+            for _i in range(2):
+                try:
+                    mt.pos()
+                    break
+                except MicroscopeStop:
+                    pass
+            else:
+                self.fail("STOP never handled")
+            tilda.assert_not_called()
+            self.assertEqual(j.call_count, 1)
+        self.assertTrue(mt.is_alive())
+        self.assertIsNone(mt.dead)
+        self.assertGreaterEqual(mt.diagnostics()["counters"]["held"], 1)
+        # Operator resumed
+        gs.state = "Idle"
+        mt.move_absolute({"x": 1.0}, block=True)
+        self.assertAlmostEqual(mt.pos()["x"], 1.0)
+
+    def test_stop_during_dequeue(self):
+        _, mt = self.make_thread(start=False)
+        waiting = threading.Event()
+        release = threading.Event()
+        get = mt.queue.get
+
+        def blocked_get(*args, **kwargs):
+            if not waiting.is_set():
+                waiting.set()
+                release.wait(5)
+            return get(*args, **kwargs)
+
+        mt.queue.get = blocked_get
+        mt.motion.move_absolute = mock.Mock()
+        mt.start()
+        self.addCleanup(mt.shutdown)
+        self.assertTrue(waiting.wait(5))
+        mt.stop_now()
+        results = []
+        done = threading.Event()
+        mt.move_absolute({"x": 1}, done=done,
+                         callback=lambda c, a, r: results.append(r))
+        release.set()
+        self.assertTrue(done.wait(5))
+        self.assertIsInstance(results[0], MicroscopeStop)
+        mt.motion.move_absolute.assert_not_called()
+        mt.move_absolute({"x": 2}, block=True)
+        mt.motion.move_absolute.assert_called_once_with({"x": 2})
+
+    def test_stop_during_backlash(self):
+        microscope, mt = self.make_thread(start=False)
+        hal = self.configure_mock(microscope, backlash={"x": 0.1, "y": 0.1,
+                                                        "z": 0.1},
+                                  backlash_compensation={"x": +1})
+        hal.move_absolute({"x": 5.0})
+        hal._move_absolute = mock.Mock(side_effect=lambda pos: mt.stop_now())
+        mt.start()
+        self.addCleanup(mt.shutdown)
+        with self.assertRaises(MicroscopeStop):
+            mt.move_absolute({"x": 2.0}, block=True)
+        self.assertEqual(hal._move_absolute.call_count, 1)
+        self.assertFalse(hal.modifiers["backlash"].compensated["x"])
 
     def test_jog_disable_cancels_jog(self):
         """Scan start while jogging must not fail with 'move while jogging'"""
@@ -534,6 +858,73 @@ class PlannerTestCase(TestCommon):
             planner.run()
             refocus.assert_called_once()
 
+    def refocus_pconfig(self, microscope):
+        corners = {
+            "ll": {
+                "x": 0.0,
+                "y": 0.0,
+                "z": 0.1
+            },
+            "ul": {
+                "x": 0.0,
+                "y": 0.5,
+                "z": 0.1
+            },
+            "lr": {
+                "x": 0.5,
+                "y": 0.0,
+                "z": 0.1
+            },
+        }
+        pconfig = microscope_to_planner_config(microscope,
+                                               objectivei=0,
+                                               corners=corners)
+        pconfig["points-xy3p"]["refocus"] = True
+        return pconfig
+
+    def test_refocus_failure_keeps_planned_z(self):
+        """Corner autofocus finds no peak: scan the planned corner Z"""
+        microscope = self.setup_planner_microscope()
+        pconfig = self.refocus_pconfig(microscope)
+
+        def no_peak(*args, **kwargs):
+            # Even if autofocus left Z elsewhere
+            microscope.motion.move_absolute({"z": 0.3})
+            raise AutofocusError("no focus peak")
+
+        planner, _out_dir = self.make_planner(microscope, pconfig)
+        # Missing in PointGenerator3P (see test_refocus_real_coarse_failure)
+        with mock.patch.object(PointGenerator3P,
+                               "kinematics",
+                               microscope.kinematics,
+                               create=True), \
+                mock.patch.object(Autofocus, "coarse",
+                                  side_effect=no_peak) as coarse:
+            meta = planner.run()
+        self.assertEqual(coarse.call_count, 3)
+        self.assertEqual(meta["status"], "complete")
+        corners = planner.pc.j["points-xy3p"]["corners"]
+        for corner in corners.values():
+            self.assertEqual(corner["z"], 0.1)
+
+    # Bug: refocus_corners() reads self.kinematics, which PointGenerator3P
+    # doesn't have (AttributeError), and calls af.coarse() without the
+    # objective_config it requires (TypeError). Either aborts the scan before
+    # any AutofocusError handling
+    @unittest.expectedFailure
+    def test_refocus_real_coarse_failure(self):
+        microscope = self.setup_planner_microscope()
+        pconfig = self.refocus_pconfig(microscope)
+        planner, _out_dir = self.make_planner(microscope, pconfig)
+        with mock.patch.object(Autofocus,
+                               "_coarse",
+                               side_effect=AutofocusError("no focus peak")):
+            meta = planner.run()
+        self.assertEqual(meta["status"], "complete")
+        corners = planner.pc.j["points-xy3p"]["corners"]
+        for corner in corners.values():
+            self.assertEqual(corner["z"], 0.1)
+
 
 class JoystickTestCase(unittest.TestCase):
 
@@ -643,6 +1034,52 @@ class GrblProtocolTestCase(unittest.TestCase):
         grbl = GRBL(gs=gs, probe=False)
         with self.assertRaises(LimitSwitchActive):
             grbl.general_recover()
+
+    def test_hold_preserved(self):
+        gs = mock.Mock(critical_alarm=False)
+        grbl = GRBL(gs=gs, probe=False)
+        gs.question.side_effect = ["Hold:1|MPos:0,0,0", "Hold:0|MPos:0,0,0",
+                                   "Hold:0|MPos:0,0,0", "Idle|MPos:1,0,0"]
+        with mock.patch("uscope.motion.grbl.time.sleep"), mock.patch(
+                "uscope.motion.grbl.time.time", side_effect=iter(range(0, 10000, 40))):
+            grbl.move_absolute({"x": 1}, f=1000)
+        gs.j.assert_called_once()
+        gs.question.side_effect = None
+        gs.question.return_value = "Hold:0|MPos:0,0,0"
+        grbl.stop()
+        grbl.general_recover()
+        gs.tilda.assert_not_called()
+
+    def test_persistent_hold_refuses_move(self):
+        gs = mock.Mock(critical_alarm=False)
+        grbl = GRBL(gs=gs, probe=False)
+        gs.question.return_value = "Hold:0|MPos:0,0,0"
+        gs.j.side_effect = GrblError("error:8")
+        with self.assertRaises(MotionHeld):
+            grbl.move_absolute({"x": 1}, f=1000)
+        gs.j.assert_called_once()
+        grbl.jog_cancel()
+        gs.jog_cancel.assert_called()
+        grbl.stop()
+        gs.tilda.assert_not_called()
+        gs.j.assert_called_once()
+
+    def test_stop_during_recovery(self):
+        gs = mock.Mock(critical_alarm=False)
+        grbl = GRBL(gs=gs, probe=False)
+        gs.j.side_effect = Timeout("lost reply")
+        def cancel():
+            raise MicroscopeStop()
+
+        def recover():
+            grbl.cancel_check = cancel
+            return "Idle"
+
+        grbl.general_recover = recover
+        with self.assertRaises(MicroscopeStop):
+            grbl.move_absolute({"x": 1}, f=1000)
+        gs.j.assert_called_once()
+        gs.tilda.assert_not_called()
 
     def test_recover_resets_critical_alarm(self):
         gs = self.make_gs(["<Alarm|MPos:0.000,0.000,0.000|FS:0,0>"])
