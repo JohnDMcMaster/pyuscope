@@ -6,7 +6,9 @@ Always HTTP 200 with the result in the body: {"status": <code>, "data": ...}
 GET requests move the stage
 """
 
-from uscope.web.events import is_idle, json_safe
+from uscope.operations import OperationBusy
+from uscope.web import api
+from uscope.web.events import json_safe
 from uscope import version
 
 from fastapi import APIRouter, Request
@@ -35,6 +37,8 @@ def legacy_route(path):
             try:
                 ret = func(get_session(request), request,
                            **request.path_params)
+            except OperationBusy as e:
+                ret = {"status": HTTPStatus.CONFLICT, "error": str(e)}
             except Exception as e:
                 traceback.print_exc()
                 ret = {
@@ -86,17 +90,15 @@ def position(session, request):
 
 @legacy_route('/run/move_absolute')
 def move_absolute(session, request):
-    pos = axes_args(request)
-    session.motion.check_valid_position(pos)
-    session.motion_thread.move_absolute(pos,
-                                        block=arg_bool(request, "block", True))
+    api.cmd_move(api.get_ctx(request), axes_args(request),
+                 block=arg_bool(request, "block", True))
     return ok()
 
 
 @legacy_route('/run/move_relative')
 def move_relative(session, request):
-    session.motion_thread.move_relative(axes_args(request),
-                                        block=arg_bool(request, "block", True))
+    api.cmd_move(api.get_ctx(request), axes_args(request), relative=True,
+                 block=arg_bool(request, "block", True))
     return ok()
 
 
@@ -107,7 +109,7 @@ def system_status(session, request):
 
 @legacy_route('/get/is_idle')
 def get_is_idle(session, request):
-    return ok(is_idle(session.microscope.system_status_ts()))
+    return ok(not api.get_ctx(request).hub.status()["busy"])
 
 
 @legacy_route('/get/pyuscope_version')
@@ -127,10 +129,10 @@ def active_objective(session, request):
 
 @legacy_route('/set/active_objective/{objective}')
 def active_objective_set(session, request, objective):
-    if objective not in session.microscope.get_objectives().names():
-        session.log(f"WARNING: objective '{objective}' not found")
-        return {'status': HTTPStatus.BAD_REQUEST}
-    session.set_active_objective(objective)
+    try:
+        api.cmd_set_objective(api.get_ctx(request), objective)
+    except ValueError:
+        return {"status": HTTPStatus.BAD_REQUEST}
     return ok()
 
 
@@ -153,15 +155,14 @@ def imager_set_disp_properties(session, request):
             properties[k] = json.loads(v)
         except ValueError:
             properties[k] = v
-    session.microscope.imager_ts().set_properties(properties)
+    api.cmd_set_imager_raw_properties(api.get_ctx(request), properties)
     return ok()
 
 
 @legacy_route('/run/autofocus')
 def autofocus(session, request):
-    session.image_processing_thread.auto_focus(
-        objective_config=session.objective_config(),
-        block=arg_bool(request, "block", True))
+    api.cmd_autofocus(api.get_ctx(request),
+                      block=arg_bool(request, "block", True))
     return ok()
 
 
@@ -172,10 +173,8 @@ def subsystem_functions(session, request):
 
 @legacy_route('/run/subsystem/{subsystem}/{function}')
 def subsystem_function(session, request, subsystem, function):
-    kwargs = dict(request.query_params.items())
-    subsystem_ = session.microscope.subsystems[subsystem]
-    subsystem_.function_parse_serialized(function, kwargs)
-    subsystem_.function_ts(function, kwargs)
+    api.cmd_subsystem_function(api.get_ctx(request), subsystem, function,
+                               dict(request.query_params.items()))
     return ok()
 
 
@@ -187,11 +186,13 @@ def wait_imaging_ok(session, request):
 
 @legacy_route('/get/image')
 def get_image(session, request):
-    if arg_bool(request, "wait_imaging_ok", True):
-        session.microscope.kinematics.wait_imaging_ok()
     mode = "raw" if arg_bool(request, "raw", False) else "processed"
     format_ = request.query_params.get("format", "JPEG")
-    pil_image = session.microscope.imager_ts().get_by_mode(mode=mode).image
+    pil_image = api.cmd_get_image(api.get_ctx(request),
+                                  mode=mode,
+                                  wait_imaging_ok=arg_bool(
+                                      request, "wait_imaging_ok",
+                                      True)).image
     buffered = BytesIO()
     pil_image.save(buffered, format=format_)
     return ok({

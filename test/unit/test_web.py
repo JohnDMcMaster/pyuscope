@@ -22,6 +22,7 @@ import io
 import threading
 import time
 import unittest
+from unittest import mock
 import zipfile
 
 from fastapi.testclient import TestClient
@@ -532,6 +533,9 @@ class TestDieSetup(WebTestCase):
         j = self.assertStatus(self.post("/motion/move", {"x": 1.0}), 409)
         self.assertIn("Die setup", j["detail"])
         self.assertStatus(self.post("/scan", {"name": "diebusy"}), 409)
+        self.assertStatus(self.put("/scan/xy3p/corners", {}), 409)
+        legacy = self.client.get("/run/move_absolute", params={"axis.x": 1})
+        self.assertEqual(legacy.json()["status"], 409)
         with self.assertRaises(RuntimeError):
             self.ctx.jogger.jog(object(), {"x": 1.0})
         self.release.set()
@@ -541,6 +545,27 @@ class TestDieSetup(WebTestCase):
         self.assertEqual(j["last"]["corners"]["ul"]["y"], 3.0)
         # Unlocked
         self.move_wait(x=1.0, y=1.0)
+
+    def test_simultaneous_scan_and_die_setup(self):
+        # Pause after admission but before ScanTracker publishes starting.
+        def starting(**kwargs):
+            self.entered.set()
+            self.release.wait(5)
+
+        results = []
+        with mock.patch.object(self.ctx.scans, "start_xy3p", starting):
+            worker = threading.Thread(
+                target=lambda: results.append(self.post("/scan", {})))
+            worker.start()
+            try:
+                self.assertTrue(self.entered.wait(5))
+                self.assertStatus(self.post("/die_setup", {}), 409)
+                self.assertStatus(self.get("/state"), 200)
+            finally:
+                self.release.set()
+                worker.join(5)
+        self.assertStatus(results[0], 202)
+        self.assertIsNone(self.ctx.operations.busy_reason())
 
     def test_stop(self):
         self.assertStatus(self.post("/die_setup/stop"), 409)
@@ -694,16 +719,59 @@ class TestEvents(WebTestCase):
     def test_jog_refused_while_scanning(self):
         self.ctx.scans.starting = True
         try:
-            # is_planner_running() is what the jogger checks
-            self.session.scan_runner.thread = True
             with self.client.websocket_connect(API + "/events") as ws:
                 ws.receive_json()
                 ws.send_json({"type": "jog", "axes": {"x": 0.5}})
                 msg = wait_for(ws, lambda m: m["type"] == "error")
                 self.assertIn("scan", msg["detail"])
         finally:
-            self.session.scan_runner.thread = None
             self.ctx.scans.starting = False
+
+    def test_scan_refused_while_jogging(self):
+        owner = object()
+        self.ctx.jogger.jog(owner, {"x": 0.1})
+        try:
+            self.assertStatus(self.post("/scan", {"autofocus": True}), 409)
+        finally:
+            self.ctx.jogger.release(owner)
+
+    def test_malformed_event_recovery(self):
+        with self.client.websocket_connect(API + "/events") as ws:
+            ws.receive_json()
+            for payload in ("{", "null"):
+                ws.send_text(payload)
+                wait_for(ws, lambda m: m["type"] == "error")
+            # Not UTF-8
+            ws.send_bytes(b"\xff\xfe")
+            msg = wait_for(ws, lambda m: m["type"] == "error")
+            self.assertIn("malformed JSON", msg["detail"])
+            ws.send_json({"type": "ping"})
+            wait_for(ws, lambda m: m["type"] == "pong")
+
+
+class TestScanList(WebTestCase):
+
+    def test_limit_one(self):
+        scan_dir = self.session.scan_dir()
+        # Newer than any scan another test made
+        tnew = time.time() + 1000
+        for i, name in enumerate(("list_a", "list_b", "list_c")):
+            d = os.path.join(scan_dir, name)
+            os.makedirs(d)
+            self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+            Image.new("RGB", (4, 4)).save(os.path.join(d, "c000_r000.jpg"))
+            os.utime(d, (tnew + i, tnew + i))
+        with mock.patch.object(web_scan,
+                               "scan_info",
+                               wraps=web_scan.scan_info) as scan_info:
+            j = self.assertStatus(self.get("/scans", params={"limit": 1}),
+                                  200)
+        self.assertEqual([s["id"] for s in j["scans"]], ["list_c"])
+        self.assertEqual(j["scans"][0]["images"], 1)
+        # Only the listed scan was walked
+        self.assertEqual([c.args[1] for c in scan_info.call_args_list],
+                         ["list_c"])
+        self.assertStatus(self.get("/scans", params={"limit": 0}), 422)
 
 
 class TestLegacy(WebTestCase):
@@ -793,6 +861,12 @@ class TestToken(WebTestCase):
 
 class TestGstProperties(WebTestCase):
     imager = None
+
+    def test_property_write_refused_during_metering(self):
+        with self.ctx.operations.reserve("metering", "Metering exposure"):
+            response = self.client.patch(API + "/imager/properties",
+                                         json={"exposure": 2000})
+            self.assertStatus(response, 409)
 
     def test_properties(self):
         j = self.assertStatus(self.get("/imager/properties"), 200)

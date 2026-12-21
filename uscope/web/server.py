@@ -8,6 +8,7 @@ Web server: FastAPI app on a session (see uscope/session.py HeadlessSession)
 /get /set /run   legacy API (see legacy.py)
 """
 
+from uscope.operations import for_session
 from uscope.web import api
 from uscope.web import legacy
 from uscope.web import video
@@ -50,28 +51,35 @@ def make_app(session, token=None, api_only=False):
     token: required from clients if set (see auth.py)
     api_only: no browser UI
     """
+    operations = for_session(session)
     scans = ScanTracker(session)
-    die_setup = DieSetupTracker(session)
-    hub = EventHub(session, scans=scans, die_setup=die_setup)
+    scan_source = api.scan_source(scans)
+    die_setup = DieSetupTracker(session, operations=operations)
+    hub = EventHub(session, scans=scans, die_setup=die_setup,
+                   operations=operations)
 
     def jog_stopped(owner, reason):
         owner.put({"type": "jog", "state": "stopped", "reason": reason})
 
-    jogger = Jogger(session, on_stop=jog_stopped, die_setup=die_setup)
+    jogger = Jogger(session, on_stop=jog_stopped, operations=operations)
     videos = video.VideoManager(session)
 
     @asynccontextmanager
     async def lifespan(_app):
+        operations.add_source(scan_source)
+        session.microscope.stop_register(jogger, jogger.cancel)
         hub.start()
         jogger.start()
         try:
             yield
         finally:
-            videos.close()
             jogger.stop()
+            session.microscope.stop_unregister(jogger)
             hub.stop()
             die_setup.close()
+            videos.close()
             scans.close()
+            operations.remove_source(scan_source)
 
     app = FastAPI(title="pyuscope", lifespan=lifespan)
     app.state.web = api.WebContext(session=session,
@@ -79,6 +87,7 @@ def make_app(session, token=None, api_only=False):
                                    jogger=jogger,
                                    scans=scans,
                                    video=videos,
+                                   operations=operations,
                                    die_setup=die_setup)
     app.include_router(api.router, prefix="/api/v1")
     app.include_router(video.router, prefix="/api/v1")

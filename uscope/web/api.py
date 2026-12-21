@@ -5,13 +5,16 @@ Errors are JSON {"detail": "..."} with an HTTP error code:
 400 bad request, 404 not found, 409 conflicts with what the microscope is
 doing (ex: moving during a scan), 500 internal error
 Blocking hardware calls are plain def routes: FastAPI runs them in a thread pool
+
+Commands that change the microscope are admitted by uscope.operations and
+shared with the legacy routes (legacy.py): see "Commands" below
+STOP and status never wait for or check admission
 """
 
 from uscope.microscope import MicroscopeStop
-from uscope.motion.hal import AxisExceeded
+from uscope.operations import ALL, IMAGER, MOTION, OBJECTIVE, XY3P, OperationBusy
 from uscope.planner.xy3p import CORNER_NAMES, check_corners
 from uscope.snapshot import SNAPSHOT_EXTENSIONS
-from uscope.web import die_setup as web_die_setup
 from uscope.web import scan as web_scan
 from uscope.web.events import json_safe
 from uscope import version
@@ -23,6 +26,8 @@ from typing import Any, Dict, Optional
 from collections import OrderedDict
 from io import BytesIO
 import asyncio
+import anyio
+import json
 import math
 import os
 import threading
@@ -39,13 +44,22 @@ class WebContext:
     What the routes share, at app.state.web
     """
 
-    def __init__(self, session, hub, jogger, scans, video, die_setup):
+    def __init__(self,
+                 session,
+                 hub,
+                 jogger,
+                 scans,
+                 video,
+                 die_setup,
+                 operations=None):
         self.session = session
         self.hub = hub
         self.jogger = jogger
         self.scans = scans
         self.video = video
         self.die_setup = die_setup
+        # uscope.operations.Operations
+        self.operations = operations
         # (path, mtime, size) => JPEG bytes
         self.thumbnails = OrderedDict()
         self.thumbnails_lock = threading.Lock()
@@ -67,11 +81,243 @@ def conflict(e):
     return HTTPException(status_code=409, detail=str(e))
 
 
-def check_not_scanning(ctx):
-    if ctx.scans.is_busy():
-        raise conflict("A scan is running")
-    if ctx.die_setup.is_running():
-        raise conflict("Die setup is running")
+"""
+Commands: shared by the API and legacy routes
+Raise ValueError (bad input), OperationBusy (conflict) or MicroscopeStop
+
+What each holds (uscope.operations resources):
+    scan starting (corner autofocus): everything
+    scan running: everything (imager property writes affect live captures)
+    die setup: everything, until its cleanup is done
+    jog, autofocus: motion (+ imager for autofocus)
+Short commands hold a shared reservation while they run (incl. a blocking
+move): they refuse each other only through the long operations above
+"""
+
+# Scan state => resources, see scan_source()
+SCAN_STARTING = ALL
+SCAN_RUNNING = ALL
+
+
+def scan_source(scans):
+    """
+    Admission source for scans: web scans after start_xy3p() returns and
+    scans started elsewhere on the session (ex: a script's)
+    Cheap and non blocking (see Operations.add_source())
+    """
+
+    def source():
+        # Plain attribute reads: no ScanTracker lock under the registry lock
+        dead = scans.session.motion_thread.dead
+        if dead is not None:
+            return (str(dead), ALL)
+        if scans.starting:
+            return ("A scan is starting", SCAN_STARTING)
+        if scans.session.is_planner_running():
+            return ("A scan is running", SCAN_RUNNING)
+        return None
+
+    return source
+
+
+def reserve_shared(ctx, kind, reason, resources):
+    """
+    Short command: refused only by conflicting long operations
+    """
+    return ctx.operations.reserve(kind, reason, resources, shared=True)
+
+
+def check_axes(session, pos):
+    axes = session.motion.axes()
+    for axis, val in pos.items():
+        if axis not in axes:
+            raise ValueError(f"No axis {axis}")
+        if math.isnan(val) or math.isinf(val):
+            raise ValueError(f"axis {axis}: bad value")
+
+
+def cmd_move(ctx, pos, relative=False, block=False):
+    """
+    pos: {axis: float}. Absolute or relative, checked against the soft limits
+    Returns the target position
+    """
+    session = ctx.session
+    if not pos:
+        raise ValueError("No axes given")
+    check_axes(session, pos)
+    op = reserve_shared(ctx, "move", "Moving", [MOTION])
+    try:
+        mt = session.motion_thread
+        if mt.dead is not None:
+            raise OperationBusy(str(mt.dead))
+        if relative:
+            cur = mt.get_pos_cache()
+            target = {axis: cur[axis] + delta for axis, delta in pos.items()}
+        else:
+            target = dict(pos)
+        session.motion.check_valid_position(target)
+        move = mt.move_relative if relative else mt.move_absolute
+        # Nonblocking moves own motion through completion or queue discard.
+        move(pos, block=block, callback=lambda *_: op.release())
+    except BaseException:
+        op.release()
+        raise
+    if block:
+        op.release()
+    return target
+
+
+def cmd_set_objective(ctx, name):
+    session = ctx.session
+    if name not in session.microscope.get_objectives().names():
+        raise ValueError(f"Unknown objective {name}")
+    with reserve_shared(ctx, "objective", "Changing objective", [OBJECTIVE]):
+        session.set_active_objective(name)
+
+
+def check_imager_properties(ip, values):
+    """
+    All or nothing: raises ValueError before anything is written
+    Returns {name: value coerced to the property type}
+    """
+    ret = {}
+    for name, val in values.items():
+        if name not in ip.disp2prop:
+            raise ValueError(f"Unknown imager property {name}")
+        prop = ip.get_property_config(name)
+        if prop["ro"]:
+            raise ValueError(f"Imager property {name} is read only")
+        val = ip.coerce_disp_value(prop, val)
+        if prop["type"] == "int" and not prop["min"] <= val <= prop["max"]:
+            raise ValueError(
+                f"Imager property {name}: {val} not in range {prop['min']} to {prop['max']}"
+            )
+        ret[name] = val
+    return ret
+
+
+def cmd_set_imager_properties(ctx, values):
+    """
+    By display name, ex: {"exposure": 1000}
+    """
+    ip = ctx.session.imager_properties
+    values = check_imager_properties(ip, values)
+    with reserve_shared(ctx, "imager_properties",
+                        "Setting imager properties", [IMAGER]):
+        ip.set_disp_properties(values)
+
+
+def cmd_set_imager_raw_properties(ctx, values):
+    """
+    By imager (camera) property name: the legacy API's names
+    """
+    with reserve_shared(ctx, "imager_properties",
+                        "Setting imager properties", [IMAGER]):
+        ctx.session.microscope.imager_ts().set_properties(values)
+
+
+def cmd_snapshot(ctx, name, extension=None, scalebar=False):
+    """
+    Returns the CapturedImage once saved
+    """
+    # Metadata uses the objective
+    with reserve_shared(ctx, "snapshot", "Taking a snapshot",
+                        [IMAGER, OBJECTIVE]):
+        return ctx.session.take_snapshot(user=name,
+                                         extension=extension,
+                                         add_scalebar=scalebar)
+
+
+def cmd_get_image(ctx, mode="processed", wait_imaging_ok=True):
+    """
+    Capture without saving: the legacy API's image
+    Returns the CapturedImage
+    """
+    session = ctx.session
+    with reserve_shared(ctx, "image", "Capturing an image", [IMAGER]):
+        if wait_imaging_ok:
+            session.microscope.kinematics.wait_imaging_ok()
+        return session.microscope.imager_ts().get_by_mode(mode=mode)
+
+
+def cmd_subsystem_function(ctx, subsystem, function, kwargs):
+    """
+    Subsystem / instrument function (ex: an illuminator)
+    kwargs: strings, converted to the declared types
+    """
+    subsystem_ = ctx.session.microscope.subsystems.get(subsystem)
+    if subsystem_ is None:
+        raise ValueError(f"No subsystem {subsystem}")
+    params = subsystem_.functions().get(function)
+    if params is None:
+        raise ValueError(f"No function {subsystem}.{function}")
+    for k in kwargs:
+        if k not in params:
+            raise ValueError(f"{subsystem}.{function}: no parameter {k}")
+    kwargs = subsystem_.function_parse_serialized(function, dict(kwargs))
+    # Instruments are typically lighting: affects captures
+    with reserve_shared(ctx, "subsystem", f"Running {subsystem}.{function}",
+                        [IMAGER]):
+        subsystem_.function_ts(function, kwargs)
+
+
+def cmd_autofocus(ctx, block=True):
+    """
+    Exclusive: no jog, scan etc meanwhile
+    Not blocking: runs in a thread that keeps the reservation until done
+    """
+    session = ctx.session
+    op = ctx.operations.reserve("autofocus", "Autofocusing",
+                                [MOTION, IMAGER, OBJECTIVE])
+
+    def run():
+        try:
+            session.image_processing_thread.auto_focus(
+                objective_config=session.objective_config(), block=True)
+        finally:
+            op.release()
+
+    if block:
+        run()
+        return
+
+    def run_background():
+        try:
+            run()
+        except MicroscopeStop:
+            pass
+        except Exception as e:
+            session.log(f"WARNING: autofocus failed: {e}")
+
+    try:
+        threading.Thread(target=run_background,
+                         name="web-autofocus",
+                         daemon=True).start()
+    except Exception:
+        op.release()
+        raise
+
+
+def cmd_xy3p_edit(ctx):
+    """
+    Reservation to hold while changing the XY3P corners
+    """
+    return reserve_shared(ctx, "xy3p", "Setting XY3P corners", [XY3P])
+
+
+def cmd_start_scan(ctx, name, autofocus=False, quick_pano=False):
+    """
+    Start an XY3P scan in the background
+    Raises ValueError, OperationBusy (incl. web_scan.ScanBusy)
+    """
+    # Held until start_xy3p() returns, then scan_source() covers it
+    with ctx.operations.reserve("scan", "A scan is starting", SCAN_STARTING):
+        try:
+            ctx.scans.start_xy3p(name=name,
+                                 autofocus=autofocus,
+                                 quick_pano=quick_pano)
+        except web_scan.ScanBusy as e:
+            raise OperationBusy(str(e))
 
 
 """
@@ -201,38 +447,21 @@ def post_move(request: Request, move: MoveRequest):
     Returns the target position
     """
     ctx = get_ctx(request)
-    session = ctx.session
-    check_not_scanning(ctx)
-    axes = session.motion.axes()
     pos = {}
     for axis in "xyz":
         val = getattr(move, axis)
-        if val is None:
-            continue
-        if axis not in axes:
-            raise bad_request(f"No axis {axis}")
-        if math.isnan(val) or math.isinf(val):
-            raise bad_request(f"axis {axis}: bad value")
-        pos[axis] = val
+        if val is not None:
+            pos[axis] = val
     if not pos:
         raise bad_request("No axes given")
-    if move.relative:
-        cur = session.motion_thread.get_pos_cache()
-        target = {axis: cur[axis] + delta for axis, delta in pos.items()}
-    else:
-        target = pos
     try:
-        session.motion.check_valid_position(target)
-    except AxisExceeded as e:
-        raise bad_request(e)
-    try:
-        if move.relative:
-            session.motion_thread.move_relative(pos, block=move.wait)
-        else:
-            session.motion_thread.move_absolute(pos, block=move.wait)
+        target = cmd_move(ctx, pos, relative=move.relative, block=move.wait)
+    except OperationBusy as e:
+        raise conflict(e)
     except MicroscopeStop as e:
         raise conflict(f"Move stopped: {e}")
-    except AxisExceeded as e:
+    except ValueError as e:
+        # Incl. AxisExceeded
         raise bad_request(e)
     return {"target": target}
 
@@ -265,27 +494,14 @@ def patch_imager_properties(request: Request,
     Set properties by name, ex: {"exposure": 1000, "auto_exposure": false}
     Returns the new values
     """
-    ip = get_ctx(request).session.imager_properties
-    # All or nothing
+    ctx = get_ctx(request)
     try:
-        for name, val in values.items():
-            if name not in ip.disp2prop:
-                raise ValueError(f"Unknown imager property {name}")
-            prop = ip.get_property_config(name)
-            if prop["ro"]:
-                raise ValueError(f"Imager property {name} is read only")
-            val = ip.coerce_disp_value(prop, val)
-            if prop["type"] == "int" and not prop["min"] <= val <= prop["max"]:
-                raise ValueError(
-                    f"Imager property {name}: {val} not in range {prop['min']} to {prop['max']}"
-                )
+        cmd_set_imager_properties(ctx, values)
+    except OperationBusy as e:
+        raise conflict(e)
     except ValueError as e:
         raise bad_request(e)
-    try:
-        ip.set_disp_properties(values)
-    except ValueError as e:
-        raise bad_request(e)
-    current = ip.get_disp_properties_ts()
+    current = ctx.session.imager_properties.get_disp_properties_ts()
     return json_safe({name: current.get(name) for name in values.keys()})
 
 
@@ -306,12 +522,13 @@ def get_objective(request: Request):
 @router.post("/objective")
 def post_objective(request: Request, objective: ObjectiveRequest):
     ctx = get_ctx(request)
-    check_not_scanning(ctx)
-    session = ctx.session
-    if objective.name not in session.microscope.get_objectives().names():
-        raise bad_request(f"Unknown objective {objective.name}")
-    session.set_active_objective(objective.name)
-    return json_safe(objective_state(session))
+    try:
+        cmd_set_objective(ctx, objective.name)
+    except OperationBusy as e:
+        raise conflict(e)
+    except ValueError as e:
+        raise bad_request(e)
+    return json_safe(objective_state(ctx.session))
 
 
 """
@@ -356,16 +573,18 @@ def post_snapshot(request: Request, req: SnapshotRequest):
     Capture a snapshot. Returns once it is saved
     """
     ctx = get_ctx(request)
-    check_not_scanning(ctx)
     extension = None
     if req.format is not None:
         extension = "." + req.format.lower().lstrip(".")
         if extension not in SNAPSHOT_EXTENSIONS:
             raise bad_request(f"Unsupported format {req.format}")
     try:
-        capim = ctx.session.take_snapshot(user=req.name,
-                                          extension=extension,
-                                          add_scalebar=req.scalebar)
+        capim = cmd_snapshot(ctx,
+                             req.name,
+                             extension=extension,
+                             scalebar=req.scalebar)
+    except OperationBusy as e:
+        raise conflict(e)
     except ValueError as e:
         raise bad_request(e)
     except MicroscopeStop as e:
@@ -492,15 +711,19 @@ def put_xy3p_corners(request: Request,
     Replace all corners, ex: {"ll": {"x": 1, "y": 2, "z": 0}, "ul": ..., "lr": ...}
     Corners left out or null are unset
     """
-    session = get_ctx(request).session
+    ctx = get_ctx(request)
+    session = ctx.session
     for corner in corners.keys():
         if corner not in CORNER_NAMES:
             raise bad_request(f"Bad corner {corner}")
-    session.xy3p.clear()
     try:
-        for corner, pos in corners.items():
-            if pos is not None:
-                session.xy3p.set_corner(corner, pos.as_dict())
+        with cmd_xy3p_edit(ctx):
+            session.xy3p.clear()
+            for corner, pos in corners.items():
+                if pos is not None:
+                    session.xy3p.set_corner(corner, pos.as_dict())
+    except OperationBusy as e:
+        raise conflict(e)
     except ValueError as e:
         raise bad_request(e)
     return json_safe(xy3p_state(session))
@@ -508,9 +731,13 @@ def put_xy3p_corners(request: Request,
 
 @router.delete("/scan/xy3p/corners")
 def delete_xy3p_corners(request: Request):
-    session = get_ctx(request).session
-    session.xy3p.clear()
-    return json_safe(xy3p_state(session))
+    ctx = get_ctx(request)
+    try:
+        with cmd_xy3p_edit(ctx):
+            ctx.session.xy3p.clear()
+    except OperationBusy as e:
+        raise conflict(e)
+    return json_safe(xy3p_state(ctx.session))
 
 
 @router.put("/scan/xy3p/corners/{corner}")
@@ -521,10 +748,14 @@ def put_xy3p_corner(request: Request,
     Set one corner. No body: the current stage position
     """
     check_corner_name(corner)
-    session = get_ctx(request).session
+    ctx = get_ctx(request)
+    session = ctx.session
     try:
-        session.xy3p.set_corner(corner,
-                                pos.as_dict() if pos is not None else None)
+        with cmd_xy3p_edit(ctx):
+            session.xy3p.set_corner(corner,
+                                    pos.as_dict() if pos is not None else None)
+    except OperationBusy as e:
+        raise conflict(e)
     except ValueError as e:
         raise bad_request(e)
     return json_safe(xy3p_state(session))
@@ -533,23 +764,31 @@ def put_xy3p_corner(request: Request,
 @router.delete("/scan/xy3p/corners/{corner}")
 def delete_xy3p_corner(request: Request, corner: str):
     check_corner_name(corner)
-    session = get_ctx(request).session
-    session.xy3p.clear_corner(corner)
-    return json_safe(xy3p_state(session))
+    ctx = get_ctx(request)
+    try:
+        with cmd_xy3p_edit(ctx):
+            ctx.session.xy3p.clear_corner(corner)
+    except OperationBusy as e:
+        raise conflict(e)
+    return json_safe(xy3p_state(ctx.session))
 
 
 @router.post("/scan/xy3p/corners/{corner}/goto")
 def post_xy3p_goto(request: Request, corner: str, wait: bool = False):
     check_corner_name(corner)
     ctx = get_ctx(request)
-    check_not_scanning(ctx)
+    target = ctx.session.xy3p.get_corners().get(corner)
+    if target is None:
+        raise conflict(f"XY3P corner {corner} not set")
     try:
-        ctx.session.xy3p.move_to_corner(corner, block=wait)
-    except ValueError as e:
+        target = cmd_move(ctx, target, block=wait)
+    except OperationBusy as e:
         raise conflict(e)
     except MicroscopeStop as e:
         raise conflict(f"Move stopped: {e}")
-    return {"target": ctx.session.xy3p.get_corners()[corner]}
+    except ValueError as e:
+        raise bad_request(e)
+    return {"target": target}
 
 
 class ScanRequest(BaseModel):
@@ -568,13 +807,12 @@ def post_scan(request: Request, req: ScanRequest):
     Progress: GET /scan or "scan" events
     """
     ctx = get_ctx(request)
-    if ctx.die_setup.is_running():
-        raise conflict("Die setup is running")
     try:
-        ctx.scans.start_xy3p(name=req.name,
-                             autofocus=req.autofocus,
-                             quick_pano=req.quick_pano)
-    except web_scan.ScanBusy as e:
+        cmd_start_scan(ctx,
+                       req.name,
+                       autofocus=req.autofocus,
+                       quick_pano=req.quick_pano)
+    except OperationBusy as e:
         raise conflict(e)
     except ValueError as e:
         raise bad_request(e)
@@ -714,8 +952,8 @@ def post_die_setup(request: Request, req: DieSetupRequest):
     """
     ctx = get_ctx(request)
     try:
-        ctx.die_setup.start(req.inputs, scan_busy=ctx.scans.is_busy())
-    except web_die_setup.DieSetupBusy as e:
+        ctx.die_setup.start(req.inputs)
+    except OperationBusy as e:
         raise conflict(e)
     except ValueError as e:
         raise bad_request(e)
@@ -746,11 +984,26 @@ async def events_rx(ws, ctx, owner):
     {"type": "jog_stop"}
     {"type": "stop"}: stop everything (as POST /motion/stop)
     {"type": "ping"}: answered with {"type": "pong"}
-    Errors are answered with {"type": "error", "detail": "..."}
+    Errors (incl. malformed JSON) are answered with
+    {"type": "error", "detail": "..."} and the connection stays open
     """
     loop = asyncio.get_running_loop()
     while True:
-        msg = await ws.receive_json()
+        message = await ws.receive()
+        if message["type"] == "websocket.disconnect":
+            raise WebSocketDisconnect(message.get("code", 1000))
+        try:
+            data = message.get("text")
+            if data is None:
+                data = (message.get("bytes") or b"").decode("utf-8")
+            msg = json.loads(data)
+        except ValueError as e:
+            # Incl. UnicodeDecodeError
+            await ws.send_json({
+                "type": "error",
+                "detail": f"malformed JSON: {e}"
+            })
+            continue
         if not isinstance(msg, dict):
             await ws.send_json({"type": "error", "detail": "expected object"})
             continue
@@ -764,7 +1017,10 @@ async def events_rx(ws, ctx, owner):
             elif mtype == "stop":
                 ctx.jogger.release(owner)
                 ctx.session.log("Web: stop requested")
-                await loop.run_in_executor(None, ctx.session.microscope.stop)
+                # Own thread: never queued behind executor work (ex: a jog)
+                threading.Thread(target=ctx.session.microscope.stop,
+                                 name="web-stop",
+                                 daemon=True).start()
             elif mtype == "ping":
                 await ws.send_json({"type": "pong"})
             else:
@@ -825,6 +1081,9 @@ async def events(ws: WebSocket):
         finally:
             for task in tasks:
                 task.cancel()
+            # Let them finish unwinding before the client is released
+            with anyio.CancelScope(shield=True):
+                await asyncio.gather(*tasks, return_exceptions=True)
     except WebSocketDisconnect:
         pass
     finally:

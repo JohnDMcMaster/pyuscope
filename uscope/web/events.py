@@ -6,6 +6,8 @@ what changed. Log lines and scan events are published as they happen
 Messages are JSON objects with a "type" key, see api.py events() for the list
 """
 
+from uscope import operations as uoperations
+
 from collections import deque
 import asyncio
 import math
@@ -68,10 +70,11 @@ class EventHub:
     POS_REFRESH_PERIOD = 0.2
     LOG_HISTORY = 200
 
-    def __init__(self, session, scans=None, die_setup=None):
+    def __init__(self, session, scans=None, die_setup=None, operations=None):
         self.session = session
         self.scans = scans
         self.die_setup = die_setup
+        self.operations = operations
         self.clients = set()
         self.lock = threading.Lock()
         self.log_history = deque(maxlen=self.LOG_HISTORY)
@@ -141,8 +144,22 @@ class EventHub:
         return dict(self.session.motion_thread.get_pos_cache() or {})
 
     def status(self):
+        """
+        operations: why the microscope is reserved (see uscope.operations)
+        Short shared commands (ex: a property write) aren't listed
+        """
         status = self.session.microscope.system_status_ts()
-        status["busy"] = not is_idle(status)
+        reasons = []
+        dead = self.session.motion_thread.dead
+        if dead is not None:
+            status["motion_fault"] = str(dead)
+            reasons.append(str(dead))
+        if self.operations is not None:
+            for op in self.operations.status():
+                if not op["shared"] and op["reason"] not in reasons:
+                    reasons.append(op["reason"])
+        status["operations"] = reasons
+        status["busy"] = not is_idle(status) or bool(reasons)
         return status
 
     def imager_values(self):
@@ -235,17 +252,23 @@ class Jogger:
     PERIOD = 0.2
     DEADMAN_TIMEOUT = 0.6
 
-    def __init__(self, session, on_stop=None, die_setup=None):
+    def __init__(self, session, on_stop=None, operations=None):
         """
         on_stop(owner, reason): jogging stopped other than by owner request
-        die_setup: DieSetupTracker (no jogging while it runs)
+        operations: admission (default: the session's)
+        Jogging reserves motion from the first nonzero jog until the jog is
+        cancelled: no scan / die setup start meanwhile and the reverse
         """
         self.session = session
         self.on_stop = on_stop
-        self.die_setup = die_setup
+        if operations is None:
+            operations = uoperations.for_session(session)
+        self.operations = operations
         self.lock = threading.Lock()
         self.owner = None
         self.axes = {}
+        # Reservation while jogging, released once the jog is cancelled
+        self.op = None
         self.tkeepalive = None
         self.controller = None
         self.thread = None
@@ -268,6 +291,16 @@ class Jogger:
         if self.thread:
             self.thread.join(timeout=2.0)
             self.thread = None
+        with self.lock:
+            self.owner = None
+            self.axes = {}
+            self._release_op()
+
+    def _release_op(self):
+        # self.lock held
+        if self.op is not None:
+            self.op.release()
+            self.op = None
 
     def validate_axes(self, axes):
         """
@@ -291,15 +324,18 @@ class Jogger:
     def jog(self, owner, axes):
         """
         Start / update / keep alive a jog. All zero axes stop
-        Raises ValueError on bad axes, RuntimeError if jogging isn't allowed now
+        Raises ValueError on bad axes, OperationBusy (RuntimeError) if jogging
+        isn't allowed now
         """
         axes = self.validate_axes(axes)
         axes = {axis: val for axis, val in axes.items() if val}
-        if axes and self.session.is_planner_running():
-            raise RuntimeError("Can't jog while a scan is running")
-        if axes and self.die_setup and self.die_setup.is_running():
-            raise RuntimeError("Can't jog while die setup is running")
         with self.lock:
+            if axes and self.op is None:
+                try:
+                    self.op = self.operations.reserve("jog", "Jogging",
+                                                      [uoperations.MOTION])
+                except uoperations.OperationBusy as e:
+                    raise uoperations.OperationBusy(f"Can't jog: {e}")
             if bool(axes) != bool(self.axes):
                 self.wake.set()
             self.owner = owner if axes else None
@@ -323,6 +359,13 @@ class Jogger:
         with self.lock:
             return bool(self.axes)
 
+    def cancel(self):
+        # Global STOP also cancels a jog owned by a different client.
+        with self.lock:
+            self.owner = None
+            self.axes = {}
+            self.wake.set()
+
     def _tick(self):
         stopped = None
         with self.lock:
@@ -331,13 +374,15 @@ class Jogger:
                 stopped = self.owner
                 self.owner = None
                 self.axes = {}
-            axes = dict(self.axes)
+            # update() only enqueues motion. Serialize that enqueue with
+            # cancel so a stale tick can't restart jogging after STOP.
+            self.controller.update(dict(self.axes))
+            if not self.axes:
+                self._release_op()
         if stopped is not None:
             self.session.log("Web jog: keepalive timeout, stopping")
             if self.on_stop:
                 self.on_stop(stopped, "keepalive timeout")
-        # Empty axes after a jog => jog_cancel()
-        self.controller.update(axes)
 
     def _run(self):
         while True:
