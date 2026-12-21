@@ -7,9 +7,12 @@ Used by the minimap tab (explore) and die setup (rough die mosaic)
 session: ArgusCommon or HeadlessSession
 """
 
-from uscope.minimap import (PositionTimeline, PushbroomRow, fit_latency,
-                            frame_shifts, fuse_positions, pushbroom_gray,
-                            pushbroom_resolution, pushbroom_time)
+from uscope.microscope import MicroscopeStop
+from uscope.minimap import (PositionTimeline, PushbroomRow, canonical_frame,
+                            canonical_strip, fit_latency, frame_shifts,
+                            fuse_positions, pushbroom_gray,
+                            pushbroom_resolution, pushbroom_time, row_axis,
+                            row_direction, row_pos)
 
 import math
 import threading
@@ -30,26 +33,37 @@ FIT_MIN_PIX = 32
 # Frame shifts further than this (fraction of width) from the stage's are
 # image correlation failures
 MAX_RESIDUAL = 0.1
+# A halted sweep keeps going this long before decelerating (lip-vm2 GRBL:
+# halted at 4.66 mm/s, 15 mm/s^2, stopped 0.97 mm on)
+HALT_LATENCY = 0.05
 
 
-def sweep_velocity(motion, fov_w, fovs):
+def sweep_velocity(motion, fov_w, fovs, axes=("x", )):
     """
     Sweep velocity (mm / sec)
     fovs: fields of view per second, None => axis max
+    axes: the velocity must work for sweeps along each
     """
     # GRBL convention: mm / min
-    vmax = motion.get_max_velocities()["x"] / 60.0
+    vmax = min(motion.get_max_velocities()[axis] / 60.0 for axis in axes)
     if fovs is None:
         return vmax
     return min(fovs * fov_w, vmax)
 
 
-def sweep_direction(motion):
+def stopping_distance(motion, velocity, axis):
+    """How far (mm) a sweep at velocity goes past where it was halted"""
+    accel = motion.get_max_accelerations()[axis]
+    return velocity * HALT_LATENCY + velocity**2 / (2 * accel)
+
+
+def sweep_direction(motion, axis="x"):
     """
     Sweep the way moves take up backlash so frames line up with still frames
-    Compensated moves the other way overshoot at full speed
+    The other way, the move overshoots the end and comes back. lip-vm2: the
+    optics still follow the stage status (latency fits agree both ways)
     """
-    return motion.backlash_compensation().get("x") or -1
+    return motion.backlash_compensation().get(axis) or -1
 
 
 def camera_wh(session, x_view, mm_per_pix):
@@ -73,7 +87,7 @@ def estimate(session, rows, velocity, camera):
     motion = session.motion_thread.motion
     pos = session.motion_thread.get_pos_cache()
     if not pos or "x" not in pos or "y" not in pos:
-        pos = {"x": rows[0]["start"], "y": rows[0]["y"]}
+        pos = row_pos(rows[0], rows[0]["start"])
     # Still frames at each end of a row (at the starting latency guess)
     still = TSETTLE + session.usc.imager.frame_latency()
     t = pushbroom_time(rows, pos, velocity, motion.estimate_move_time,
@@ -85,9 +99,14 @@ def estimate(session, rows, velocity, camera):
 
 class Sweeper:
     """
-    Image rows (see uscope.minimap.pushbroom_rows()) on the calling thread
+    Image rows on the calling thread
+    Rows: {"start", "end", "y"} sweep x (see uscope.minimap.pushbroom_rows())
+        {"axis": "y", "start", "end", "x"} sweep y
+        A row stopped early (see run() on_frame) gets "halted": True and
+        "end" where it stopped
     args:
-        rows, direction, velocity (mm / sec), mm_per_pix (map)
+        rows, direction (rows with start == end), velocity (mm / sec),
+        mm_per_pix (map)
         downscaler: Minimap (only downscale() is used)
         x_view: field of view width (mm)
         latency: starting camera latency guess (seconds)
@@ -123,10 +142,7 @@ class Sweeper:
         done = threading.Event()
         result = []
         self.session.motion_thread.move_absolute(
-            {
-                "x": row["start"],
-                "y": row["y"]
-            },
+            row_pos(row, row["start"]),
             callback=lambda _command, _args, ret: result.append(ret),
             done=done)
 
@@ -137,51 +153,81 @@ class Sweeper:
 
         return wait
 
-    def sweep(self, se, row, latency):
+    def sweep(self, se, row, latency, timeline, on_frame=None):
         """
         Sweep one row, return [(arrival time, map resolution frame), ...]
         The first and last frames are still at the row's start / end
+        on_frame(small, along): see run()
         """
+        axis = row_axis(row)
+        i_axis = 1 if axis == "y" else 0
         frames = []
         self.still(frames, latency)
         # Frames from before were exposed while moving to the row
         del frames[:-1]
+        if on_frame:
+            on_frame(frames[0][1], row["start"])
+        motion_thread = self.session.motion_thread
         done = threading.Event()
         result = []
-        self.session.motion_thread.move_absolute(
-            {"x": row["end"]},
+        motion_thread.move_absolute(
+            {axis: row["end"]},
             velocity=self.args["velocity"],
             callback=lambda _command, _args, ret: result.append(ret),
             done=done)
-        while not done.is_set():
-            self.grab(frames)
-        if isinstance(result[0], BaseException):
-            raise result[0]
+        halted = None
+        try:
+            while not done.is_set() or (halted and not halted.is_set()):
+                self.grab(frames)
+                if not on_frame or halted:
+                    continue
+                t, small = frames[-1]
+                # Status reports may not have caught up yet
+                xy = timeline.predict(t - latency)
+                if on_frame(small, None if xy is None else xy[i_axis]):
+                    halted = threading.Event()
+                    motion_thread.halt_move(done=halted)
+        except BaseException:
+            # Ex: on_frame raised. Don't leave the stage sweeping
+            if not done.is_set() and not halted:
+                motion_thread.halt_move(done=threading.Event())
+            raise
         se.poll()
+        if halted:
+            # Ex: arrived before the halt
+            if not isinstance(result[0], (MicroscopeStop, dict)):
+                raise result[0]
+            row["end"] = motion_thread.pos()[axis]
+            row["halted"] = True
+        elif isinstance(result[0], BaseException):
+            raise result[0]
         self.still(frames, latency)
         return frames
 
     def place(self, frames, timeline, row, latency):
         """
-        Stage x of each frame (None if unknown)
-        Return (xs, latency, latency fit (latency, error mm) or None,
+        Stage position along the row of each frame (None if unknown)
+        Return (positions, latency, latency fit (latency, error mm) or None,
         frame shifts dropped as aliased or None if frames weren't correlated)
         """
         args = self.args
         mm_per_pix = args["mm_per_pix"]
+        axis = row_axis(row)
+        i_axis = 1 if axis == "y" else 0
         times = [t for t, _small in frames]
 
         def from_timeline(latency):
             ret = []
             for t in times:
                 xy = timeline.at(t - latency)
-                ret.append(None if xy is None else xy[0])
+                ret.append(None if xy is None else xy[i_axis])
             return ret
 
-        width = frames[0][1].shape[1]
+        canonical = [canonical_frame(small, axis) for _t, small in frames]
+        width = canonical[0].shape[1]
         if width < FIT_MIN_PIX:
             return from_timeline(latency), latency, None, None
-        grays = [pushbroom_gray(small) for _t, small in frames]
+        grays = [pushbroom_gray(small) for small in canonical]
         # Steady speed shifts don't depend on latency but speeding up / slowing
         # down do: refine the guess so they don't alias
         for _i in range(FIT_PASSES):
@@ -194,8 +240,13 @@ class Sweeper:
             shifts = frame_shifts(grays,
                                   expected,
                                   max_residual=MAX_RESIDUAL * width)
-            fit = fit_latency(times, shifts, timeline, mm_per_pix,
-                              row["start"], row["end"])
+            fit = fit_latency(times,
+                              shifts,
+                              timeline,
+                              mm_per_pix,
+                              row["start"],
+                              row["end"],
+                              axis=axis)
             if fit is None or fit[1] > FIT_MAX_ERR * args["x_view"]:
                 fit = None
                 break
@@ -207,29 +258,37 @@ class Sweeper:
     def pastes(self, frames, xs, row):
         """[(strip, x, y), ...] to paste for a swept row"""
         mm_per_pix = self.args["mm_per_pix"]
+        axis = row_axis(row)
         placed = [(x, small) for x, (_t, small) in zip(xs, frames)
                   if x is not None]
         if not placed:
             return []
-        width = placed[0][1].shape[1]
-        strips = PushbroomRow(row["start"], row["end"], self.args["direction"])
+        width = canonical_frame(placed[0][1], axis).shape[1]
+        strips = PushbroomRow(row["start"], row["end"],
+                              row_direction(row, self.args["direction"]))
         ret = []
-        y = row["y"]
         for i, col0, col1 in strips.strips([x for x, _small in placed], width,
                                            mm_per_pix):
             x, small = placed[i]
+            strip, offset = canonical_strip(small, axis, col0, col1)
             # Strip center relative to the frame center
-            x += ((col0 + col1) / 2 - width / 2) * mm_per_pix
-            ret.append((np.ascontiguousarray(small[:, col0:col1]), x, y))
+            pos = row_pos(row, x + offset * mm_per_pix)
+            ret.append((strip, pos["x"], pos["y"]))
         return ret
 
-    def run(self, se, on_row):
+    def run(self, se, on_row, on_frame=None):
         """
         Sweep each row of args["rows"]
         on_row(row result): called after each row is placed, result:
             i, n, row, pastes [(strip, x, y), ...], log (text)
             May append to args["rows"] (ex: until the area is covered)
             Return False to stop after this row
+        on_frame(i, row, small, along): each frame of a sweep as it arrives
+            (map resolution, as taken), starting with the still frame at the
+            row start. along: rough stage position along the row (None if
+            unknown yet)
+            Return True to stop the row here (not at the start frame)
+            Slows the sweep's frame rate down by however long it takes
         Raises MicroscopeStop on se
         """
         rows = self.args["rows"]
@@ -253,7 +312,11 @@ class Sweeper:
                     row = rows[i]
                     wait_move()
                     se.poll()
-                    frames = self.sweep(se, row, latency)
+                    row_frame = None
+                    if on_frame:
+                        row_frame = lambda small, along: on_frame(
+                            i, row, small, along)
+                    frames = self.sweep(se, row, latency, timeline, row_frame)
                     # Still at the end of the row until the next move
                     timeline.hold(time.time())
                     # Place this row's frames while moving to the next
@@ -272,12 +335,13 @@ class Sweeper:
                         "pastes":
                         self.pastes(frames, xs, row),
                         "log":
-                        "pushbroom row %u / %u: %u frames (%s), latency %0.3f s (%s)"
+                        "pushbroom row %u / %u: %u frames (%s), latency %0.3f s (%s)%s"
                         %
                         (i + 1, len(rows), len(frames), "stage status only"
                          if dropped is None else "%u image shifts dropped" %
                          (dropped, ), latency, "fit error %0.1f um" %
-                         (fit[1] * 1000, ) if fit else "not fit, using last"),
+                         (fit[1] * 1000, ) if fit else "not fit, using last",
+                         ", stopped early" if row.get("halted") else ""),
                     }
                     if on_row(result) is False:
                         if moving:

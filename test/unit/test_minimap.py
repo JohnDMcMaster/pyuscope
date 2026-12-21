@@ -283,13 +283,19 @@ class TestPushbroom(unittest.TestCase):
     def test_timeline(self):
         tl = minimap.PositionTimeline()
         self.assertIsNone(tl.at(1.0))
+        self.assertIsNone(tl.predict(1.0))
         tl.add(1.0, {"x": 0.0, "y": 5.0})
+        self.assertEqual(tl.predict(1.5), (0.0, 5.0))
         tl.add(2.0, {"x": 2.0, "y": 5.0})
         # Out of order samples are ignored
         tl.add(1.5, {"x": 100.0, "y": 5.0})
         self.assertEqual(tl.at(1.25), (0.5, 5.0))
         self.assertIsNone(tl.at(0.5))
         self.assertIsNone(tl.at(2.5))
+        # Past the last report: extrapolated
+        self.assertEqual(tl.predict(2.5), (3.0, 5.0))
+        self.assertEqual(tl.predict(1.25), (0.5, 5.0))
+        self.assertIsNone(tl.predict(0.5))
 
     def test_rows(self):
         for direction in (-1, +1):
@@ -474,6 +480,96 @@ class TestPushbroom(unittest.TestCase):
         # Field of view 3% too small: scaled to the still end
         got, err = minimap.fit_latency(times, [dx * 1.03 for dx in shifts], tl,
                                        self.MM_PER_PIX, 3.0, 1.0)
+        self.assertAlmostEqual(got, latency, delta=0.004)
+        self.assertLess(err, 0.001)
+
+    def test_row_helpers(self):
+        row = {"y": 2.0, "start": 3.0, "end": 1.0}
+        self.assertEqual(minimap.row_axis(row), "x")
+        self.assertEqual(minimap.row_pos(row, 1.5), {"x": 1.5, "y": 2.0})
+        self.assertEqual(minimap.row_direction(row), -1)
+        row = {"axis": "y", "x": 5.0, "start": 1.0, "end": 4.0}
+        self.assertEqual(minimap.row_across(row), "x")
+        self.assertEqual(minimap.row_pos(row, 2.0), {"x": 5.0, "y": 2.0})
+        self.assertEqual(minimap.row_direction(row), +1)
+        self.assertEqual(minimap.row_direction(dict(row, end=1.0), default=+1),
+                         +1)
+
+    def test_canonical_frame(self):
+        """Y sweeps: frame rows (image up = +Y) become columns toward +Y"""
+        small = np.arange(3 * 4 * 3, dtype=np.uint8).reshape(3, 4, 3)
+        self.assertIs(minimap.canonical_frame(small, "x"), small)
+        c = minimap.canonical_frame(small, "y")
+        self.assertEqual(c.shape, (4, 3, 3))
+        # Bottom image row (most -Y) is the first column
+        np.testing.assert_array_equal(c[:, 0], small[2])
+        np.testing.assert_array_equal(c[:, 2], small[0])
+        strip, offset = minimap.canonical_strip(small, "y", 1, 3)
+        # Columns 1:3 => the top two image rows, centered half a row up
+        np.testing.assert_array_equal(strip, small[0:2])
+        self.assertAlmostEqual(offset, 0.5)
+        strip, offset = minimap.canonical_strip(small, "x", 0, 2)
+        np.testing.assert_array_equal(strip, small[:, 0:2])
+        self.assertAlmostEqual(offset, -1.0)
+
+    def test_strips_reassemble_y(self):
+        """Y sweeps: strips of frame rows rebuild the sample (ll origin)"""
+        p = self.MM_PER_PIX
+        rng = np.random.default_rng(3)
+        # world[v, u]: v = 0 at the top, y = (H - v) * p ... (ll origin)
+        world = rng.integers(0, 256, (400, self.W, 3), dtype=np.uint8)
+        top = 400 * p
+
+        def frame(y):
+            # Frame (H x W as taken) centered at stage y, x = W / 2 * p
+            v0 = int(round((top - y) / p - self.H / 2))
+            return world[v0:v0 + self.H]
+
+        ys = [0.6]
+        while ys[-1] < 3.6:
+            ys.append(ys[-1] + rng.uniform(0.02, 0.12))
+        x = self.W / 2 * p
+        for direction, order in ((+1, ys), (-1, ys[::-1])):
+            m = Minimap(p, origin="ll")
+            row = {"axis": "y", "x": x, "start": 0.7, "end": 3.5}
+            if direction < 0:
+                row["start"], row["end"] = row["end"], row["start"]
+            strips = minimap.PushbroomRow(row["start"], row["end"], direction)
+            # Canonical width is the frame height
+            for i, col0, col1 in strips.strips(order, self.H, p):
+                strip, offset = minimap.canonical_strip(
+                    frame(order[i]), "y", col0, col1)
+                pos = minimap.row_pos(row, order[i] + offset * p)
+                m.paste(strip, pos["x"], pos["y"])
+            y0, y1 = 0.7 - self.H / 2 * p, 3.5 + self.H / 2 * p
+            u0, v0 = m.stage_to_map(0.0, y1)
+            u0, v0 = int(round(u0)), int(round(v0))
+            h = int(round((y1 - y0) / p))
+            got = m.render(u0, v0, self.W, h)
+            self.assertTrue(np.all(got[:, :, 3] == 255), direction)
+            vw = int(round((top - y1) / p))
+            np.testing.assert_array_equal(got[:, :, 0:3], world[vw:vw + h])
+
+    def test_fit_latency_y(self):
+        latency = 0.1
+
+        def y_at(t):
+            return 1.0 + 2.0 * min(max(t - 1.0, 0.0), 1.0)
+
+        tl = minimap.PositionTimeline()
+        for i in range(40):
+            t = i * 0.1
+            tl.add(t, {"x": 9.0, "y": y_at(t)})
+        times = [0.6 + i * 0.05 for i in range(40)]
+        ys = [y_at(t - latency) for t in times]
+        shifts = [-(b - a) / self.MM_PER_PIX for a, b in zip(ys, ys[1:])]
+        got, err = minimap.fit_latency(times,
+                                       shifts,
+                                       tl,
+                                       self.MM_PER_PIX,
+                                       1.0,
+                                       3.0,
+                                       axis="y")
         self.assertAlmostEqual(got, latency, delta=0.004)
         self.assertLess(err, 0.001)
 

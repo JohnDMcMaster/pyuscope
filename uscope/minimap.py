@@ -123,6 +123,25 @@ class PositionTimeline:
             self.ts.append(t)
             self.xys.append(self.xys[-1])
 
+    def predict(self, t):
+        """
+        at(t), or extrapolated from the last two samples if t is after them
+        (status reports are far apart: ex GRBL polls every 0.1 s)
+        None if there aren't any
+        """
+        ret = self.at(t)
+        if ret is not None:
+            return ret
+        with self.lock:
+            if not self.ts or t < self.ts[0]:
+                return None
+            if len(self.ts) < 2:
+                return self.xys[-1]
+            ta, tb = self.ts[-2], self.ts[-1]
+            (xa, ya), (xb, yb) = self.xys[-2], self.xys[-1]
+        f = (t - tb) / (tb - ta)
+        return xb + f * (xb - xa), yb + f * (yb - ya)
+
     def at(self, t):
         """
         Linearly interpolated (x, y) at time t
@@ -136,6 +155,52 @@ class PositionTimeline:
             (xa, ya), (xb, yb) = self.xys[i - 1], self.xys[i]
         f = (t - ta) / (tb - ta)
         return xa + f * (xb - xa), ya + f * (yb - ya)
+
+
+def row_axis(row):
+    """Axis a pushbroom row sweeps: "x" (default) or "y" """
+    return row.get("axis", "x")
+
+
+def row_across(row):
+    """The fixed axis of a pushbroom row"""
+    return "y" if row_axis(row) == "x" else "x"
+
+
+def row_pos(row, along):
+    """Stage position at along (mm on the swept axis) of a pushbroom row"""
+    return {row_axis(row): along, row_across(row): row[row_across(row)]}
+
+
+def row_direction(row, default=-1):
+    """+1 / -1: the way a pushbroom row sweeps"""
+    if row["end"] == row["start"]:
+        return default
+    return 1 if row["end"] > row["start"] else -1
+
+
+def canonical_frame(small, axis):
+    """
+    Frame oriented so that the swept axis is columns increasing toward +axis
+    (as an x sweep's frames already are): placement only deals in columns
+    Stage +Y is image up (ll origin)
+    """
+    if axis == "x":
+        return small
+    return np.rot90(small, -1)
+
+
+def canonical_strip(small, axis, col0, col1):
+    """
+    Part of a frame (as taken) that is columns col0:col1 of its
+    canonical_frame(), and how far (canonical columns) its center is from
+    the frame's along the swept axis
+    """
+    offset = (col0 + col1) / 2 - canonical_frame(small, axis).shape[1] / 2
+    if axis == "x":
+        return np.ascontiguousarray(small[:, col0:col1]), offset
+    h = small.shape[0]
+    return np.ascontiguousarray(small[h - col1:h - col0]), offset
 
 
 def pushbroom_rows(x0, y0, x1, y1, fov_w, fov_h, overlap, direction):
@@ -198,8 +263,8 @@ def pushbroom_time(rows, pos, velocity, move_time, row_overhead):
     ret = 0.0
     pos = {"x": pos["x"], "y": pos["y"]}
     for row in rows:
-        start = {"x": row["start"], "y": row["y"]}
-        end = {"x": row["end"], "y": row["y"]}
+        start = row_pos(row, row["start"])
+        end = row_pos(row, row["end"])
         ret += move_time(pos, start, None)
         ret += move_time(start, end, velocity)
         ret += row_overhead
@@ -423,7 +488,8 @@ def fit_latency(times,
                 x_end=None,
                 lo=-0.1,
                 hi=0.5,
-                step=0.002):
+                step=0.002,
+                axis="x"):
     """
     Camera latency: how long before time.time() at arrival a frame was exposed
     Relative to status report times, which arrive after the position was
@@ -435,8 +501,10 @@ def fit_latency(times,
         (field of view calibration is off a bit at some camera resolutions)
     Image positions are dead reckoned from x_start by the frame to frame
     shifts. Only speed changes (start / stop) tell latencies apart
+    axis: the swept axis (x_start etc are along it)
     Return (latency, median error mm) or None if nothing fits
     """
+    i_axis = 1 if axis == "y" else 0
     ximg = [x_start]
     for dx in shifts:
         ximg.append(ximg[-1] - dx * mm_per_pix)
@@ -450,7 +518,7 @@ def fit_latency(times,
         for t, x in zip(times, ximg):
             p = timeline.at(t - latency)
             if p is not None:
-                errs.append(abs(p[0] - x))
+                errs.append(abs(p[i_axis] - x))
         # Most frames must be explained, not just a few at the ends
         if len(errs) < 0.8 * len(times):
             continue
