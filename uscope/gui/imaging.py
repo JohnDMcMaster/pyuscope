@@ -1722,7 +1722,18 @@ class PanoramaTab(ArgusTab):
         layout.addWidget(self.planner_widget_tabs)
         layout.addWidget(self.scan_widget)
         layout.addStretch()
-        self.setLayout(layout)
+
+        # Too tall for some screens: scroll so the main window can still maximize
+        widget = QWidget()
+        widget.setLayout(layout)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setWidget(widget)
+        top = QVBoxLayout()
+        top.setContentsMargins(0, 0, 0, 0)
+        top.addWidget(scroll)
+        self.setLayout(top)
 
     def go_current_pconfig(self, callback_done=None, parent=None):
         """
