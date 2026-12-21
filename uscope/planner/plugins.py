@@ -611,11 +611,16 @@ class PointGenerator3P(PlannerPlugin):
         Refocus corners before starting scan
         Intended for large batch jobs that may drift before the scan starts
         """
+        objective_config = self.refocus_objective()
+        if objective_config is None:
+            self.log("WARNING: refocus needs the objective NA: keeping the "
+                     "planned corner Z")
+            return
         af = Autofocus(self.microscope,
                        move_absolute=self.motion.move_absolute,
                        pos=self.planner.motion.pos,
                        imager=self.imager,
-                       kinematics=self.kinematics,
+                       kinematics=self.microscope.kinematics,
                        log=self.log,
                        poll=self.planner.check_yield)
 
@@ -624,7 +629,7 @@ class PointGenerator3P(PlannerPlugin):
             self.motion.move_absolute(corners[corner])
             self.planner.check_yield()
             try:
-                af.coarse()
+                af.coarse(objective_config)
             except AutofocusError as e:
                 # Autofocus returned to the planned Z: keep it
                 self.log("WARNING: %s refocus failed, keeping planned Z: %s" %
@@ -636,6 +641,20 @@ class PointGenerator3P(PlannerPlugin):
             corners[corner] = dict(corners[corner])
             if "z" in pos:
                 corners[corner]["z"] = pos["z"]
+
+    def refocus_objective(self):
+        """
+        Objective the scan was planned with (pconfig app metadata), else the
+        active one. None if neither has an NA (autofocus step size)
+        """
+        objective = self.pc.j.get("app", {}).get("objective")
+        if not objective:
+            state = getattr(self.microscope, "objective_state", None)
+            if state is not None and state.name() is not None:
+                objective = state.config()
+        if not objective or not objective.get("na"):
+            return None
+        return objective
 
     def scan_begin(self, state):
         # Moves and autofocuses: must run inside Planner.run() (stop handling)

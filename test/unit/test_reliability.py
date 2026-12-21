@@ -40,7 +40,7 @@ from uscope.motion.hal import (AxisExceeded, MotionAlarm, MotionCritical,
                                MotionHeld)
 from uscope.motion.thread import SimpleMotionThread
 from uscope.threads import CommandThreadDead
-from uscope.planner.planner_util import microscope_to_planner_config, get_planner
+from uscope.planner.planner_util import microscope_to_planner_config, get_objective, get_planner
 from uscope.planner.plugins import PlannerStacker, PointGenerator3P
 
 
@@ -876,10 +876,13 @@ class PlannerTestCase(TestCommon):
                 "z": 0.1
             },
         }
+        objective = get_objective(microscope, objectivei=0)
         pconfig = microscope_to_planner_config(microscope,
-                                               objectivei=0,
+                                               objective=objective,
                                                corners=corners)
         pconfig["points-xy3p"]["refocus"] = True
+        # Refocus reads the autofocus step size from the objective NA
+        pconfig["app"] = {"objective": dict(objective, na=0.14)}
         return pconfig
 
     def test_refocus_failure_keeps_planned_z(self):
@@ -893,13 +896,8 @@ class PlannerTestCase(TestCommon):
             raise AutofocusError("no focus peak")
 
         planner, _out_dir = self.make_planner(microscope, pconfig)
-        # Missing in PointGenerator3P (see test_refocus_real_coarse_failure)
-        with mock.patch.object(PointGenerator3P,
-                               "kinematics",
-                               microscope.kinematics,
-                               create=True), \
-                mock.patch.object(Autofocus, "coarse",
-                                  side_effect=no_peak) as coarse:
+        with mock.patch.object(Autofocus, "coarse",
+                               side_effect=no_peak) as coarse:
             meta = planner.run()
         self.assertEqual(coarse.call_count, 3)
         self.assertEqual(meta["status"], "complete")
@@ -907,19 +905,17 @@ class PlannerTestCase(TestCommon):
         for corner in corners.values():
             self.assertEqual(corner["z"], 0.1)
 
-    # Bug: refocus_corners() reads self.kinematics, which PointGenerator3P
-    # doesn't have (AttributeError), and calls af.coarse() without the
-    # objective_config it requires (TypeError). Either aborts the scan before
-    # any AutofocusError handling
-    @unittest.expectedFailure
     def test_refocus_real_coarse_failure(self):
+        """Real Autofocus.coarse() path: objective and kinematics resolved"""
         microscope = self.setup_planner_microscope()
         pconfig = self.refocus_pconfig(microscope)
         planner, _out_dir = self.make_planner(microscope, pconfig)
-        with mock.patch.object(Autofocus,
-                               "_coarse",
-                               side_effect=AutofocusError("no focus peak")):
+        with mock.patch.object(
+                Autofocus, "_coarse",
+                side_effect=AutofocusError("no focus peak")) as coarse:
             meta = planner.run()
+        self.assertEqual(coarse.call_count, 3)
+        self.assertEqual(coarse.call_args[0][1]["na"], 0.14)
         self.assertEqual(meta["status"], "complete")
         corners = planner.pc.j["points-xy3p"]["corners"]
         for corner in corners.values():
