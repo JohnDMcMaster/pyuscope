@@ -8,6 +8,7 @@ from uscope.motion import motion_util
 from uscope.operations import OperationBusy
 from uscope.scan_util import out_dir_config_to_dir
 from uscope import fiji_stitch
+from uscope import xystitch
 from uscope.planner import xy3p
 from uscope.snapshot import snapshot_fn, snapshot_processing_options, capture_snapshot
 
@@ -1211,6 +1212,8 @@ class PanoramaScanWidget(AWidget):
                     "Fiji not found. Install Fiji or set fiji_path")
             layout.addWidget(self.fiji_stitch_cb)
 
+            layout.addLayout(self.xystitch_layout())
+
             self.keep_intermediate_cb = QCheckBox(
                 "Keep intermediate (unstitched) files")
             self.keep_intermediate_cb.setChecked(True)
@@ -1236,6 +1239,56 @@ class PanoramaScanWidget(AWidget):
         gb = QGroupBox("Scan options")
         gb.setLayout(layout)
         return gb
+
+    # (label, ippj["xystitch"])
+    XYSTITCH_MODES = (("Off", None), ("Local", "local"), ("Remote", "remote"))
+
+    def xystitch_layout(self):
+        layout = QHBoxLayout()
+        layout.addWidget(QLabel("xystitch"))
+        self.xystitch_cb = QComboBox()
+        for label, _mode in self.XYSTITCH_MODES:
+            self.xystitch_cb.addItem(label)
+        model = self.xystitch_cb.model()
+
+        def disable(mode, why):
+            index = [m for _label, m in self.XYSTITCH_MODES].index(mode)
+            model.item(index).setEnabled(False)
+            self.xystitch_cb.setItemData(index, why, Qt.ToolTipRole)
+
+        try:
+            xy_job = xystitch.find_xy_job()
+        except ValueError as e:
+            xy_job = None
+            self.ac.log(f"xystitch local: ERROR: {e}")
+        if xy_job:
+            self.ac.log(f"xystitch local: available ({xy_job})")
+        else:
+            disable("local",
+                    "xy-job not found. Install xystitch or set xystitch.job_cli")
+        why = xystitch.remote_unavailable_reason()
+        if why:
+            if xystitch.remote_config():
+                self.ac.log(f"xystitch remote: ERROR: {why}")
+            disable("remote", why)
+        else:
+            self.ac.log("xystitch remote: available (%s)" %
+                        (xystitch.remote_config()["url"], ))
+        layout.addWidget(self.xystitch_cb)
+        layout.addStretch()
+        return layout
+
+    def xystitch_mode(self):
+        return self.XYSTITCH_MODES[self.xystitch_cb.currentIndex()][1]
+
+    def set_xystitch_mode(self, mode):
+        modes = [m for _label, m in self.XYSTITCH_MODES]
+        if mode not in modes:
+            return
+        index = modes.index(mode)
+        # Not available (anymore): stay off
+        if self.xystitch_cb.model().item(index).isEnabled():
+            self.xystitch_cb.setCurrentIndex(index)
 
     def getNameJ(self):
         return {
@@ -1352,6 +1405,8 @@ class PanoramaScanWidget(AWidget):
                 self.update_ippj(ippj)
                 post_settings += "\nCloudStitch: %s" % (ippj["cloud_stitch"], )
                 post_settings += "\nFiji stitch: %s" % (ippj["fiji_stitch"], )
+                post_settings += "\nxystitch: %s" % (ippj["xystitch"]
+                                                     or "off", )
                 post_settings += "\nKeeping intermediate files: %s" % (
                     ippj["keep_intermediates"], )
                 if ippj["write_html_viewer"]:
@@ -1383,6 +1438,7 @@ class PanoramaScanWidget(AWidget):
     def update_ippj(self, ippj):
         ippj["cloud_stitch"] = self.cloudstitch_cb.isChecked()
         ippj["fiji_stitch"] = self.fiji_stitch_cb.isChecked()
+        ippj["xystitch"] = self.xystitch_mode()
         ippj["write_html_viewer"] = self.html_cb.isChecked()
         ippj["write_quick_pano"] = self.quick_stitch_cb.isChecked()
         ippj["write_snapshot_grid"] = self.snapshot_grid_cb.isChecked()
@@ -1399,6 +1455,7 @@ class PanoramaScanWidget(AWidget):
             "stitch": self.stitch_gb.isChecked(),
             "cloudstitch": self.cloudstitch_cb.isChecked(),
             "fiji_stitch": self.fiji_stitch_cb.isChecked(),
+            "xystitch": self.xystitch_mode(),
             "autofocus": self.autofocus_cb.isChecked(),
             "keep_intermediate": self.keep_intermediate_cb.isChecked(),
             "html": self.html_cb.isChecked(),
@@ -1417,6 +1474,7 @@ class PanoramaScanWidget(AWidget):
             self.cloudstitch_cb.setChecked(j.get("cloudstitch", True))
         if self.fiji_stitch_cb.isEnabled():
             self.fiji_stitch_cb.setChecked(j.get("fiji_stitch", False))
+        self.set_xystitch_mode(j.get("xystitch", None))
         self.autofocus_cb.setChecked(
             j.get("autofocus", self.ac.microscope.has_z()))
         self.keep_intermediate_cb.setChecked(j.get("keep_intermediate", True))

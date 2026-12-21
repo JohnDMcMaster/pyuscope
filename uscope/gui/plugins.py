@@ -102,6 +102,7 @@ class GuiPlugin:
     ORDER_MINIMAP = 40
     ORDER_PANORAMA = 50
     ORDER_IMAGER = 60
+    ORDER_XYSTITCH = 65
     ORDER_GRBL = 70
     ORDER_CALIBRATE = 80
     ORDER_DEFAULT = 85
@@ -132,7 +133,7 @@ class GuiPlugin:
         order: main tab position hint, lower first
         required: a load failure is fatal (built in tabs Argus depends on)
         present: optional callable (or import string like tab) returning
-            whether the hardware the tab needs is attached. Checked once at
+            whether the hardware (or service) the tab needs is there. Checked once at
             startup before the tab is imported; the tab is skipped if false
             or if the check raises
         """
@@ -211,6 +212,11 @@ BUILTIN_TABS = [
               tab="uscope.gui.imaging:ImagerTab",
               order=GuiPlugin.ORDER_IMAGER,
               required=True),
+    # Only with a stitch server configured
+    GuiPlugin("xystitch",
+              tab="uscope.gui.xystitch_tab:XystitchTab",
+              order=GuiPlugin.ORDER_XYSTITCH,
+              present="uscope.xystitch:remote_configured"),
     GuiPlugin("GRBL",
               tab="uscope.gui.machine:MachineTab",
               expert_only=True,
@@ -418,7 +424,7 @@ def load_plugins(script_dirs=None, log=print, layout=None):
     for plugin in plugins:
         try:
             if not plugin.is_present():
-                log("GUI plugin %s (%s): hardware not detected, skipping" %
+                log("GUI plugin %s (%s): hardware / configuration not detected, skipping" %
                     (plugin.name, plugin.source))
                 continue
         except Exception as e:

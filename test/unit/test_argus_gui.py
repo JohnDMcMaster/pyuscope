@@ -11,6 +11,9 @@ _TMP = tempfile.mkdtemp(prefix="pyuscope-argus-gui-")
 os.environ["PYUSCOPE_DATA_DIR"] = _TMP
 os.environ["PYUSCOPE_MICROSCOPE"] = "mock-grbl"
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+# No xystitch server: no xystitch tab
+os.environ["XYREMOTE_CONFIG"] = os.path.join(_TMP, "xyremote.json")
+os.environ.pop("XYREMOTE_URL", None)
 
 import matplotlib
 
@@ -147,6 +150,18 @@ class TestArgusGui(unittest.TestCase):
             ac.stitch_add = orig
             stitch_gb.setChecked(was_checked)
         self.assertEqual(calls, [("/tmp/scan", {"fiji_stitch": True})])
+
+    def test_xystitch_option(self):
+        scan_widget = self.mw.panoramaTab.scan_widget
+        self.assertIsNone(scan_widget.ippj()["xystitch"])
+        model = scan_widget.xystitch_cb.model()
+        # No server configured
+        self.assertFalse(model.item(2).isEnabled())
+        scan_widget.set_xystitch_mode("remote")
+        self.assertIsNone(scan_widget.xystitch_mode())
+        cachej = {}
+        scan_widget._cache_save(cachej)
+        self.assertIsNone(cachej["imaging"]["xystitch"])
 
     def test_scan_run(self):
         ac = self.mw.ac

@@ -76,6 +76,10 @@ def main():
                  "--fiji-stitch",
                  default=None,
                  help="Also stitch locally with Fiji (see fiji_stitch.py)")
+    parser.add_argument(
+        "--xystitch",
+        choices=("local", "remote", "off"),
+        help="Also stitch with xystitch here or on the stitch server")
     parser.add_argument("--threads", default=None, type=int)
     # Also accepted via PYUSCOPE_CS_* environment variables (see CSInfo)
     parser.add_argument("--access-key")
@@ -107,6 +111,8 @@ def main():
         j["write_quick_pano"] = args.quick_pano
     if args.fiji_stitch is not None:
         j["fiji_stitch"] = args.fiji_stitch
+    if args.xystitch is not None:
+        j["xystitch"] = None if args.xystitch == "off" else args.xystitch
 
     run(args.dirs_in,
         cs_info=cs_info,

@@ -1,5 +1,6 @@
 from uscope import cloud_stitch
 from uscope import fiji_stitch
+from uscope import xystitch
 from uscope.scan_util import index_scan_images, bucket_group, is_tif_scan
 from uscope import config
 from uscope.imagep.util import TaskBarrier, EtherealImageR, remove_intermediate_directories, find_qr_code_match, check_valid_image_dir
@@ -159,6 +160,18 @@ class IPPConfigJ:
         """
         return bool(self.j.get("fiji_stitch", False))
 
+    def xystitch(self):
+        """
+        None (default): off
+        "local": stitch here with xy-job into <scan>/xystitch/
+        "remote": send to the xystitch job server (results downloaded by
+            Argus' xystitch tab)
+        """
+        ret = self.j.get("xystitch", None)
+        if ret not in (None, ) + xystitch.MODES:
+            raise ValueError(f"Bad xystitch mode {ret!r}")
+        return ret
+
     def keep_intermediates(self):
         # https://github.com/Labsmore/pyuscope/issues/410
         # Keep GUI default but more conservative here
@@ -306,6 +319,7 @@ class DirCSIP:
                  self.ipp_config.snapshot_correction())
         self.log("  Cloud stitch: %s" % self.ipp_config.cloud_stitch())
         self.log("  Fiji stitch: %s" % self.ipp_config.fiji_stitch())
+        self.log("  xystitch: %s" % self.ipp_config.xystitch())
 
         self.log("")
 
@@ -497,6 +511,32 @@ class DirCSIP:
                     raise
                 # Don't hold up CloudStitch
                 self.log(f"WARNING: Fiji stitch failed: {e}")
+
+        xystitch_mode = self.ipp_config.xystitch()
+        if not xystitch_mode:
+            pass
+        elif not healthy:
+            self.log("xystitch: skip (incomplete data)")
+        elif len(working_iindex["images"]) == 1:
+            self.log("xystitch: skip (only one image)")
+        else:
+            try:
+                if xystitch_mode == "local":
+                    xystitch.stitch_local(working_iindex["dir"],
+                                          scan_dir=self.directory,
+                                          name=dst_basename,
+                                          lazy=self.lazy,
+                                          log=self.log)
+                else:
+                    xystitch.submit_remote(working_iindex["dir"],
+                                           scan_dir=self.directory,
+                                           name=dst_basename,
+                                           lazy=self.lazy,
+                                           log=self.log)
+            except Exception as e:
+                if not self.best_effort:
+                    raise
+                self.log(f"WARNING: xystitch {xystitch_mode} failed: {e}")
 
         if not self.upload:
             self.log("CloudStitch: skip (requested by CLI)")

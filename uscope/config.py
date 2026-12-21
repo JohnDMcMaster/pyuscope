@@ -1957,6 +1957,29 @@ class BaseConfig:
         """
         return self.j.get("fiji_path", None)
 
+    def xystitch_job_cli(self):
+        """
+        xy-job for local xystitch stitching. Searched on PATH if not set
+        """
+        return self.j.get("xystitch", {}).get("job_cli", None)
+
+    def xystitch_remote_url(self):
+        """
+        xystitch job server (xy-server), ex: http://192.168.1.10:8377
+        If not set: what xy-remote uses (~/.xyremote.json)
+        """
+        return self.j.get("xystitch", {}).get("remote_url", None)
+
+    def xystitch_remote_token(self):
+        return self.j.get("xystitch", {}).get("remote_token", None)
+
+    def xystitch_options(self):
+        """
+        xy-job options for local and remote stitches
+        ex: {"optimizer": "solver", "out_ext": ".jpg"}
+        """
+        return self.j.get("xystitch", {}).get("options", {})
+
     def argus_stitch_cli(self):
         """
         Call given program with the scan output directory as the argument

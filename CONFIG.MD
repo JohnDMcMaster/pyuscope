@@ -17,6 +17,37 @@ Please email support@labsmore.com for credentials
         }
     }
 
+## xystitch
+
+Stitch scans with [xystitch](https://github.com/JohnDMcMaster/xystitch), selected per scan under Panorama => Post-processing => xystitch. Results go to `<scan>/xystitch/out/` (`out.jpg`, `out.pto`, `preview.jpg`, `xysolve.json`), the log to `<scan>/xystitch/log/stitch.log`
+
+Local: runs `xy-job` here (needs xystitch, hugin and enblend). Found on PATH, or:
+
+    {
+        "xystitch": {
+            "job_cli": "/home/me/xystitch/.venv/bin/xy-job",
+        }
+    }
+
+Remote: sends the scan to an xystitch job server (`xy-server`, see xystitch remote.md). Needs the client in pyuscope's environment (`uv pip install /path/to/xystitch/client`). The server is what `xy-remote` uses (`~/.xyremote.json`, ex from `xy-remote login`), or:
+
+    {
+        "xystitch": {
+            "remote_url": "http://192.168.1.10:8377",
+            "remote_token": "xy_...",
+        }
+    }
+
+With a server configured Argus has an xystitch tab: jobs and their progress, log, cancel / retry / delete. Results of scans sent from this machine are downloaded into the scan directory when done
+
+Stitch options for both (see xystitch remote.md):
+
+    {
+        "xystitch": {
+            "options": {"optimizer": "solver", "out_ext": ".jpg"},
+        }
+    }
+
 ## Write local image viewer
 
     {
