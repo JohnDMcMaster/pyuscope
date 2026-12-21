@@ -291,6 +291,20 @@ def find_qr_code_match(image, expr):
     return None
 
 
+def snapshot_save_filename(image, options):
+    """Apply optional QR naming to the final image, never its work directory."""
+    filename = options["save_filename"]
+    expr = options.get("qr_regex")
+    if not expr:
+        return filename
+    match = find_qr_code_match(image, expr)
+    # QR text is a suffix only. Ignore anything that could change the path.
+    if not match or any(c in match for c in ("/", "\\", "\0")):
+        return filename
+    base, ext = os.path.splitext(filename)
+    return base + "_" + match + ext
+
+
 def check_valid_image_dir(iindex, quick=False):
     """
     Quick: check for 0 size only

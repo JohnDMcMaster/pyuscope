@@ -92,6 +92,18 @@ class TestCompositeQuality(unittest.TestCase):
         save = self.composite({"save_filename": "out.tif"})
         save.assert_called_once_with("out.tif")
 
+    def test_composite_qr_suffix(self):
+        for code, filename in (("ABC123", "out_ABC123.jpg"),
+                               (None, "out.jpg"),
+                               ("dir/file", "out.jpg")):
+            options = {"save_filename": "out.jpg", "qr_regex": ".*"}
+            with mock.patch("uscope.imagep.util.find_qr_code_match",
+                            return_value=code) as decode:
+                save = self.composite(options)
+            decode.assert_called_once()
+            save.assert_called_once_with(filename, quality=self.QUALITY)
+            self.assertEqual(options["save_filename"], "out.jpg")
+
     def test_no_save(self):
         save = self.composite({})
         save.assert_not_called()

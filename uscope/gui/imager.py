@@ -8,7 +8,7 @@ from uscope.imager.gst_imager import SessionImager, GstImager
 from uscope.planner.planner_util import get_planner, microscope_to_planner_config
 from uscope.imager.image_sequence import CapturedImage
 from uscope.imager.gst import ImageTimeout
-from uscope.imagep.util import TaskBarrier
+from uscope.imagep.util import TaskBarrier, snapshot_save_filename
 from uscope.imagep.snapshot import CaptureModifiers, COMPOSITE_EXTENSION
 
 import threading
@@ -174,6 +174,8 @@ class CompositeImageGrabber:
             self.run_request_plugins(capim, processing_options)
             # Now save it and/or return it
             if save_filename is not None:
+                save_filename = snapshot_save_filename(capim.image,
+                                                        processing_options)
                 kwargs = {}
                 if os.path.splitext(save_filename)[1].lower() in (".jpg", ".jpeg"):
                     kwargs["quality"] = processing_options.get(

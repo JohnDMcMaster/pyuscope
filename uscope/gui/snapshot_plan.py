@@ -263,14 +263,9 @@ def describe_snapshot(usc, objective, modifiers, options):
                   "No scalebar requested.", "Snapshots → Add scalebar",
                   "Inactive"))
     if options.get("qr_regex"):
-        add(
-            Stage(
-                "qr", "Output", "QR suffix",
-                "Check path" if multi else "If matched",
-                "A QR match can rename the temporary directory before the composite is loaded."
-                if multi else
-                "Append the first matching QR code to the filename.",
-                "qr_regex", "Warning" if multi else "Planned"))
+        add(Stage("qr", "Output", "QR suffix", "If matched",
+                  "Append the first matching QR code to the final filename.",
+                  "qr_regex"))
 
     size = dimensions(transform_wh(cropped, flip) if raw else wh)
     if jpeg:

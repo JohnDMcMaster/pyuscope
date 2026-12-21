@@ -426,8 +426,10 @@ class DirCSIP:
             assert healthy
             self.log("")
 
+        # Composite snapshots must be loaded back from this exact temporary
+        # directory. Their final save handles QR naming, just as for one frame.
         qr_regex = config.bc.qr_regex()
-        if qr_regex:
+        if qr_regex and not self.ipp_config.j.get("snapshot", False):
             for fn in working_iindex["images"]:
                 fn_full = os.path.join(working_iindex["dir"], fn)
                 with Image.open(fn_full) as image:

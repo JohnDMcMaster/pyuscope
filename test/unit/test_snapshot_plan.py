@@ -84,7 +84,7 @@ class TestSnapshotPlan(unittest.TestCase):
         self.assertEqual(
             [self.stages[k].value for k in ("stabilize", "hdr", "stack")],
             ["45 → 15", "15 → 5", "5 → 1"])
-        self.assertEqual(self.stages["qr"].state, "Warning")
+        self.assertEqual(self.stages["qr"].state, "Planned")
         self.assertIn("JPEG", self.stages["save"].detail)
         self.assertEqual(plan.output, "TIFF  ·  1624 × 1818 px")
 

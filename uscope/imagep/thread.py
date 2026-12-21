@@ -1,11 +1,10 @@
 from uscope.imagep.pipeline import CSImageProcessor
 from uscope.imager.autofocus import Autofocus, AutofocusError
 from uscope.threads import CommandThreadBase, SimpleThread
-from uscope.imagep.util import find_qr_code_match
+from uscope.imagep.util import snapshot_save_filename
 
 import traceback
 from uscope.microscope import MicroscopeStop
-import os.path
 
 
 class ImageProcessingThreadBase(CommandThreadBase):
@@ -91,18 +90,12 @@ class ImageProcessingThreadBase(CommandThreadBase):
             raise
 
         if "save_filename" in options:
-            if "qr_regex" in options:
-                qr_match = find_qr_code_match(capim.image,
-                                              options.get("qr_regex"))
-                if qr_match:
-                    base_name, ext = os.path.splitext(options["save_filename"])
-                    save_filename = base_name + "_" + qr_match + ext
-                    options["save_filename"] = save_filename
+            filename = snapshot_save_filename(capim.image, options)
             kwargs = {}
             if "save_quality" in options:
                 kwargs["quality"] = options["save_quality"]
-            capim.save(options["save_filename"], **kwargs)
-            capim.meta["save_filename"] = options["save_filename"]
+            capim.save(filename, **kwargs)
+            capim.meta["save_filename"] = filename
 
         return capim
 
