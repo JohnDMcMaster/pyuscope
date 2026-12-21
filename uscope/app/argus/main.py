@@ -473,6 +473,10 @@ class MainWindow(AMainWindow):
         self.manageObjectives = QAction("Manage objectives…", self)
         videoMenu.addAction(self.manageObjectives)
         self.manageObjectives.triggered.connect(self.manageObjectivesTriggered)
+        self.snapshotPipelineWindow = None
+        videoMenu.addSeparator()
+        self.snapshotPipeline = videoMenu.addAction("Snapshot pipeline…")
+        self.snapshotPipeline.triggered.connect(self.showSnapshotPipeline)
         # Expert view only
         self.enableRtspServer = QAction("RTSP Server", self, checkable=True)
         videoMenu.addAction(self.enableRtspServer)
@@ -743,8 +747,20 @@ class MainWindow(AMainWindow):
         if self.snapshot_widget.parentWidget() is self:
             self.snapshot_widget.hide()
 
+    def showSnapshotPipeline(self):
+        if self.snapshotPipelineWindow is None:
+            from uscope.gui.snapshot_pipeline import SnapshotPipelineDialog
+            self.snapshotPipelineWindow = SnapshotPipelineDialog(self)
+        window = self.snapshotPipelineWindow
+        window.showNormal()
+        window.refresh()
+        window.raise_()
+        window.activateWindow()
+
     def _poll_misc(self):
-        pass
+        window = self.snapshotPipelineWindow
+        if not self.shutting_down and window is not None and window.isVisible():
+            window.refresh()
 
     def post_ui_init(self):
         # Start services
