@@ -1367,76 +1367,108 @@ class PanoramaScanWidget(AWidget):
                 scan.pause()
         # Go go go!
         else:
-            if not self.ac.is_idle():
-                return
             die_mode = self.panorama.die_mode()
-            if die_mode and not self.panorama.die_setup_widget.corners_ready(
-            ):
-                QMessageBox.warning(
-                    self, "Find die first",
-                    "Die mode scans the corners found by Find die."
-                    " Run Find die first (again after changing objective)"
-                    " or use the XY3P tab")
+            if not self.scan_ready(die_mode):
                 return
-            # Find die already focused the corners
-            autofocus = self.autofocus_cb.isChecked() and not die_mode
-            auto_exposure = self.ac.auto_exposure_enabled()
-            auto_color = self.ac.auto_color_enabled()
-            auto_color = False
-            mb_type = QMessageBox.question
+            if not self.confirm_scan(die_mode):
+                return
+            self.start_scan(die_mode)
 
-            warning = ""
-            if auto_exposure or auto_color:
-                warning = f"\n\nWARNING: you have automatic exposure ({auto_exposure}) and/or color correction ({auto_color}) enabled. This will lead to an inconsistent capture"
+    def scan_autofocus(self, die_mode):
+        # Find die already focused the corners
+        return self.autofocus_cb.isChecked() and not die_mode
+
+    def scan_ready(self, die_mode):
+        """
+        Can a scan start now? Tells the user why not
+        die_mode: scan the corners found by Find die
+        """
+        if not self.ac.is_idle():
+            return False
+        if die_mode and not self.panorama.die_setup_widget.corners_ready():
+            QMessageBox.warning(
+                self, "Find die first",
+                "Die mode scans the corners found by Find die."
+                " Run Find die first (again after changing objective)"
+                " or use the XY3P tab")
+            return False
+        return True
+
+    def confirm_scan(self, die_mode, find_first=False, find_exposure=False):
+        """
+        "Start scan?" with the scan / post processing settings
+        find_first: Find die runs first (Die mode Find + Scan)
+        find_exposure: ... and samples / locks the exposure
+        Returns True if confirmed
+        """
+        autofocus = self.scan_autofocus(die_mode)
+        auto_exposure = self.ac.auto_exposure_enabled() and not find_exposure
+        auto_color = self.ac.auto_color_enabled()
+        auto_color = False
+        mb_type = QMessageBox.question
+
+        warning = ""
+        if auto_exposure or auto_color:
+            warning = f"\n\nWARNING: you have automatic exposure ({auto_exposure}) and/or color correction ({auto_color}) enabled. This will lead to an inconsistent capture"
+            mb_type = QMessageBox.warning
+
+        if find_first:
+            warning += "\n\nDie corners: Find die runs first, then the scan starts"
+            if find_exposure:
+                warning += "\nExposure: sampled and locked by Find die"
+        elif die_mode:
+            level, text = self.panorama.die_setup_widget.freshness()
+            if level in ("warn", "bad"):
+                warning += "\n\nWARNING: " + text
                 mb_type = QMessageBox.warning
-
-            if die_mode:
-                level, text = self.panorama.die_setup_widget.freshness()
-                if level in ("warn", "bad"):
-                    warning += "\n\nWARNING: " + text
-                    mb_type = QMessageBox.warning
-                else:
-                    warning += "\n\nDie corners: " + text
-
-            scan_settings = "Scan settings:"
-            if die_mode:
-                scan_settings += "\nAutofocus corners: done by Find die"
             else:
-                scan_settings += "\nAutofocus corners: %s" % (autofocus, )
-            for summary in self.ac.scan.settings_summaries:
-                for line in summary():
-                    scan_settings += "\n" + line
+                warning += "\n\nDie corners: " + text
 
-            if self.stitch_gb.isChecked():
-                post_settings = "Post processing (stitching) settings:"
-                ippj = {}
-                self.update_ippj(ippj)
-                post_settings += "\nCloudStitch: %s" % (ippj["cloud_stitch"], )
-                post_settings += "\nFiji stitch: %s" % (ippj["fiji_stitch"], )
-                post_settings += "\nxystitch: %s" % (ippj["xystitch"]
-                                                     or "off", )
-                post_settings += "\nKeeping intermediate files: %s" % (
-                    ippj["keep_intermediates"], )
-                if ippj["write_html_viewer"]:
-                    post_settings += "\nWriting overview as HTML index"
-                if ippj["write_quick_pano"]:
-                    post_settings += "\nWriting overview as quick image stitch"
-                if ippj["write_snapshot_grid"]:
-                    post_settings += "\nWriting overview as grid image"
-            else:
-                post_settings = "Post processing (stitching) disabled"
+        scan_settings = "Scan settings:"
+        if die_mode:
+            scan_settings += "\nAutofocus corners: done by Find die"
+        else:
+            scan_settings += "\nAutofocus corners: %s" % (autofocus, )
+        for summary in self.ac.scan.settings_summaries:
+            for line in summary():
+                scan_settings += "\n" + line
 
-            ret = mb_type(
-                self, "Start scan?", "Start scan?%s\n\n%s\n\n%s" %
-                (warning, scan_settings, post_settings),
-                QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel)
-            if ret != QMessageBox.Yes:
-                return
+        if self.stitch_gb.isChecked():
+            post_settings = "Post processing (stitching) settings:"
+            ippj = {}
+            self.update_ippj(ippj)
+            post_settings += "\nCloudStitch: %s" % (ippj["cloud_stitch"], )
+            post_settings += "\nFiji stitch: %s" % (ippj["fiji_stitch"], )
+            post_settings += "\nxystitch: %s" % (ippj["xystitch"] or "off", )
+            post_settings += "\nKeeping intermediate files: %s" % (
+                ippj["keep_intermediates"], )
+            if ippj["write_html_viewer"]:
+                post_settings += "\nWriting overview as HTML index"
+            if ippj["write_quick_pano"]:
+                post_settings += "\nWriting overview as quick image stitch"
+            if ippj["write_snapshot_grid"]:
+                post_settings += "\nWriting overview as grid image"
+        else:
+            post_settings = "Post processing (stitching) disabled"
 
-            if autofocus:
-                self.afgo(self.panorama.active_planner_widget())
-            else:
-                self.panorama.go_current_pconfig()
+        ret = mb_type(
+            self, "Start scan?", "Start scan?%s\n\n%s\n\n%s" %
+            (warning, scan_settings, post_settings),
+            QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel)
+        return ret == QMessageBox.Yes
+
+    def start_scan(self, die_mode):
+        """
+        Start the confirmed scan (see scan_ready() / confirm_scan())
+        die_mode: the XY3P corners found by Find die, whatever tab is shown
+        """
+        if self.scan_autofocus(die_mode):
+            self.afgo(self.panorama.active_planner_widget())
+        elif die_mode:
+            self.panorama.go_current_pconfig(
+                planner=self.panorama.planner_widget_xy3p)
+        else:
+            self.panorama.go_current_pconfig()
 
     def ippj(self):
         ret = {}
@@ -1773,6 +1805,7 @@ class PanoramaTab(ArgusTab):
         self.die_setup_widget = DieSetupWidget(
             ac=self.ac,
             xy3p_corners=self.planner_widget_xy3p.peek_corners,
+            scan_widget=self.scan_widget,
             aname="die_setup",
             parent=self)
 
@@ -1808,12 +1841,15 @@ class PanoramaTab(ArgusTab):
             self.planner_tab_changed)
         self.planner_tab_changed()
 
-    def go_current_pconfig(self, callback_done=None, parent=None):
+    def go_current_pconfig(self, callback_done=None, parent=None,
+                           planner=None):
         """
         parent: reservation the caller holds for this scan (see ScanService.run())
+        planner: planner widget to scan, default active_planner_widget()
         """
-        planner_hconfig = self.active_planner_widget(
-        ).get_current_planner_hconfig()
+        if planner is None:
+            planner = self.active_planner_widget()
+        planner_hconfig = planner.get_current_planner_hconfig()
         if planner_hconfig is None:
             self.ac.log("Failed to get scan config :(")
             return

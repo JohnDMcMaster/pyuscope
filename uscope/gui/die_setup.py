@@ -19,7 +19,8 @@ HELP = """\
 1. Center the die lower left corner in the view, roughly in focus, with bare \
 substrate in the lower left of the view and the die toward the upper right
 2. Find die: finds the die corners and sets the XY3P corners. Doesn't scan
-3. Scan button below: scans the corners from the last Find die"""
+3. Scan button below: scans the corners from the last Find die
+Find + Scan: both, confirming the scan before Find die starts"""
 
 # result_freshness() level => label style
 FRESHNESS_STYLE = {
@@ -34,12 +35,21 @@ FRESHNESS_PERIOD = 5000
 
 
 class DieSetupWidget(AWidget):
-    def __init__(self, ac, xy3p_corners=None, aname=None, parent=None):
+    def __init__(self,
+                 ac,
+                 xy3p_corners=None,
+                 scan_widget=None,
+                 aname=None,
+                 parent=None):
         """
         xy3p_corners(): XY3P corners currently set ({name: (x, y)} or None)
+        scan_widget: PanoramaScanWidget for Find + Scan
         """
         super().__init__(ac=ac, aname=aname, parent=parent)
         self.xy3p_corners = xy3p_corners
+        self.scan_widget = scan_widget
+        # Find + Scan: scan once this Find die succeeds
+        self.scan_after = False
         self.host = QtScriptHost(parent=self)
         self.host.log_sig.connect(self.log_local)
         self.host.show_image_sig.connect(self.show_image)
@@ -67,6 +77,10 @@ class DieSetupWidget(AWidget):
         self.find_pb = QPushButton("Find die")
         self.find_pb.clicked.connect(self.find_clicked)
         hl.addWidget(self.find_pb)
+        self.find_scan_pb = QPushButton("Find + Scan")
+        self.find_scan_pb.clicked.connect(self.find_scan_clicked)
+        self.find_scan_pb.setVisible(self.scan_widget is not None)
+        hl.addWidget(self.find_scan_pb)
         self.stop_pb = QPushButton("Stop")
         self.stop_pb.setEnabled(False)
         self.stop_pb.clicked.connect(self.stop_clicked)
@@ -93,7 +107,7 @@ class DieSetupWidget(AWidget):
 
         self.input.configure(self.die_setup.config)
         if self.die_setup.load_error:
-            self.find_pb.setEnabled(False)
+            self.set_find_enabled(False)
             self.set_status(f"unavailable: {self.die_setup.load_error}")
         self.update_freshness()
 
@@ -125,25 +139,60 @@ class DieSetupWidget(AWidget):
         if log:
             self.ac.log("Die setup: " + s)
 
+    def set_find_enabled(self, enabled):
+        self.find_pb.setEnabled(enabled)
+        self.find_scan_pb.setEnabled(enabled)
+
     def find_clicked(self):
+        self.start_find()
+
+    def find_scan_clicked(self):
+        """
+        Find die then scan its corners: the scan is confirmed up front
+        """
         if self.running:
             return
         try:
-            self.die_setup.start(self.input.getValues())
-        except (ValueError, OperationBusy) as e:
+            values = self.input.getValues()
+        except ValueError as e:
             self.set_status(f"not started: {e}", log=True)
             return
+        if not self.ac.is_idle():
+            self.set_status("not started: microscope is busy", log=True)
+            return
+        if not self.scan_widget.confirm_scan(
+                die_mode=True,
+                find_first=True,
+                find_exposure=values.get("exposure") != "Keep current"):
+            return
+        if self.start_find(values):
+            self.scan_after = True
+
+    def start_find(self, values=None):
+        """Returns True if Find die started"""
+        if self.running:
+            return False
+        try:
+            if values is None:
+                values = self.input.getValues()
+            self.die_setup.start(values)
+        except (ValueError, OperationBusy) as e:
+            self.set_status(f"not started: {e}", log=True)
+            return False
         self.log_widget.clear()
-        self.find_pb.setEnabled(False)
+        self.set_find_enabled(False)
         self.stop_pb.setEnabled(True)
         self.set_status("running")
         self.update_freshness()
+        return True
 
     def stop_clicked(self):
         self.die_setup.stop()
 
     def plugin_done(self, plugin):
-        self.find_pb.setEnabled(not self.die_setup.load_error)
+        scan = self.scan_after
+        self.scan_after = False
+        self.set_find_enabled(not self.die_setup.load_error)
         self.stop_pb.setEnabled(False)
         self.update_freshness()
         last = self.die_setup.status()["last"]
@@ -152,12 +201,31 @@ class DieSetupWidget(AWidget):
             self.set_status(
                 "die %0.3f x %0.3f mm, rotation %0.2f deg. XY3P corners set: press Scan below to image it"
                 % (s["width"], s["height"], s["rotation"]))
+            if scan:
+                self.scan_found()
             return
         self.set_status(f"failed: {last['error']}")
         text = str(last["error"])
         if last["debug_dir"]:
             text += "\n\nViews and die masks: %s" % last["debug_dir"]
         QMessageBox.warning(self, "Die setup failed", text)
+
+    def scan_found(self):
+        """
+        Find + Scan: Find die succeeded and released the microscope
+        Same checks as the Scan button, already confirmed
+        """
+        if not self.scan_widget.scan_ready(die_mode=True):
+            self.set_status("Find die done, scan not started", log=True)
+            return
+        level, text = self.freshness()
+        if level != "ok":
+            self.set_status("Find die done, scan not started: " + text,
+                            log=True)
+            QMessageBox.warning(self, "Scan not started", text)
+            return
+        self.set_status("Find die done, scanning", log=True)
+        self.scan_widget.start_scan(die_mode=True)
 
     def show_image(self, im, title):
         ImageViewerDialog(im, title=title, parent=self).show()

@@ -293,6 +293,110 @@ class TestArgusGui(unittest.TestCase):
             release.set()
             plugin.__dict__.pop("run_test", None)
 
+    def test_die_find_scan(self):
+        """
+        Find + Scan: scan confirmed up front, started once Find die is done
+        and has released the microscope. Script mocked
+        """
+        from unittest import mock
+        from uscope.gui import imaging as imaging_mod
+        ac = self.mw.ac
+        panorama = self.mw.panoramaTab
+        widget = panorama.die_setup_widget
+        plugin = widget.die_setup.runner.plugin
+        release = threading.Event()
+        entered = threading.Event()
+        fail = []
+
+        def run_test():
+            entered.set()
+            while not release.wait(0.05):
+                plugin.check_running()
+            if fail:
+                plugin.fail("No die")
+            plugin.summary = {"width": 2.0, "height": 2.0, "rotation": 0.0}
+            plugin.planner_set_xy3p_corners({
+                "ll": {"x": 1.0, "y": 1.0, "z": 0.0},
+                "ul": {"x": 1.0, "y": 3.0, "z": 0.0},
+                "lr": {"x": 3.0, "y": 1.0, "z": 0.0},
+            })
+
+        def wait_done():
+            deadline = time.time() + 30
+            while widget.running or widget.stop_pb.isEnabled():
+                self.assertLess(time.time(), deadline, "die setup hung")
+                app.processEvents()
+                time.sleep(0.05)
+
+        texts = []
+        answer = []
+
+        def fake_box(_parent, _title, text, *_args):
+            texts.append(text)
+            return answer[0]
+
+        scans = []
+
+        def go_current_pconfig(planner=None, **_kwargs):
+            # Find die's reservation is released by now
+            scans.append((planner, ac.is_idle(), widget.running))
+
+        plugin.run_test = run_test
+        panorama.planner_widget_tabs.setCurrentWidget(widget)
+        try:
+            with mock.patch.object(imaging_mod.QMessageBox, "question",
+                                   fake_box), mock.patch.object(
+                                       imaging_mod.QMessageBox, "warning",
+                                       fake_box), mock.patch.object(
+                                           panorama, "go_current_pconfig",
+                                           go_current_pconfig):
+                # Cancelled: Find die doesn't run either
+                answer[:] = [imaging_mod.QMessageBox.Cancel]
+                widget.find_scan_clicked()
+                self.assertEqual(len(texts), 1)
+                self.assertIn("Find die runs first", texts[0])
+                self.assertIn("Autofocus corners: done by Find die", texts[0])
+                self.assertFalse(widget.running)
+
+                # Confirmed before Find die starts, no second prompt
+                answer[:] = [imaging_mod.QMessageBox.Yes]
+                widget.find_scan_clicked()
+                self.assertTrue(entered.wait(10))
+                self.assertEqual(len(texts), 2)
+                self.assertTrue(widget.running)
+                self.assertFalse(widget.find_scan_pb.isEnabled())
+                # Scans the found XY3P corners whatever tab is shown
+                panorama.planner_widget_tabs.setCurrentWidget(
+                    panorama.planner_widget_xy2p)
+                release.set()
+                wait_done()
+                self.assertEqual(len(texts), 2)
+                self.assertEqual(scans,
+                                 [(panorama.planner_widget_xy3p, True, False)])
+                self.assertIn("scanning", widget.status_l.text())
+                self.assertTrue(widget.find_scan_pb.isEnabled())
+
+                # Find die fails: no scan, the error is shown
+                scans.clear()
+                release.clear()
+                entered.clear()
+                fail.append(True)
+                panorama.planner_widget_tabs.setCurrentWidget(widget)
+                widget.find_scan_clicked()
+                self.assertTrue(entered.wait(10))
+                with mock.patch("uscope.gui.die_setup.QMessageBox") as mb:
+                    release.set()
+                    wait_done()
+                    mb.warning.assert_called_once()
+                self.assertEqual(scans, [])
+                self.assertIn("failed: No die", widget.status_l.text())
+                self.assertFalse(widget.scan_after)
+        finally:
+            release.set()
+            plugin.__dict__.pop("run_test", None)
+            panorama.planner_widget_tabs.setCurrentWidget(
+                panorama.planner_widget_xy3p)
+
     def test_cache_roundtrip(self):
         """Snapshot and scan widgets share cachej["imaging"]"""
         imaging = self.mw.snapshot_widget
