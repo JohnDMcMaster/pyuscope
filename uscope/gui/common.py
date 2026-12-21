@@ -10,6 +10,7 @@ from uscope.app.argus.threads import QMotionThread, QImageProcessingThread, QJoy
 from uscope.threads import ShutdownPhase
 from uscope.joystick import JoystickNotFound
 from uscope.microscope import Microscope
+from uscope.operations import ALL, OperationBusy, Operations
 from uscope.scan_runner import ScanRunner
 from uscope.kinematics import Kinematics
 from uscope.motion.hal import HomingAborted
@@ -270,7 +271,7 @@ class ArgusCommon(QObject, SessionGeometry):
     # (wh, persist, (result list, threading.Event)), see set_camera_resolution()
     setCameraResolution = pyqtSignal(object, bool, object)
     # list of scan hconfigs, see ScriptingPlugin.run_planner_hconfig()
-    runPlannerHConfigs = pyqtSignal(object)
+    runPlannerHConfigs = pyqtSignal(object, object)
     # dict, see ScriptingPlugin.planner_set_xy3p_corners()
     setPlannerXY3PCorners = pyqtSignal(object)
 
@@ -287,6 +288,7 @@ class ArgusCommon(QObject, SessionGeometry):
         self.capture_modifiers = {}
         # see register_busy_source()
         self.busy_sources = []
+        self.operations = Operations()
         # see register_status_source()
         self.status_sources = {}
         # Snapshot / video record controls (ImagingTaskWidget), set by the
@@ -387,6 +389,8 @@ class ArgusCommon(QObject, SessionGeometry):
                                                   ac=self)
 
         self.scan_runner = ScanRunner(self, scan_dir=self.aconfig.scan_dir())
+        self.operations.add_source(
+            lambda: ("A scan is running", ALL) if self.is_planner_running() else None)
         self.scan = ScanService(self)
         # motion.progress = self.hal_progress
         self.motion_thread = QMotionThread(ac=self)
@@ -780,7 +784,17 @@ class ArgusCommon(QObject, SessionGeometry):
         assert name not in self.status_sources, name
         self.status_sources[name] = status_ts
 
-    def is_idle(self):
+    def reserve_script(self, job, parent=None):
+        return self.operations.reserve("script",
+                                       f"{type(job).__name__} is running",
+                                       parent=parent)
+
+    def is_idle(self, parent=None):
+        try:
+            self.operations.check(parent=parent)
+        except OperationBusy as e:
+            self.log(str(e))
+            return False
         for busy in self.busy_sources:
             msg = busy()
             if msg:
@@ -795,7 +809,9 @@ class ArgusCommon(QObject, SessionGeometry):
         # It is not always possible to recover a motion controller crash without re-homing (ex: LIP-X1)
         # We also have seen some transient serial errors but full crashes seem to be pretty rare
         if self.motion_thread and self.motion_thread.motion is None:
-            raise ArgusShutdown("Motion thread crashed")
+            cause = self.motion_thread.dead
+            raise ArgusShutdown("Motion thread crashed" +
+                                (f": {cause}" if cause else ""))
         # In theory we can fairly quickly restart camera on disconnect
         if self.vidpip and not self.vidpip.ok:
             # raise ArgusShutdown("Video pipeline crashed")
@@ -857,10 +873,12 @@ class ArgusCommon(QObject, SessionGeometry):
     def set_um_per_pixel_raw_1x(self, val):
         self.microscope.objective_state.set_um_per_pixel_raw_1x(val)
 
-    def run_planner_hconfigs(self, hconfigs):
-        self.runPlannerHConfigs.emit(list(hconfigs))
+    def run_planner_hconfigs(self, hconfigs, parent=None):
+        self.runPlannerHConfigs.emit(list(hconfigs), parent)
 
     def set_planner_xy3p_corners(self, corners):
+        if self.scan.planner is None:
+            raise RuntimeError("XY3P planner unavailable: load the Panorama tab")
         self.setPlannerXY3PCorners.emit(dict(corners))
 
     def is_planner_running(self):

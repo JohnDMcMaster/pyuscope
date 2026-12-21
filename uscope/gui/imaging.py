@@ -5,6 +5,7 @@ from uscope.gui.widgets import AWidget, ArgusTab, StackingWidget, StabilizationW
 from uscope.gui.video_record import VideoRecordWidget
 from uscope.gui.die_setup import DieSetupWidget
 from uscope.motion import motion_util
+from uscope.operations import OperationBusy
 from uscope.scan_util import out_dir_config_to_dir
 from uscope import fiji_stitch
 from uscope.planner import xy3p
@@ -753,7 +754,7 @@ class XYPlanner2PWidget(PlannerWidget):
             def connect_corner_widget(corner_name, ):
                 def go_clicked():
                     pos = self.get_corner_move_pos(corner_name)
-                    if pos is not None:
+                    if pos is not None and self.ac.is_idle():
                         self.ac.motion_thread.move_absolute(pos)
 
                 self.corner_widgets[corner_name]["pb"].clicked.connect(
@@ -959,7 +960,7 @@ class XYPlanner3PWidget(PlannerWidget):
 
             def go_clicked():
                 pos = self.get_corner_move_pos(corner_name)
-                if pos is not None:
+                if pos is not None and self.ac.is_idle():
                     self.ac.motion_thread.move_absolute(pos)
 
             pb_go.clicked.connect(go_clicked)
@@ -1245,39 +1246,67 @@ class PanoramaScanWidget(AWidget):
         self.go_pause_pb.setText("Pause" if running else "Scan")
 
     def afgo(self, planner_widget):
+        # Corner autofocus is part of the scan: reserve until the scan starts
+        try:
+            op = self.ac.operations.reserve("scan", "A scan is starting")
+        except OperationBusy as e:
+            self.ac.log(str(e))
+            return
+        # Keyboard / joystick jogs aren't admitted: drop them like a scan does
+        self.ac.motion_thread.jog_enable(False)
+
         def offload(ac):
             # Corner widgets live in the GUI thread
-            def gui_call(emit, corner_name):
+            def gui_call(emit, **kwargs):
                 done = threading.Event()
-                emit(corner_name=corner_name, done=done)
+                emit(done=done, **kwargs)
                 done.wait()
 
-            xy3p.autofocus_corners_then(
-                self.ac.microscope,
-                go_corner=lambda corner_name: gui_call(
-                    planner_widget.emit_go_corner, corner_name),
-                autofocus=lambda: self.ac.image_processing_thread.auto_focus(
-                    objective_config=self.ac.objective_config(), block=True),
-                set_corner=lambda corner_name: gui_call(
-                    planner_widget.emit_click_corner, corner_name),
-                then=self.panorama.emit_go_current_pconfig,
-                corner_names=planner_widget.af_corners())
+            def autofocus():
+                self.ac.image_processing_thread.auto_focus(
+                    objective_config=self.ac.objective_config(), block=True)
 
-        self.ac.task_thread.offload(offload)
+            try:
+                xy3p.autofocus_corners_then(
+                    self.ac.microscope,
+                    go_corner=lambda corner_name: gui_call(
+                        planner_widget.emit_go_corner,
+                        corner_name=corner_name),
+                    autofocus=autofocus,
+                    set_corner=lambda corner_name: gui_call(
+                        planner_widget.emit_click_corner,
+                        corner_name=corner_name),
+                    then=lambda: gui_call(
+                        self.panorama.emit_go_current_pconfig, parent=op),
+                    corner_names=planner_widget.af_corners())
+            finally:
+                op.release()
+                # A started scan re-enables jogging when done
+                if not self.ac.scan_runner.is_running():
+                    self.ac.motion_thread.jog_enable(True)
+
+        try:
+            self.ac.task_thread.offload(offload)
+        except BaseException:
+            op.release()
+            self.ac.motion_thread.jog_enable(True)
+            raise
 
     def go_pause_clicked(self):
         # CNC already running? pause/continue
-        scan_runner = self.ac.scan_runner
-        if scan_runner.is_running():
+        scan = self.ac.scan
+        if scan.is_running():
             # Pause
-            if scan_runner.is_paused():
+            if scan.is_paused():
                 self.go_pause_pb.setText("Pause")
-                scan_runner.unpause()
+                scan.unpause()
             else:
                 self.go_pause_pb.setText("Continue")
-                scan_runner.pause()
+                scan.pause()
         # Go go go!
         else:
+            if not self.ac.is_idle():
+                return
             die_mode = self.panorama.die_mode()
             if die_mode and not self.panorama.die_setup_widget.corners_ready(
             ):
@@ -1464,7 +1493,8 @@ class ImagingTaskWidget(AWidget):
             )
             return
 
-        # self.ac.log('Requesting snapshot')
+        if not self.ac.is_idle():
+            return
         # Disable until snapshot is completed
         self.snapshot_pb.setEnabled(False)
         self.taking_snapshot = True
@@ -1685,7 +1715,10 @@ class PanoramaTab(ArgusTab):
         layout.addStretch()
         self.setLayout(layout)
 
-    def go_current_pconfig(self, callback_done=None):
+    def go_current_pconfig(self, callback_done=None, parent=None):
+        """
+        parent: reservation the caller holds for this scan (see ScanService.run())
+        """
         planner_hconfig = self.active_planner_widget(
         ).get_current_planner_hconfig()
         if planner_hconfig is None:
@@ -1696,14 +1729,23 @@ class PanoramaTab(ArgusTab):
         del planner_hconfig["pconfig"]["imager"]["properties"]
         if callback_done:
             planner_hconfig["callback_done"] = callback_done
-        self.ac.scan.run([planner_hconfig])
+        self.ac.scan.run([planner_hconfig], parent=parent)
 
-    def emit_go_current_pconfig(self, callback_done=None):
-        self.go_current_pconfig_signal.emit((callback_done, ))
+    def emit_go_current_pconfig(self, callback_done=None, parent=None,
+                                done=None):
+        """
+        done: threading.Event set once the scan was started or refused
+        """
+        self.go_current_pconfig_signal.emit((callback_done, parent, done))
 
     def go_current_pconfig_slot(self, args):
-        callback_done, = args
-        self.go_current_pconfig(callback_done=callback_done)
+        callback_done, parent, done = args
+        try:
+            self.go_current_pconfig(callback_done=callback_done,
+                                    parent=parent)
+        finally:
+            if done:
+                done.set()
 
     def die_mode(self):
         return self.planner_widget_tabs.currentWidget(

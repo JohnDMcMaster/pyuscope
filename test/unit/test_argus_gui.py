@@ -93,6 +93,30 @@ class TestArgusGui(unittest.TestCase):
             imaging.taking_snapshot = False
         self.assertTrue(ac.is_idle())
 
+    def test_scan_and_script_ownership(self):
+        from unittest.mock import patch
+        ac = self.mw.ac
+        with patch.object(ac.scan_runner, "is_running", return_value=True):
+            self.assertFalse(ac.is_idle())
+            with self.assertRaisesRegex(RuntimeError, "scan"):
+                ac.reserve_script(self)
+        with ac.reserve_script(self) as script:
+            self.assertFalse(ac.is_idle())
+            self.assertTrue(ac.is_idle(parent=script))
+            with patch.object(ac.scan_runner, "run") as run:
+                ac.scan.run([{"pconfig": {}}], parent=script)
+                run.assert_called_once()
+                ac.scan._queue_done([])
+        self.assertFalse(ac.is_idle(parent=script))
+        self.assertTrue(ac.is_idle())
+
+    def test_missing_planner(self):
+        from unittest.mock import patch
+        ac = self.mw.ac
+        with patch.object(ac.scan, "planner", None):
+            with self.assertRaisesRegex(RuntimeError, "planner unavailable"):
+                ac.set_planner_xy3p_corners({})
+
     def test_scan_done_stitch(self):
         ac = self.mw.ac
         self.assertTrue(ac.stitcher_thread.isRunning())
@@ -315,22 +339,100 @@ class TestArgusGui(unittest.TestCase):
             ac.motion_thread.command("update_pos_cache", block=True)
 
         ac.image_processing_thread.auto_focus = auto_focus
-        panorama.emit_go_current_pconfig = lambda: went.append(True)
+        busy = []
+
+        def go(parent, done):
+            # The scan starts under the corner autofocus reservation
+            busy.append(ac.operations.busy_reason())
+            ac.operations.check(parent=parent)
+            busy.append(ac.motion_thread._jog_enabled)
+            went.append(parent)
+            done.set()
+
+        panorama.emit_go_current_pconfig = go
         try:
             panorama.scan_widget.afgo(planner)
+            # Corner autofocus owns the stage: other starts and jogs refused
+            self.assertFalse(ac.is_idle())
+            with self.assertRaisesRegex(RuntimeError, "scan"):
+                ac.reserve_script(self)
             deadline = time.time() + 30
-            while not went:
+            while not went or ac.operations.busy_reason():
                 self.assertLess(time.time(), deadline, "afgo timed out")
                 app.processEvents()
                 time.sleep(0.01)
         finally:
             del ac.image_processing_thread.auto_focus
             del panorama.emit_go_current_pconfig
+        self.assertEqual(busy, ["A scan is starting", False])
+        # No scan started (stubbed): jogging is back
+        self.assertTrue(ac.motion_thread._jog_enabled)
         self.assertEqual(visited, [(corners[name]["x"], corners[name]["y"])
                                    for name in xy3p.AF_CORNER_NAMES])
         for i, name in enumerate(xy3p.AF_CORNER_NAMES):
             pos = planner.get_corner_widget_pos(name)
             self.assertAlmostEqual(pos["z"], 0.01 * (i + 1))
+
+    def test_afgo_busy(self):
+        ac = self.mw.ac
+        panorama = self.mw.panoramaTab
+        with ac.reserve_script(self):
+            panorama.scan_widget.afgo(panorama.planner_widget_xy3p)
+            self.assertTrue(ac.motion_thread._jog_enabled)
+        self.assertTrue(ac.is_idle())
+
+    def test_afgo_stop(self):
+        """A stop during corner autofocus releases the reservation"""
+        from uscope.microscope import MicroscopeStop
+        ac = self.mw.ac
+        panorama = self.mw.panoramaTab
+
+        def auto_focus(objective_config, block):
+            raise MicroscopeStop()
+
+        ac.image_processing_thread.auto_focus = auto_focus
+        try:
+            panorama.scan_widget.afgo(panorama.planner_widget_xy3p)
+            deadline = time.time() + 30
+            while ac.operations.busy_reason():
+                self.assertLess(time.time(), deadline, "afgo timed out")
+                app.processEvents()
+                time.sleep(0.01)
+        finally:
+            del ac.image_processing_thread.auto_focus
+        self.assertTrue(ac.motion_thread._jog_enabled)
+
+    def test_corner_moveto_busy(self):
+        from unittest.mock import patch
+        ac = self.mw.ac
+        planner = self.mw.panoramaTab.planner_widget_xy3p
+        planner.set_corners({"ll": {"x": 0.1, "y": 0.1, "z": 0.0}})
+        with patch.object(ac.motion_thread, "move_absolute") as move:
+            with ac.reserve_script(self):
+                planner.corner_widgets["ll"]["pb_go"].click()
+            move.assert_not_called()
+            planner.corner_widgets["ll"]["pb_go"].click()
+            move.assert_called_once()
+
+    def test_script_image_while_reserved(self):
+        """A script's own captures aren't refused by its reservation"""
+        from uscope.scripting import ScriptingPlugin, ScriptHost
+        ac = self.mw.ac
+        got = []
+
+        class Plugin(ScriptingPlugin):
+
+            def run_test(self):
+                got.append(ac.operations.busy_reason())
+                got.append(self.image(wait_imaging_ok=False).size)
+
+        plugin = Plugin(session=ac, host=ScriptHost())
+        plugin.start()
+        plugin.join(timeout=30)
+        self.assertTrue(plugin.succeeded(), plugin.result_message)
+        self.assertEqual(got[0], "Plugin is running")
+        self.assertEqual(len(got[1]), 2)
+        self.assertTrue(ac.is_idle())
 
     def menu_texts(self, menu):
         return [a.text() for a in menu.actions() if a.text()]

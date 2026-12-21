@@ -38,6 +38,31 @@ class ScanRunnerListener:
         pass
 
 
+def complete_hconfig(hconfig, result):
+    """
+    Deliver hconfig["callback_done"](result=...), if any
+    Callback exceptions are logged, not raised: they must not stop the queue
+    or cause the callback to be called again
+    """
+    callback = hconfig.get("callback_done")
+    if not callback:
+        return
+    try:
+        callback(result=result)
+    except Exception:
+        print("WARNING: scan callback_done raised")
+        traceback.print_exc()
+
+
+def complete_hconfigs(hconfigs, result):
+    """
+    Give requests that will never run a terminal result
+    result: ex {"result": "busy"}. Each callback gets its own copy
+    """
+    for hconfig in hconfigs:
+        complete_hconfig(hconfig, dict(result))
+
+
 class ScanRunner:
     def __init__(self, session, scan_dir):
         """
@@ -56,6 +81,9 @@ class ScanRunner:
         self.bench = None
         self.log_fd_scan = None
         self.restore_properties = None
+        # Shutdown requested: don't start (more) planners
+        self._cancel = threading.Event()
+        self._stopped = None
 
     def log(self, msg=""):
         self.microscope.log(msg)
@@ -97,43 +125,71 @@ class ScanRunner:
     def run(self, hconfigs, dry=False, abort_on_failure=True):
         """
         Queue hconfigs and start running them
-        Each hconfig["callback_done"](result=...) is called when it finishes
+        Each hconfig["callback_done"](result=...) is called exactly once:
+            when it finishes, is skipped ("skipped": queue aborted / "stopped"),
+            or before raising here ("busy", "init_failure")
         abort_on_failure: stop the queue at the first scan that doesn't complete ok
+        Doesn't wait for motion: the scan thread waits for the stage to be idle
         """
         hconfigs = list(hconfigs)
         if not hconfigs:
             return
-        if self.is_running():
-            raise RuntimeError("Planner is already running")
-        if self.session.imager_properties.auto_exposure_enabled():
-            self.log(
-                "WARNING: auto-exposure is enabled. This may result in an unevently exposed panorama"
-            )
-        # If user had started some movement before hitting run wait until its done
-        self.microscope.motion_thread.wait_idle()
         with self.lock:
-            if self.thread is not None:
-                raise RuntimeError("Planner is already running")
-            self.restore_properties = None
-            if not dry:
-                self.restore_properties = self.session.imager.get_properties()
-                if not os.path.exists(self.scan_dir):
-                    os.mkdir(self.scan_dir)
-            self.microscope.motion_thread.jog_enable(False)
-            self.thread = threading.Thread(target=self._run_queue,
-                                           args=(hconfigs, dry,
-                                                 abort_on_failure),
-                                           name="scan-runner",
-                                           daemon=True)
-            self.thread.start()
+            busy = self.thread is not None
+            if not busy:
+                # Reserve before anything that can fail or block
+                self.thread = threading.Thread(target=self._run_queue,
+                                               args=(hconfigs, dry,
+                                                     abort_on_failure),
+                                               name="scan-runner",
+                                               daemon=True)
+                # Cover the entire queue, including startup and gaps between
+                # planners. A later queue gets a fresh event.
+                self._stopped = threading.Event()
+                self.microscope.stop_register_event(self._stopped)
+        if busy:
+            complete_hconfigs(hconfigs, {"result": "busy"})
+            raise RuntimeError("Planner is already running")
+        jog_disabled = False
+        try:
+            if self.session.imager_properties.auto_exposure_enabled():
+                self.log(
+                    "WARNING: auto-exposure is enabled. This may result in an unevently exposed panorama"
+                )
+            with self.lock:
+                self.restore_properties = None
+                if not dry:
+                    self.restore_properties = self.session.imager.get_properties(
+                    )
+                    if not os.path.exists(self.scan_dir):
+                        os.mkdir(self.scan_dir)
+                self.microscope.motion_thread.jog_enable(False)
+                jog_disabled = True
+                self.thread.start()
+        except BaseException as e:
+            with self.lock:
+                self.microscope.stop_unregister(self._stopped)
+                self.thread = None
+                self.restore_properties = None
+            if jog_disabled:
+                self.microscope.motion_thread.jog_enable(True)
+            self.log(f"WARNING: scan startup failed: {e}")
+            complete_hconfigs(hconfigs, {
+                "result": "init_failure",
+                "exception": e
+            })
+            raise
 
     def join(self, timeout=None):
         thread = self.thread
-        if thread is not None:
+        # Not started yet: reserved by run()
+        if thread is not None and thread.is_alive():
             thread.join(timeout=timeout)
 
     def shutdown_request(self, phase):
         with self.lock:
+            # Don't start a planner still waiting for motion
+            self._cancel.set()
             if self.planner:
                 self.planner.shutdown_request(phase)
 
@@ -169,42 +225,77 @@ class ScanRunner:
     Scan thread
     """
 
+    def _wait_motion_idle(self):
+        """
+        If user had started some movement before hitting run wait until its done
+        Returns False if STOP or shutdown was requested meanwhile
+        """
+        motion_thread = self.microscope.motion_thread
+        while not self._stopped.is_set() and not self._cancel.is_set():
+            if motion_thread.wait_idle(timeout=0.1):
+                return not (self._stopped.is_set() or self._cancel.is_set())
+            if motion_thread.dead is not None:
+                self.log(f"Cannot start scan: {motion_thread.dead}")
+                return False
+        return False
+
+    def _restore_properties(self):
+        # Restore defaults between each run
+        # Ex: if HDR doesn't clean up simplifies things
+        if not self.restore_properties:
+            return
+        try:
+            self.session.imager.set_properties(self.restore_properties)
+        except Exception as e:
+            self.log(f"WARNING: failed to restore imager properties: {e}")
+            traceback.print_exc()
+
     def _run_queue(self, hconfigs, dry, abort_on_failure):
         results = []
-        # The last callback must run after cleanup: callers may queue another scan from it
-        pending_callback = None
+        # (hconfig, result) not yet delivered. Popped before the call: exactly once
+        # The last callbacks must run after cleanup: callers may queue another scan from them
+        pending = []
+        unrun = {"result": "skipped"}
+
+        def deliver():
+            while pending:
+                complete_hconfig(*pending.pop(0))
+
         try:
+            if not self._wait_motion_idle():
+                self.log("Scan stopped before starting")
+                unrun = {"result": "stopped"}
+                return
             for hconfig in hconfigs:
-                if pending_callback:
-                    pending_callback()
-                    pending_callback = None
-                result = self._run_hconfig(hconfig, dry)
+                deliver()
+                if self._cancel.is_set() or self._stopped.is_set():
+                    unrun = {"result": "stopped"}
+                    break
+                try:
+                    result = self._run_hconfig(hconfig, dry)
+                finally:
+                    self._restore_properties()
                 results.append(result)
-                # Restore defaults between each run
-                # Ex: if HDR doesn't clean up simplifies things
-                if self.restore_properties:
-                    self.session.imager.set_properties(
-                        self.restore_properties)
                 self._notify("scan_done", hconfig, result)
-                callback = hconfig.get("callback_done")
-                if callback:
-                    pending_callback = lambda callback=callback, result=result: callback(
-                        result=result)
+                pending.append((hconfig, result))
                 if result.get("hard_fail"):
                     break
                 if result["result"] != "ok" and abort_on_failure:
                     break
         finally:
             with self.lock:
+                self.microscope.stop_unregister(self._stopped)
+                self.microscope.motion_thread.jog_enable(True)
                 self.thread = None
                 self.planner = None
                 self.hconfig = None
                 self.progress = None
                 self.restore_properties = None
-            self.microscope.motion_thread.jog_enable(True)
             self._notify("queue_done", results)
-            if pending_callback:
-                pending_callback()
+            # Includes the one in progress if something unexpected escaped
+            for hconfig in hconfigs[len(results):]:
+                pending.append((hconfig, dict(unrun)))
+            deliver()
 
     def _run_hconfig(self, hconfig, dry):
         ret = {"result": None}
@@ -227,21 +318,20 @@ class ScanRunner:
                 self.log("Run aborted: requested HDR but auto-exposure enabled")
                 ret["result"] = "init_failure"
                 return ret
-            if not dry:
+            if dry:
+                log_fd_scan = StringIO()
+            else:
                 os.mkdir(out_dir)
+                log_fd_scan = open(os.path.join(out_dir, "uscan.log"), "w")
         except Exception as e:
             self.log(f"WARNING: scan setup failed: {e}")
             traceback.print_exc()
-            return {"result": "init_failure", "hard_fail": True}
+            return {"result": "init_failure", "hard_fail": True, "exception": e}
 
         with self.lock:
             self.hconfig = hconfig
             self.progress = {}
-            if dry:
-                self.log_fd_scan = StringIO()
-            else:
-                self.log_fd_scan = open(os.path.join(out_dir, "uscan.log"),
-                                        "w")
+            self.log_fd_scan = log_fd_scan
         self._notify("scan_started", hconfig)
         try:
             self.log('Initializing planner!')
@@ -259,6 +349,8 @@ class ScanRunner:
                 self.planner = planner
             self.log(f"Planner: running to {out_dir}")
             b = Benchmark()
+            if self._stopped.is_set() or self._cancel.is_set():
+                raise MicroscopeStop()
             ret["meta"] = planner.run()
             ret["result"] = "ok"
             b.stop()

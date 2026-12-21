@@ -197,7 +197,7 @@ class AMainWindow(QMainWindow):
 
         motion_thread = self.ac.motion_thread
         # deleted during shutdown => can lead to crash during shutdown
-        if motion_thread:
+        if motion_thread and motion_thread.idle.is_set() and not motion_thread.qsize():
             motion_thread.update_pos_cache()
 
         # FIXME: maybe better to do this with events

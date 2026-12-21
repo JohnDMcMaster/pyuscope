@@ -15,9 +15,11 @@ Session interface used here:
     image_save_extension()
     set_um_per_pixel_raw_1x(val)
     apply_capture_format_override(fmt)
-    run_planner_hconfigs(hconfigs)
+    run_planner_hconfigs(hconfigs[, parent])
     set_planner_xy3p_corners(corners)
     imager_properties
+    reserve_script(job, parent=None) (optional): uscope.operations
+        reservation held while a script runs. Its scans pass it as parent
 
 Front end specific behavior (where logs go, how images are shown, prompting the user)
 is provided by a ScriptHost
@@ -164,6 +166,7 @@ class ScriptJob:
         self.host = host
         self.se = None
         self._thread = None
+        self._operation = None
         self.ident = None
         # Graceful shutdown request
         self._running = threading.Event()
@@ -176,10 +179,12 @@ class ScriptJob:
         self.result_message = None
         self._running.set()
 
-    def start(self):
+    def start(self, parent=None):
         """
         Run in a new thread
         A plugin may be started again once the previous run is done
+        parent: operation the caller already holds for this run
+        Raises OperationBusy if the session refuses the script
         """
         if self._thread is not None:
             # done() is reported just before the thread exits
@@ -189,7 +194,20 @@ class ScriptJob:
         self._thread = threading.Thread(target=self.run,
                                         name="script",
                                         daemon=True)
-        self._thread.start()
+        try:
+            reserve = getattr(self.session, "reserve_script", None)
+            if reserve and not isinstance(self, InstrumentScriptPlugin):
+                self._operation = reserve(self, parent=parent)
+            self._thread.start()
+        except BaseException:
+            self._thread = None
+            self._release_operation()
+            raise
+
+    def _release_operation(self):
+        if self._operation is not None:
+            self._operation.release()
+            self._operation = None
 
     def is_alive(self):
         return self._thread is not None and self._thread.is_alive()
@@ -280,8 +298,10 @@ class ScriptJob:
             self.result_message = "Aborted"
         # Full microscope stop
         # Closer to estop
-        # Don't clean up
+        # Don't clean up: only restore temporary non-motion state (stop_cleanup)
         except MicroscopeStop:
+            self.wrap_cleanup("Stopped. Restoring imaging state",
+                              cleanup=self.stop_cleanup)
             self._succeeded = False
             self.result_message = "Aborted"
         # Test unstable and force killed
@@ -302,17 +322,20 @@ class ScriptJob:
         finally:
             self._running.clear()
             if top_level:
+                self._release_operation()
                 self.host.done(self)
 
-    def wrap_cleanup(self, msg):
+    def wrap_cleanup(self, msg, cleanup=None):
         self.tend = time.time()
+        if cleanup is None:
+            cleanup = self.cleanup
         try:
             self._running.set()
             self.log(msg)
             self.log("Completed after %s" %
                      time_str_1dec(self.tend - self.tstart))
             try:
-                self.cleanup()
+                cleanup()
             except Exception as _e:
                 self.log("Script generated unhandled exception in cleanup")
                 print("Script generated unhandled exception in cleanup")
@@ -321,6 +344,14 @@ class ScriptJob:
             self._running.clear()
 
     def cleanup(self):
+        pass
+
+    def stop_cleanup(self):
+        """
+        Called instead of cleanup() after a microscope STOP
+        Only restore temporary imaging / lighting state changed by the job
+        Never move the stage or start other hardware actions here
+        """
         pass
 
     def run_job(self):
@@ -585,6 +616,7 @@ class ScriptJob:
                 Default: take from GUI? Might not do that right now...
         """
 
+        hconfig = dict(hconfig)
         if hconfig.get("callback_done") is None:
             if cbsync is None:
                 cbsync = CBSync(block=True)
@@ -598,11 +630,16 @@ class ScriptJob:
             #assert "extension" in hconfig, "FIXME"
         except Exception as e:
             raise Exception(f"hconfig failed to validate: {e}")
-        self.session.run_planner_hconfigs([hconfig])
+        self.check_running()
+        if self._operation is None:
+            self.session.run_planner_hconfigs([hconfig])
+        else:
+            self.session.run_planner_hconfigs([hconfig], parent=self._operation)
 
         if cbsync is not None:
             # should be a single JSON object in the callback
-            return cbsync.check_return_kw1()
+            # STOP / script abort raise here. A script abort doesn't stop the scan
+            return cbsync.check_return_kw1(check=self.check_running)
 
     def planner_set_xy3p_corners(self, corners):
         """
@@ -926,6 +963,7 @@ class ScriptingPlugin(ScriptJob):
         -Cleanup / stop doesn't work correctly
         """
         p = plugin.Plugin(session=self.session, host=self.host)
+        p._operation = self._operation
         p.check_running = self.check_running
         p.run(input_=input_, button_value=button_value, top_level=False)
 
@@ -1153,13 +1191,16 @@ class ScriptRunner:
     def is_running(self):
         return self.plugin is not None and self.plugin.is_alive()
 
-    def run(self, input_=None):
+    def run(self, input_=None, parent=None):
+        """
+        parent: see ScriptJob.start()
+        """
         assert self.plugin, "No script loaded"
         if self.is_running():
             raise RuntimeError("Script is already running")
         self.plugin.reset()
         self.plugin._input = input_ if input_ is not None else {}
-        self.plugin.start()
+        self.plugin.start(parent=parent)
 
     def stop(self):
         if self.plugin:

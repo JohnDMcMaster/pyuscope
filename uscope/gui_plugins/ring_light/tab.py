@@ -236,6 +236,13 @@ class RotationJob(ScriptJob):
         self.host.progress(1.0, "Done")
 
     def cleanup(self):
+        self._restore_imaging()
+
+    def stop_cleanup(self):
+        # The tab restores the selected lighting when the job is done
+        self._restore_imaging()
+
+    def _restore_imaging(self):
         if self._restore_auto_exposure:
             self._restore_auto_exposure = False
             self.imager_set_auto_exposure(True)

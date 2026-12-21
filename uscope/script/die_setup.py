@@ -153,6 +153,8 @@ class Plugin(ScriptingPlugin):
         self.summary = None
         self.debug_dir = None
         self.views = 0
+        # Imaging state to put back on failure / STOP, see restore_exposure()
+        self.exposure_restore = None
 
     def fail(self, message):
         self.error = message
@@ -190,11 +192,15 @@ class Plugin(ScriptingPlugin):
 
         # Edges are classified with the model trained on the first view
         # so exposure must not change during the search
-        self.ae_restore = None
-        if self.imager_get_auto_exposure():
+        # Restored if the run doesn't get as far as locking an exposure
+        auto_exposure = self.imager_get_auto_exposure()
+        self.exposure_restore = {
+            "auto": auto_exposure,
+            "exposure": self.imager_get_exposure(),
+        }
+        if auto_exposure:
             self.log("Locking exposure for the edge search")
             self.imager_set_auto_exposure(False)
-            self.ae_restore = True
 
         start = self.position()
         im = self.image()
@@ -248,12 +254,12 @@ class Plugin(ScriptingPlugin):
         if vals["exposure"] != "Keep current":
             self.sample_exposure(positions, corners,
                                  vals["exposure"] == "Sample minimum")
-        elif self.ae_restore:
+        elif self.exposure_restore["auto"]:
             self.log(
                 "WARNING: auto exposure left off; panoramas need a fixed exposure"
             )
-        # Don't turn auto exposure back on
-        self.ae_restore = None
+        # Intentional from here on: don't turn auto exposure back on
+        self.exposure_restore = None
 
         if self.has_z:
             z = start["z"]
@@ -294,8 +300,22 @@ class Plugin(ScriptingPlugin):
         self.log("Done")
 
     def cleanup(self):
-        if getattr(self, "ae_restore", None):
+        self.restore_exposure()
+
+    def stop_cleanup(self):
+        # Imaging only: no moves after a STOP
+        self.restore_exposure()
+
+    def restore_exposure(self):
+        restore = getattr(self, "exposure_restore", None)
+        self.exposure_restore = None
+        if not restore:
+            return
+        if restore["auto"]:
             self.imager_set_auto_exposure(True)
+        elif restore["exposure"] is not None:
+            # Exposure sampling may have been interrupted
+            self.imager_set_exposure(restore["exposure"])
 
     def observe(self, center):
         self.move_absolute({"x": float(center[0]), "y": float(center[1])})

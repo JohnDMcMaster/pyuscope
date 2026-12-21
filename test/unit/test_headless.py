@@ -24,6 +24,7 @@ import sys
 import textwrap
 import threading
 import unittest
+from unittest import mock
 
 from uscope.scripting import (
     HeadlessScriptHost,
@@ -38,6 +39,7 @@ from uscope.config import get_bc
 from uscope.planner.planner_util import microscope_to_planner_config
 from uscope.scan_runner import ScanRunnerListener
 from uscope.session import HeadlessSession
+from uscope import operations
 from uscope.cal.store import CalEntry
 from uscope.imager.camera_check import CameraNotFound
 from uscope.imager.geometry import GeometryBusy
@@ -104,8 +106,14 @@ class TestScripts(HeadlessTestCase):
         input_ = input_defaults(config)
         input_["button"] = input_find_button(config, "all")
         self.host.done_event.clear()
-        self.runner.run(input_)
-        self.assertTrue(self.host.done_event.wait(120))
+        # videotestsrc doesn't respond to Z motion. Supply a focus peak but
+        # still exercise the real captures, moves and script completion.
+        def focus_curve(images, log=None, verbose=False):
+            return [(z, -abs(z)) for z, _image in images]
+
+        with mock.patch("uscope.imager.autofocus.score_images", focus_curve):
+            self.runner.run(input_)
+            self.assertTrue(self.host.done_event.wait(120))
         self.assertTrue(plugin.succeeded(), plugin.result_message)
 
     def test_exception_fails(self):
@@ -203,6 +211,70 @@ class TestScripts(HeadlessTestCase):
         self.assertTrue(plugin.succeeded(), plugin.result_message)
         images = [fn for fn in os.listdir(scan_dir) if fn.endswith(".jpg")]
         self.assertGreater(len(images), 1)
+
+    def test_reservation(self):
+        """A running script reserves the session, like Argus"""
+        ops = operations.for_session(self.session)
+        fn = self.write_script("""
+            from uscope.scripting import ScriptingPlugin
+
+            class Plugin(ScriptingPlugin):
+                def run_test(self):
+                    self.log("started")
+                    self.sleep(60)
+            """)
+        plugin = self.runner.load(fn)
+        self.host.done_event.clear()
+        self.runner.run({})
+        try:
+            self.assertEqual(ops.busy_reason(), "Plugin is running")
+            other = ScriptRunner(session=self.session, host=self.host)
+            other.load(fn)
+            with self.assertRaisesRegex(operations.OperationBusy,
+                                        "Plugin is running"):
+                other.run({})
+            self.assertFalse(other.is_running())
+        finally:
+            self.runner.stop()
+        self.assertTrue(self.host.done_event.wait(10))
+        plugin.join(timeout=5)
+        self.assertIsNone(ops.busy_reason())
+
+    def test_reservation_parent(self):
+        """A caller holding a reservation for the script passes it as parent"""
+        ops = operations.for_session(self.session)
+        plugin = self.runner.load(os.path.join(SCRIPT_DIR, "hello.py"))
+        with ops.reserve("die_setup", "Die setup is running") as op:
+            with self.assertRaises(operations.OperationBusy):
+                self.runner.run({})
+            self.host.done_event.clear()
+            self.runner.run({}, parent=op)
+            self.assertTrue(self.host.done_event.wait(60))
+            plugin.join(timeout=5)
+            self.assertTrue(plugin.succeeded(), plugin.result_message)
+            self.assertEqual(ops.busy_reason(), "Die setup is running")
+        self.assertIsNone(ops.busy_reason())
+
+    def test_child_scan_busy(self):
+        """A script's scan is refused by its other work, not by the script"""
+        ops = operations.for_session(self.session)
+        results = []
+        hconfig = {
+            "pconfig": {},
+            "callback_done": lambda result: results.append(result),
+        }
+        with ops.reserve("script", "A script is running") as script:
+            with ops.reserve("move",
+                             "Moving", [operations.MOTION],
+                             shared=True,
+                             parent=script):
+                self.session.run_planner_hconfigs([hconfig], parent=script)
+            self.assertEqual(results, [{"result": "busy", "reason": "Moving"}])
+            # Move done: admitted under the script
+            with mock.patch.object(self.session.scan_runner, "run") as run:
+                self.session.run_planner_hconfigs([hconfig], parent=script)
+                run.assert_called_once()
+        self.assertIsNone(ops.busy_reason())
 
 
 class TestGstImager(HeadlessTestCase):

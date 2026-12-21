@@ -1,4 +1,5 @@
-from uscope.scan_runner import ScanRunnerListener
+from uscope.scan_runner import ScanRunnerListener, complete_hconfigs
+from uscope.operations import OperationBusy
 
 from PyQt5.QtCore import QObject, pyqtSignal
 
@@ -59,27 +60,62 @@ class ScanService(QObject):
     def is_running(self):
         return self.ac.scan_runner.is_running()
 
-    def run(self, hconfigs):
+    def pause(self):
+        self.ac.scan_runner.pause()
+
+    def unpause(self):
+        self.ac.scan_runner.unpause()
+
+    def is_paused(self):
+        return self.ac.scan_runner.is_paused()
+
+    def run(self, hconfigs, parent=None):
         """
         hconfig["pconfig"]: planner config
         hconfig["callback_done"]: callback
         hconfig["out_dir_config"]: out_dir_config
+        Every callback_done gets exactly one result, including refusal ("busy")
         """
         hconfigs = list(hconfigs)
         if not hconfigs:
             return
-        if not self.ac.is_idle():
+        idle = self.ac.is_idle() if parent is None else self.ac.is_idle(parent=parent)
+        if not idle:
+            complete_hconfigs(hconfigs, {"result": "busy"})
             return
 
-        self.runningChanged.emit(True)
-        self.ac.control_scroll.enable_user_controls(False)
+        # Reserve through startup. Once run() returns the runner's busy
+        # source covers the queue, including its cleanup.
+        reservation = None
+        operations = getattr(self.ac, "operations", None)
+        if operations is not None:
+            try:
+                reservation = operations.reserve("scan", "A scan is starting",
+                                                 parent=parent)
+            except OperationBusy as e:
+                complete_hconfigs(hconfigs, {"result": "busy", "reason": str(e)})
+                return
+        # scan_runner.run() completes the requests itself if it raises
+        submitted = False
         try:
+            self.runningChanged.emit(True)
+            self.ac.control_scroll.enable_user_controls(False)
+            abort_on_failure = self.abort_on_failure()
+            submitted = True
             self.ac.scan_runner.run(hconfigs,
                                     dry=False,
-                                    abort_on_failure=self.abort_on_failure())
-        except:
+                                    abort_on_failure=abort_on_failure)
+        except BaseException as e:
+            if not submitted:
+                complete_hconfigs(hconfigs, {
+                    "result": "init_failure",
+                    "exception": e
+                })
             self._queue_done([])
             raise
+        finally:
+            if reservation is not None:
+                reservation.release()
 
     def _scan_progress(self, state):
         if state["type"] == "image":

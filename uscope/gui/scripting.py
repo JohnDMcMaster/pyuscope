@@ -287,9 +287,17 @@ class ScriptingTab(ArgusTab):
         if self.plugin is None:
             self.log_local("Can't run without plugin")
             return
+        if not self.instrument_config and not self.ac.is_idle():
+            return
 
         if input_val is None:
             input_val = self.input.getValues()
+        self.log_local("Plugin loading")
+        try:
+            self.runner.run(input_val)
+        except Exception as e:
+            self.log_local(f"Script failed to start: {e}")
+            return
         for pb in self.select_pbs.values():
             pb.setEnabled(False)
         self.run_pb.setEnabled(False)
@@ -298,8 +306,6 @@ class ScriptingTab(ArgusTab):
         self.kill_pb.setEnabled(True)
         self.save_config_pb.setEnabled(False)
         self.load_config_pb.setEnabled(False)
-        self.log_local("Plugin loading")
-        self.runner.run(input_val)
         self.status_le.setText("Status: running")
         self.running = True
 

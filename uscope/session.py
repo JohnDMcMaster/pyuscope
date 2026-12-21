@@ -18,9 +18,10 @@ from uscope.imager.geometry import SessionGeometry
 from uscope.imager.properties import MockImagerProperties
 from uscope.imager.thread import SimpleImagerControlThread
 from uscope.planner.xy3p import XY3PPlanner
-from uscope.scan_runner import ScanRunner
+from uscope.scan_runner import ScanRunner, complete_hconfigs
 from uscope.subsystem import Subsystem
 from uscope.threads import ShutdownPhase
+from uscope import operations
 from uscope import snapshot
 
 import json5
@@ -353,13 +354,36 @@ class HeadlessSession(SessionGeometry):
     def is_planner_running(self):
         return self.scan_runner.is_running()
 
-    def run_planner_hconfigs(self, hconfigs):
+    def reserve_script(self, job, parent=None):
+        """
+        Held while a script runs: refuses web commands, scans etc meanwhile
+        """
+        return operations.for_session(self).reserve(
+            "script", f"{type(job).__name__} is running", parent=parent)
+
+    def run_planner_hconfigs(self, hconfigs, parent=None):
         """
         Run scans in the background, one after another
         Each hconfig["callback_done"](result=...) is called when it finishes
         Stops at the first scan that doesn't complete ok
+        parent: the script's reservation (see reserve_script()). Refused
+            requests complete with {"result": "busy"}
         """
-        self.scan_runner.run(hconfigs)
+        if parent is None:
+            # Web scans are admitted by the web API
+            self.scan_runner.run(hconfigs)
+            return
+        hconfigs = list(hconfigs)
+        try:
+            op = operations.for_session(self).reserve("scan",
+                                                      "A scan is starting",
+                                                      parent=parent)
+        except operations.OperationBusy as e:
+            complete_hconfigs(hconfigs, {"result": "busy", "reason": str(e)})
+            return
+        # Through startup, like Argus (gui/scan_service.py)
+        with op:
+            self.scan_runner.run(hconfigs)
 
     def set_planner_xy3p_corners(self, corners):
         self.planner_xy3p_corners = dict(corners)
