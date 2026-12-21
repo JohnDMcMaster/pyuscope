@@ -316,6 +316,11 @@ class SlowEncoderTestCase(unittest.TestCase):
         try:
             player.set_state(Gst.State.PLAYING)
             player.get_state(10 * Gst.SECOND)
+            # Baseline: a loaded machine can't do 30 fps of snow by itself
+            time.sleep(0.5)
+            frames.clear()
+            time.sleep(2.0)
+            baseline = len(frames)
             recorder.start(os.path.join(tmp, "rec"))
             time.sleep(0.5)
             frames.clear()
@@ -326,8 +331,9 @@ class SlowEncoderTestCase(unittest.TestCase):
             gst_recorder.VIDEO_ENCODERS["h264"] = old
             player.set_state(Gst.State.NULL)
             shutil.rmtree(tmp, ignore_errors=True)
-        # 60 nominal
-        self.assertGreater(nframes, 40)
+        # 60 nominal. Stalled => encoder pace, well under 1 fps
+        self.assertGreater(baseline, 10)
+        self.assertGreater(nframes, baseline * 0.5)
 
 
 @unittest.skipUnless(have_element("mp4mux") and have_element("h264parse"),
