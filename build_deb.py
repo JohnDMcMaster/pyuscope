@@ -282,6 +282,7 @@ X-Git-Tag: {git_tag}
 X-Git-Branch: {git_branch}
 X-Git-Dirty: {"yes" if git_dirty else "no"}
 Depends: python3, python3-gi, python3-gst-1.0, python3-pygame, python3-pyqt5, gir1.2-gstreamer-1.0, gir1.2-gst-plugins-base-1.0, gir1.2-gst-rtsp-server-1.0, libgstrtspserver-1.0-0, libzbar0, gstreamer1.0-tools, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, imagemagick
+Recommends: qtwayland5
 Suggests: gstreamer1.0-toupcam
 Maintainer: pyuscope maintainers <john@labsmore.com>
 Description: Digital microscope controller

@@ -53,7 +53,9 @@ class PiCam2VideoPipeline:
         self.log = log
 
         # Create the preview widget -- use GL if available
-        if os.environ['DISPLAY'].startswith(':'):
+        # SSH X11 forwarding: DISPLAY=host:N. Native Wayland may have no DISPLAY
+        display = os.environ.get("DISPLAY", "")
+        if not display or display.startswith(':'):
             # Running locally, try the GL previewer
             self.log("picam2widget: Using GL-accelerated preview widget")
             from picamera2.previews.qt import QGlPicamera2

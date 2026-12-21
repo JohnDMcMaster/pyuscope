@@ -354,7 +354,7 @@ class AppsinkZoomableWidget(SinkxZoomableWidget):
     """
     Same as SinkxZoomableWidget but frames are pulled from an appsink and painted by Qt
     Doesn't need a native X window => works on Wayland / offscreen
-    Costs a frame copy + Qt scaling per frame
+    videoscale shrinks large frames to the screen size so the per frame copy stays small
     """
 
     uses_window_handle = False
@@ -388,10 +388,8 @@ class AppsinkZoomableWidget(SinkxZoomableWidget):
         assert self.videoconvert
         player.add(self.videoconvert)
 
-        # BGRx bytes in memory == QImage.Format_RGB32 on little endian
         self.capsfilter = Gst.ElementFactory.make("capsfilter")
-        self.capsfilter.props.caps = Gst.Caps.from_string(
-            "video/x-raw,format=BGRx")
+        self.capsfilter.props.caps = Gst.Caps.from_string(self.caps_str())
         self.update_crop_scale()
         player.add(self.capsfilter)
 
@@ -411,6 +409,28 @@ class AppsinkZoomableWidget(SinkxZoomableWidget):
         assert self.videoscale.link(self.videoconvert)
         assert self.videoconvert.link(self.capsfilter)
         assert self.capsfilter.link(self.sinkx)
+
+    def max_wh(self):
+        """
+        Largest frame worth handing to Qt: the biggest screen in device pixels
+        """
+        max_w, max_h = 1920, 1080
+        for screen in QGuiApplication.screens():
+            size = screen.size() * screen.devicePixelRatio()
+            max_w = max(max_w, size.width())
+            max_h = max(max_h, size.height())
+        return max_w, max_h
+
+    def caps_str(self):
+        """
+        Set once: changing these caps while zoom changes the videocrop races
+        renegotiation and can stop the whole pipeline (not-negotiated)
+        A range lets videoscale pass small frames through and shrink large ones
+        """
+        # BGRx bytes in memory == QImage.Format_RGB32 on little endian
+        # Square pixels: otherwise videoscale may stretch instead of shrink evenly
+        return ("video/x-raw,format=BGRx,width=[1,%u],height=[1,%u],"
+                "pixel-aspect-ratio=1/1" % self.max_wh())
 
     def on_new_sample(self, appsink):
         """
