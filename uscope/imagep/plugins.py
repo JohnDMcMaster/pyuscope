@@ -3,6 +3,7 @@ from uscope.imager import crop as cropmod
 from uscope.imager import pixel_format
 from uscope.imager.image_sequence import NATIVE_EXTENSIONS
 from uscope.imager import exif_io
+from uscope.imagep.snapshot import scalebar_height
 from uscope.cal.analysis.color import apply_gains, apply_gains_pil, effective_gains
 from uscope.cal.analysis.illumination import frame_full_scale
 
@@ -89,6 +90,10 @@ class IPPlugin:
     Thread safe: no
     If you want to do multiple in parallel create multiple instances
     """
+    # Native data handled by the normal per-frame plugin interface.
+    # Flat field has its own queue and reporting path in SnapshotCSIP.
+    native_kinds = ()
+
     def __init__(self,
                  log=None,
                  need_tmp_dir=False,
@@ -637,6 +642,8 @@ Per-channel gains from the white balance calibration times a scalar gain
 
 
 class CorrectWhiteBalancePlugin(IPPlugin):
+    native_kinds = ("rgb", "gray", "raw")
+
     def __init__(self, log, default_options={}, microscope=None):
         super().__init__(log=log,
                          microscope=microscope,
@@ -648,7 +655,7 @@ class CorrectWhiteBalancePlugin(IPPlugin):
             gains = effective_gains(self.usc.imager.white_balance_gains(),
                                     self.usc.imager.software_gain())
         fn_out = data_out["image"].get_filename()
-        capim = native_capim(options, kinds=("rgb", "gray", "raw"))
+        capim = native_capim(options, kinds=self.native_kinds)
         if capim is None:
             arr = read_high_depth(file_input(data_in["image"]), fn_out)
             if arr is not None:
@@ -708,6 +715,8 @@ def sharpen(arr, kernel=SHARP1_KERNEL):
 
 
 class CorrectSharp1Plugin(IPPlugin):
+    native_kinds = ("rgb", "gray")
+
     def __init__(self, log, default_options={}, microscope=None):
         self.kernel = None
         super().__init__(log=log,
@@ -721,7 +730,7 @@ class CorrectSharp1Plugin(IPPlugin):
 
         self.verbose and self.log("SHARP1: run")
         fn_out = data_out["image"].get_filename()
-        capim = native_capim(options)
+        capim = native_capim(options, kinds=self.native_kinds)
         if capim is None:
             arr = read_high_depth(file_input(data_in["image"]), fn_out)
             if arr is not None:
@@ -881,6 +890,8 @@ class AnnotateScalebarPlugin(IPPlugin):
     # per call options["text"]
     DEFAULT_TEXT = "Labsmore.com"
 
+    native_kinds = ("rgb", "gray")
+
     def __init__(self, log, default_options={}, microscope=None):
         super().__init__(log=log,
                          microscope=microscope,
@@ -924,7 +935,7 @@ class AnnotateScalebarPlugin(IPPlugin):
         short_line_length = int(width * 0.025)
         # width=0 draws nothing
         line_width = max(1, int(width * 0.005))
-        black_rectangle_height = int(original_height * 0.12)
+        black_rectangle_height = scalebar_height(original_height)
         # Scale font with the band it needs to fit in
         font_size = max(10, int(black_rectangle_height * 0.25))
         additional_text_distance_from_scalebar = font_size
@@ -1004,7 +1015,7 @@ class AnnotateScalebarPlugin(IPPlugin):
         modified_image.save(data_out["image"].get_filename(), quality=90)
 
         # Native data gets the same band, rendered in 8 bit and widened
-        capim = native_capim(options)
+        capim = native_capim(options, kinds=self.native_kinds)
         if capim is not None and capim.data.shape[:2] == (original_height,
                                                           width):
             band = modified_image.crop(

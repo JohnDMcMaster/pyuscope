@@ -9,6 +9,7 @@ from uscope.planner.planner_util import get_planner, microscope_to_planner_confi
 from uscope.imager.image_sequence import CapturedImage
 from uscope.imager.gst import ImageTimeout
 from uscope.imagep.util import TaskBarrier
+from uscope.imagep.snapshot import CaptureModifiers, COMPOSITE_EXTENSION
 
 import threading
 from uscope import temp_file
@@ -99,14 +100,8 @@ class CompositeImageGrabber:
         """
         if processing_options is None:
             processing_options = {}
-        hdr_pconfig = self.ac.capture_modifier_pconfig("hdr")
-        stacker_pconfig = self.ac.capture_modifier_pconfig("stacker")
-        image_stabilization_pconfig = self.ac.capture_modifier_pconfig(
-            "stabilization")
-
-        # No advanced options?
-        # Just do a simple capture
-        if hdr_pconfig is None and stacker_pconfig is None and image_stabilization_pconfig is None:
+        modifiers = CaptureModifiers.from_session(self.ac)
+        if not modifiers.composite:
             return self.imager.get_processed(
                 processing_options=processing_options,
                 recover_errors=recover_errors,
@@ -124,17 +119,17 @@ class CompositeImageGrabber:
             # Run lossless
             # FIXME: https://github.com/Labsmore/pyuscope/issues/464
             # "save_extension": ".tif",
-            "save_extension": ".jpg",
+            "save_extension": COMPOSITE_EXTENSION,
         })
         modes = []
-        if hdr_pconfig is not None:
-            pconfig["imager"]["hdr"] = hdr_pconfig
+        if modifiers.hdr is not None:
+            pconfig["imager"]["hdr"] = modifiers.hdr
             modes.append("HDR")
-        if stacker_pconfig is not None:
-            pconfig["points-stacker"] = stacker_pconfig
+        if modifiers.stacker is not None:
+            pconfig["points-stacker"] = modifiers.stacker
             modes.append("stacker")
-        if image_stabilization_pconfig is not None:
-            pconfig["image-stabilization"] = image_stabilization_pconfig
+        if modifiers.stabilization is not None:
+            pconfig["image-stabilization"] = modifiers.stabilization
             modes.append("stabilization")
         modes = ",".join(modes)
         save_filename = processing_options.get("save_filename")

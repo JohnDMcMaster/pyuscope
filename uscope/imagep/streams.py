@@ -6,7 +6,7 @@ from uscope import config
 from uscope.imagep.util import TaskBarrier, EtherealImageR, remove_intermediate_directories, find_qr_code_match, check_valid_image_dir
 from uscope.imagep.summary import write_html_viewer, write_snapshot_grid, write_quick_pano
 from uscope.util import writej, readj
-from uscope.cal.analysis.color import effective_gains
+from uscope.imagep.snapshot import color_gains, frame_plan
 from uscope.imager import pixel_format
 from uscope.imager.imager_util import get_scaled
 import glob
@@ -616,8 +616,7 @@ class SnapshotCSIP:
         """Software white balance x software gain, or None if a no-op"""
         usc = config.get_usc()
         try:
-            return effective_gains(usc.imager.white_balance_gains(),
-                                   usc.imager.software_gain())
+            return color_gains(usc.imager)
         except ValueError as e:
             self.log(f"WARNING: ignoring bad white balance / gain: {e}")
             return None
@@ -697,7 +696,6 @@ class SnapshotCSIP:
         self.log(f"WARNING: {plugin} only supports 8 bit output")
 
     def run(self, options):
-        # TODO: Write this part
         self.verbose and self.log("SnapshotCSIP verbose")
         self.verbose and self.log("Microscope: %s" % (self.microscope.name, ))
         self.verbose and self.log("Serial: %s" % (self.microscope.serial(), ))
@@ -742,16 +740,12 @@ class SnapshotCSIP:
             self.check_native(capim, plugin, data_out, native)
             return data_out["image"].get_im()
 
-        # Copy: snapshot_correction() returns the live config list
-        # Appending to it would make per-snapshot plugins (ex: scalebar) permanent
-        # and leak into scan image processing
-        ipp = list(config.get_usc().ipp.snapshot_correction())
-        config_plugins = [p["plugin"] for p in ipp]
+        plan = frame_plan(config.get_usc(), options, self.color_gains())
         # Lets later processing (ex: DirCSIP on a scan) not apply them again
         corrections = []
 
         # First: calibrations are made from frames straight from the imager
-        if not config.get_usc().imager.has_ff_cal():
+        if not plan.flat_field:
             self.verbose and self.log("FF correction: skip")
         else:
             self.verbose and self.log("FF correction: start")
@@ -774,25 +768,18 @@ class SnapshotCSIP:
                                                capim=capim,
                                                native=native)
 
-        if len(ipp) == 0:
-            self.verbose and self.log("Post corrections: skip")
-        else:
-            for pipeline_this in ipp:
-                current_image = run_1_to_1(pipeline_this["plugin"])
-                corrections.append(pipeline_this["plugin"])
+        for plugin in plan.corrections:
+            current_image = run_1_to_1(plugin)
+            corrections.append(plugin)
 
-        # After FF: FF normalizes each channel to itself so color is unchanged
-        color_gains = self.color_gains()
-        if color_gains is None or "correct-wb" in config_plugins:
-            self.verbose and self.log("Color correction: skip")
-        else:
+        if plan.auto_gains is not None:
             # The plugin also corrects native depth data
             # (saved for .tif / .png): raw / gray data only gets the scalar gain
             current_image = run_1_to_1(
                 "correct-wb",
                 plugin_options=dict(
                     options,
-                    color_gains=color_gains,
+                    color_gains=plan.auto_gains,
                     software_gain=config.get_usc().imager.software_gain()))
             corrections.append("correct-wb")
 
@@ -800,9 +787,7 @@ class SnapshotCSIP:
 
         # Per request plugins (ex: scalebar annotation) go last
         # They may change image geometry which corrections (ex: FF) can't handle
-        for plugin in options.get("plugins", []):
-            if plugin in config_plugins:
-                continue
+        for plugin in plan.request:
             current_image = run_1_to_1(plugin)
 
         # Processed native data is authoritative: derive the preview from it
