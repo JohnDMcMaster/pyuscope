@@ -520,5 +520,73 @@ class TestDieSetupCore(unittest.TestCase):
             self.die_setup.start({})
 
 
+class TestResultFreshness(unittest.TestCase):
+    def last(self, t=1000.0, result="ok", objective="5x"):
+        return {
+            "result": result,
+            "error": None,
+            "summary": {
+                "width": 10.0,
+                "height": 8.0
+            },
+            "corners": {
+                "ll": {
+                    "x": 1.0,
+                    "y": 2.0,
+                    "z": 0.1
+                },
+                "ul": {
+                    "x": 1.0,
+                    "y": 10.0
+                },
+                "lr": {
+                    "x": 11.0,
+                    "y": 2.0
+                },
+            },
+            "objective": objective,
+            "t": t,
+        }
+
+    def xy3p(self, **moved):
+        ret = {"ll": (1.0, 2.0), "ul": (1.0, 10.0), "lr": (11.0, 2.0)}
+        ret.update(moved)
+        return ret
+
+    def level(self, last, now, objective="5x", corners=None, running=False):
+        from uscope.die_setup import result_freshness
+        return result_freshness(last, objective, corners, now, running)[0]
+
+    def test_age(self):
+        from uscope.die_setup import AGE_BAD, AGE_WARN
+        last = self.last()
+        self.assertEqual(self.level(last, 1000.0 + 60), "ok")
+        self.assertEqual(self.level(last, 1000.0 + AGE_WARN), "warn")
+        self.assertEqual(self.level(last, 1000.0 + AGE_BAD - 1), "warn")
+        self.assertEqual(self.level(last, 1000.0 + AGE_BAD), "bad")
+
+    def test_not_plausible(self):
+        self.assertEqual(self.level(None, 0.0), "none")
+        self.assertEqual(self.level(self.last(), 1001.0, running=True),
+                         "running")
+        self.assertEqual(self.level(self.last(result="failed"), 1001.0),
+                         "bad")
+        self.assertEqual(self.level(self.last(), 1001.0, objective="10x"),
+                         "bad")
+
+    def test_corners(self):
+        last = self.last()
+        # Display rounding
+        self.assertEqual(
+            self.level(last, 1001.0, corners=self.xy3p(lr=(11.0004, 2.0))),
+            "ok")
+        self.assertEqual(
+            self.level(last, 1001.0, corners=self.xy3p(lr=(11.1, 2.0))),
+            "bad")
+        # Unset corner
+        self.assertEqual(
+            self.level(last, 1001.0, corners={"ll": (1.0, 2.0)}), "bad")
+
+
 if __name__ == "__main__":
     unittest.main()

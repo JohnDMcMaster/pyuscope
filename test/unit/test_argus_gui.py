@@ -269,6 +269,13 @@ class TestArgusGui(unittest.TestCase):
                 widget.die_setup.corners_ready("not the active objective"))
             got = self.mw.panoramaTab.planner_widget_xy3p.peek_corners()
             self.assertEqual(got["ul"], (1.0, 3.0))
+            self.assertEqual(widget.freshness()[0], "ok")
+            self.assertIn("Find die: done", widget.freshness_l.text())
+            xy3p = self.mw.panoramaTab.planner_widget_xy3p
+            xy3p.set_corners({"lr": {"x": 3.5, "y": 1.0}})
+            self.assertEqual(widget.freshness()[0], "bad")
+            xy3p.set_corners({"lr": {"x": 3.0, "y": 1.0}})
+            self.assertEqual(widget.freshness()[0], "ok")
 
             release.clear()
             entered.clear()
@@ -279,6 +286,7 @@ class TestArgusGui(unittest.TestCase):
                 wait_done()
                 mb.warning.assert_called_once()
             self.assertIn("failed: Aborted", widget.status_l.text())
+            self.assertEqual(widget.freshness()[0], "bad")
             self.assertFalse(widget.corners_ready())
             self.assertTrue(widget.find_pb.isEnabled())
         finally:

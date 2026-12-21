@@ -6,22 +6,40 @@ Front end for uscope/die_setup.py
 from uscope.gui.widgets import AWidget, ImageViewerDialog
 from uscope.gui.input_widget import InputWidget
 from uscope.gui.scripting import QtScriptHost, exec_prompt
-from uscope.die_setup import DieSetup
+from uscope.die_setup import DieSetup, result_freshness
 from uscope.operations import OperationBusy
 from uscope.threads import ShutdownPhase
 
+from PyQt5.QtCore import QTimer
 from PyQt5.QtWidgets import *
+
+import time
 
 HELP = """\
 1. Center the die lower left corner in the view, roughly in focus, with bare \
 substrate in the lower left of the view and the die toward the upper right
-2. Find die: walks the die edges and sets the XY3P corners
-3. Scan (allowed once Find die succeeds)"""
+2. Find die: finds the die corners and sets the XY3P corners. Doesn't scan
+3. Scan button below: scans the corners from the last Find die"""
+
+# result_freshness() level => label style
+FRESHNESS_STYLE = {
+    "none": "",
+    "running": "",
+    "ok": "background-color: #b8f0b8; color: black",
+    "warn": "background-color: #fff08a; color: black",
+    "bad": "background-color: #f8a0a0; color: black",
+}
+# Refresh the result age this often (ms)
+FRESHNESS_PERIOD = 5000
 
 
 class DieSetupWidget(AWidget):
-    def __init__(self, ac, aname=None, parent=None):
+    def __init__(self, ac, xy3p_corners=None, aname=None, parent=None):
+        """
+        xy3p_corners(): XY3P corners currently set ({name: (x, y)} or None)
+        """
         super().__init__(ac=ac, aname=aname, parent=parent)
+        self.xy3p_corners = xy3p_corners
         self.host = QtScriptHost(parent=self)
         self.host.log_sig.connect(self.log_local)
         self.host.show_image_sig.connect(self.show_image)
@@ -59,6 +77,14 @@ class DieSetupWidget(AWidget):
         self.status_l.setWordWrap(True)
         layout.addWidget(self.status_l)
 
+        self.freshness_l = QLabel()
+        self.freshness_l.setWordWrap(True)
+        self.freshness_l.setMargin(4)
+        layout.addWidget(self.freshness_l)
+        self.freshness_timer = QTimer(self)
+        self.freshness_timer.timeout.connect(self.update_freshness)
+        self.freshness_timer.start(FRESHNESS_PERIOD)
+
         self.log_widget = QTextEdit()
         self.log_widget.setReadOnly(True)
         layout.addWidget(self.log_widget)
@@ -69,12 +95,30 @@ class DieSetupWidget(AWidget):
         if self.die_setup.load_error:
             self.find_pb.setEnabled(False)
             self.set_status(f"unavailable: {self.die_setup.load_error}")
+        self.update_freshness()
 
     def corners_ready(self):
         """
         Find die succeeded with the current objective
         """
         return self.die_setup.corners_ready(self.ac.get_active_objective())
+
+    def freshness(self):
+        """
+        result_freshness() of the XY3P corners: (level, text)
+        """
+        status = self.die_setup.status()
+        corners = self.xy3p_corners() if self.xy3p_corners else None
+        return result_freshness(status["last"],
+                                self.ac.get_active_objective(),
+                                corners,
+                                time.time(),
+                                running=status["state"] == "running")
+
+    def update_freshness(self):
+        level, text = self.freshness()
+        self.freshness_l.setText(text)
+        self.freshness_l.setStyleSheet(FRESHNESS_STYLE[level])
 
     def set_status(self, s, log=False):
         self.status_l.setText("Status: " + s)
@@ -93,6 +137,7 @@ class DieSetupWidget(AWidget):
         self.find_pb.setEnabled(False)
         self.stop_pb.setEnabled(True)
         self.set_status("running")
+        self.update_freshness()
 
     def stop_clicked(self):
         self.die_setup.stop()
@@ -100,11 +145,12 @@ class DieSetupWidget(AWidget):
     def plugin_done(self, plugin):
         self.find_pb.setEnabled(not self.die_setup.load_error)
         self.stop_pb.setEnabled(False)
+        self.update_freshness()
         last = self.die_setup.status()["last"]
         if last["result"] == "ok":
             s = last["summary"]
             self.set_status(
-                "die %0.3f x %0.3f mm, rotation %0.2f deg. XY3P corners set: press Scan"
+                "die %0.3f x %0.3f mm, rotation %0.2f deg. XY3P corners set: press Scan below to image it"
                 % (s["width"], s["height"], s["rotation"]))
             return
         self.set_status(f"failed: {last['error']}")

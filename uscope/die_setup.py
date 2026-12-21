@@ -20,9 +20,66 @@ import traceback
 
 SCRIPT = os.path.join(os.path.dirname(__file__), "script", "die_setup.py")
 
+# Find die results older than this (seconds) are suspicious / probably stale
+# (ex: sample moved / swapped since)
+AGE_WARN = 5 * 60
+AGE_BAD = 30 * 60
+# XY3P corners further than this (mm) from what Find die set were edited
+CORNER_TOLERANCE = 0.002
+
 
 class DieSetupBusy(uoperations.OperationBusy):
     pass
+
+
+def format_age(seconds):
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return "%u s" % seconds
+    if seconds < 3600:
+        return "%u min" % (seconds // 60)
+    return "%u h %u min" % (seconds // 3600, seconds % 3600 // 60)
+
+
+def result_freshness(last, objective, xy3p_corners, now, running=False):
+    """
+    How much to trust that the XY3P corners are the last Find die result
+    last: DieSetup.status()["last"]
+    xy3p_corners: {name: (x, y)} currently set or None if unknown
+    Returns (level, text)
+        level: "none" (not run), "running", "ok", "warn", "bad"
+    """
+    if running:
+        return "running", "Find die: running"
+    if last is None:
+        return "none", "Find die: not run yet"
+    age = now - last["t"]
+    when = "%s ago (%s)" % (format_age(age),
+                            time.strftime("%H:%M", time.localtime(last["t"])))
+    if last["result"] != "ok":
+        return "bad", "Find die: failed %s" % when
+    if last["objective"] != objective:
+        return "bad", (
+            "Find die: done %s with objective %s, now %s: run it again" %
+            (when, last["objective"], objective))
+    if xy3p_corners is not None and last["corners"]:
+        for name, pos in last["corners"].items():
+            cur = xy3p_corners.get(name)
+            if cur is None or max(abs(cur[0] - pos["x"]), abs(
+                    cur[1] - pos["y"])) > CORNER_TOLERANCE:
+                return "bad", (
+                    "Find die: done %s but the XY3P corners were changed since"
+                    % when)
+    text = "Find die: done %s" % when
+    summary = last.get("summary")
+    if summary:
+        text += ", die %0.2f x %0.2f mm" % (summary["width"],
+                                            summary["height"])
+    if age >= AGE_BAD:
+        return "bad", text + ". Stale? Run Find die again"
+    if age >= AGE_WARN:
+        return "warn", text
+    return "ok", text
 
 
 class _Host(ScriptHost):

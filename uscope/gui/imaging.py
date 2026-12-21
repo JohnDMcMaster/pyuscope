@@ -1390,6 +1390,14 @@ class PanoramaScanWidget(AWidget):
                 warning = f"\n\nWARNING: you have automatic exposure ({auto_exposure}) and/or color correction ({auto_color}) enabled. This will lead to an inconsistent capture"
                 mb_type = QMessageBox.warning
 
+            if die_mode:
+                level, text = self.panorama.die_setup_widget.freshness()
+                if level in ("warn", "bad"):
+                    warning += "\n\nWARNING: " + text
+                    mb_type = QMessageBox.warning
+                else:
+                    warning += "\n\nDie corners: " + text
+
             scan_settings = "Scan settings:"
             if die_mode:
                 scan_settings += "\nAutofocus corners: done by Find die"
@@ -1762,9 +1770,11 @@ class PanoramaTab(ArgusTab):
             scan_widget=self.scan_widget,
             aname="XY3P",
             parent=self)
-        self.die_setup_widget = DieSetupWidget(ac=self.ac,
-                                               aname="die_setup",
-                                               parent=self)
+        self.die_setup_widget = DieSetupWidget(
+            ac=self.ac,
+            xy3p_corners=self.planner_widget_xy3p.peek_corners,
+            aname="die_setup",
+            parent=self)
 
         self.go_current_pconfig_signal.connect(self.go_current_pconfig_slot)
         self.ac.scan.planner = self
