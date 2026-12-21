@@ -122,6 +122,40 @@ class MotionHALTestCase(TestCommon):
         with self.assertRaises(AxisExceeded):
             motion.move_absolute({"x": -2.0})
 
+    def test_soft_limit_relative(self):
+        """
+        Relative moves: checked against the limits at the absolute target
+        computed when the move runs. Recovery from out of range is allowed
+        """
+        microscope = self.make_microscope()
+        motion = self.configure_mock(microscope,
+                                     soft_limits={"x": (0.0, 10.0)})
+        motion.move_absolute({"x": 9.0})
+        with self.assertRaises(AxisExceeded):
+            motion.move_relative({"x": 2.0})
+        self.assertAlmostEqual(motion.pos()["x"], 9.0)
+        motion.move_relative({"x": 1.0})
+        self.assertAlmostEqual(motion.pos()["x"], 10.0)
+        motion.move_relative({"x": -10.0})
+        self.assertAlmostEqual(motion.pos()["x"], 0.0)
+        with self.assertRaises(AxisExceeded):
+            motion.move_relative({"x": -0.5})
+
+        # Out of range (ex: limits changed): toward the range is allowed,
+        # further away isn't
+        motion = self.configure_mock(microscope,
+                                     soft_limits={"x": (2.0, 10.0)})
+        self.assertAlmostEqual(motion.pos()["x"], 0.0)
+        with self.assertRaises(AxisExceeded):
+            motion.move_relative({"x": -0.5})
+        with self.assertRaises(AxisExceeded):
+            motion.move_absolute({"x": -0.5})
+        motion.move_relative({"x": 0.5})
+        self.assertAlmostEqual(motion.pos()["x"], 0.5)
+        motion.move_absolute({"x": 1.0})
+        self.assertAlmostEqual(motion.pos()["x"], 1.0)
+        self.assertRaises(ValueError, motion.check_valid_position, {"x": 1.5})
+
     def test_scalar_abs_munge(self):
         microscope = self.make_microscope()
         motion = self.configure_mock(microscope, scalars={"x": 2.0})
@@ -201,6 +235,28 @@ class MotionThreadTestCase(TestCommon):
         thread = threading.Thread(target=run, daemon=True)
         thread.start()
         return thread, result
+
+    def test_queued_relative_moves(self):
+        """
+        A queued relative move is relative to where the stage is when it
+        runs (after the moves queued before it), not when it was requested.
+        Its soft limit error goes to its own caller only
+        """
+        microscope, mt = self.make_thread()
+        microscope.motion.configure({"soft_limits": {"x": (0.0, 10.0)}})
+        mt.move_absolute({"x": 1.0}, block=True)
+        errors = []
+        mt.move_absolute({"x": 5.0})
+        mt.move_relative({"x": 1.0})
+        mt.move_relative({"x": 10.0},
+                         callback=lambda c, a, ret: errors.append(ret))
+        mt.move_relative({"x": 1.0}, block=True)
+        self.assertAlmostEqual(mt.pos()["x"], 7.0)
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], AxisExceeded)
+        with self.assertRaises(AxisExceeded):
+            mt.move_relative({"x": 5.0}, block=True)
+        self.assertAlmostEqual(mt.pos()["x"], 7.0)
 
     def test_queue_clear_wakes_callers(self):
         _microscope, mt = self.make_thread(start=False)
