@@ -17,8 +17,10 @@ Pure numpy / PIL: no Qt
 """
 
 from collections import OrderedDict
+import bisect
 import itertools
 import math
+import threading
 
 import numpy as np
 from PIL import Image
@@ -84,6 +86,376 @@ def explore_points(x0,
         row_xs = xs[::-1] if serpentine and row % 2 == 1 else xs
         ret += [(x, y) for x in row_xs]
     return ret
+
+
+class PositionTimeline:
+    """
+    Stage positions reported while moving, by the time they were reported
+    Thread safe: add() from the motion thread, at() from anywhere
+    """
+
+    def __init__(self, max_samples=10000):
+        self.lock = threading.Lock()
+        self.max_samples = max_samples
+        self.ts = []
+        self.xys = []
+
+    def add(self, t, pos):
+        with self.lock:
+            # Status polls are sequential but be robust to clock hiccups
+            if self.ts and t <= self.ts[-1]:
+                return
+            self.ts.append(t)
+            self.xys.append((pos["x"], pos["y"]))
+            if len(self.ts) > self.max_samples:
+                drop = len(self.ts) - self.max_samples // 2
+                del self.ts[:drop]
+                del self.xys[:drop]
+
+    def hold(self, t):
+        """
+        Still at the last reported position through t
+        Reports stop once a move is done
+        """
+        with self.lock:
+            if not self.ts or t <= self.ts[-1]:
+                return
+            self.ts.append(t)
+            self.xys.append(self.xys[-1])
+
+    def at(self, t):
+        """
+        Linearly interpolated (x, y) at time t
+        None if t isn't between two samples
+        """
+        with self.lock:
+            i = bisect.bisect_left(self.ts, t)
+            if i == 0 or i >= len(self.ts):
+                return None
+            ta, tb = self.ts[i - 1], self.ts[i]
+            (xa, ya), (xb, yb) = self.xys[i - 1], self.xys[i]
+        f = (t - ta) / (tb - ta)
+        return xa + f * (xb - xa), ya + f * (yb - ya)
+
+
+def pushbroom_rows(x0, y0, x1, y1, fov_w, fov_h, overlap, direction):
+    """
+    Sweeps covering the stage area (x0, y0) to (x1, y1) mm
+    Each starts and stops still at frame centers start / end: frames are
+    placed by image shifts so speeding up / slowing down is fine
+    direction: -1 => sweep toward -X, +1 => toward +X
+    Return [{"y", "start", "end"}, ...] rows from -Y
+    """
+    assert direction in (-1, +1)
+    xa, xb = min(x0, x1), max(x0, x1)
+    ys = explore_axis(min(y0, y1), max(y0, y1), fov_h, overlap)
+    # Centers whose fields of view cover [xa, xb]
+    ca = xa + fov_w / 2
+    cb = xb - fov_w / 2
+    if ca > cb:
+        ca = cb = (xa + xb) / 2
+    start, end = (ca, cb) if direction > 0 else (cb, ca)
+    ret = []
+    for y in ys:
+        ret.append({"y": y, "start": start, "end": end})
+    return ret
+
+
+def pushbroom_resolution(resolutions, current_wh, cropped_w, min_w):
+    """
+    Lowest camera resolution whose frames are still at least min_w pixels
+    wide after crop: faster frame rate
+    resolutions: [(w, h), ...] the camera can select
+    Only binned versions of the current mode: same aspect ratio and evenly
+    dividing the largest such mode. Others may see a different part of the
+    sensor (field of view isn't recalculated per resolution)
+    cropped_w: current frame width after crop
+    Return (w, h) or None to keep the current resolution
+    """
+    cw, ch = current_wh
+    same = [(w, h) for w, h in resolutions if w * ch == h * cw]
+    if not same:
+        return None
+    biggest = max(same)[0]
+    if biggest % cw:
+        return None
+    # Never up: slower
+    ok = [(w, h) for w, h in same
+          if w <= cw and biggest % w == 0 and cropped_w * w / cw >= min_w]
+    if not ok:
+        return None
+    ret = min(ok)
+    return None if ret == tuple(current_wh) else ret
+
+
+def pushbroom_time(rows, pos, velocity, move_time, row_overhead):
+    """
+    Seconds to sweep rows from stage position pos {"x", "y"}
+    Each row: move to its start, sweep at velocity
+    move_time(src, dst, velocity): see MotionHAL.estimate_move_time()
+    row_overhead: still frames, ...
+    """
+    ret = 0.0
+    pos = {"x": pos["x"], "y": pos["y"]}
+    for row in rows:
+        start = {"x": row["start"], "y": row["y"]}
+        end = {"x": row["end"], "y": row["y"]}
+        ret += move_time(pos, start, None)
+        ret += move_time(start, end, velocity)
+        ret += row_overhead
+        pos = end
+    return ret
+
+
+class PushbroomRow:
+    """
+    Decide which columns of each frame of a sweep to paste
+    Each frame contributes a strip around its center: the sharpest, least
+    vignetted part. The first and last frames also fill out the row ends
+    """
+
+    def __init__(self, start, end, direction):
+        self.start = start
+        self.end = end
+        self.direction = direction
+        self.last_x = None
+        # Stage x painted up to (along the sweep)
+        self.covered = None
+        self.done = False
+
+    def strips(self, xs, width, mm_per_pix):
+        """
+        xs: frame center stage positions (mm) in the order they were taken
+        width: frame width in map pixels
+        Return [(index into xs, col0, col1), ...] columns of frames to paste
+        Columns increase toward +X
+        """
+        d = self.direction
+        first = None
+        for i, x in enumerate(xs):
+            if d * (x - self.start) >= 0:
+                # The last frame running up covers the start of the row
+                first = max(0, i - 1)
+                break
+        if first is None:
+            return []
+        # Don't paint past the selected area
+        half = width * mm_per_pix / 2
+        lo = min(self.start - d * half, self.end + d * half)
+        hi = max(self.start - d * half, self.end + d * half)
+        ret = []
+        for i in range(first, len(xs)):
+            cols = self.strip(xs[i], width, mm_per_pix)
+            if cols is None:
+                break
+            x = xs[i]
+            col_lo = int(math.floor((lo - x) / mm_per_pix + width / 2))
+            col_hi = int(math.ceil((hi - x) / mm_per_pix + width / 2))
+            col0, col1 = max(cols[0], col_lo), min(cols[1], col_hi)
+            if col0 < col1:
+                ret.append((i, col0, col1))
+        return ret
+
+    def strip(self, x, width, mm_per_pix):
+        """
+        Next frame of the sweep, see strips()
+        Return (col0, col1) or None once past the end of the row
+        """
+        if self.done:
+            return None
+        d = self.direction
+        c = width / 2
+        if self.last_x is None:
+            # The whole frame fills out the start of the row
+            # Frames after it repaint from its center on
+            self.last_x = self.covered = x
+            return 0, width
+        # Paint from where the last frame stopped (+1 pixel so rounding
+        # doesn't leave gaps) to a bit ahead of center
+        back = d * (self.covered - x) / mm_per_pix - 1
+        lead = 0.5 * abs(x - self.last_x) / mm_per_pix + 1
+        self.last_x = x
+        if d * (x - self.end) >= 0:
+            # Past the end: also fill out to the leading edge
+            self.done = True
+            lead = c
+        near = min(width, max(0, int(math.floor(c + back))))
+        far = min(width, max(0, int(math.ceil(c + lead))))
+        self.covered = x + d * (far - c) * mm_per_pix
+        if d > 0:
+            return near, far
+        return width - far, width - near
+
+
+def frame_shifts(grays, expected=None, max_residual=None):
+    """
+    X shift (pixels) of each frame relative to the one before
+    grays: HxW float32 arrays, ex: from pushbroom_gray()
+    expected: rough shift of each frame (ex: from stage positions)
+        Periodic patterns (ex: memory arrays) alias shifts near their period:
+        only the overlap at the expected shift is correlated
+    max_residual: use the expected shift when the image disagrees by more
+        (ex: featureless area)
+    Image content moves toward -columns as the stage moves +X
+    """
+    import cv2
+    if not grays:
+        return []
+    if expected is None:
+        expected = [0] * (len(grays) - 1)
+    width = grays[0].shape[1]
+    windows = {}
+    ret = []
+    for a, b, e in zip(grays, grays[1:], expected):
+        e = int(round(e))
+        # Too little overlap to say anything better
+        if abs(e) > width // 2:
+            ret.append(float(e))
+            continue
+        if e >= 0:
+            a, b = a[:, :width - e], b[:, e:]
+        else:
+            a, b = a[:, -e:], b[:, :width + e]
+        a, b = np.ascontiguousarray(a), np.ascontiguousarray(b)
+        window = windows.get(a.shape)
+        if window is None:
+            window = cv2.createHanningWindow(a.shape[::-1], cv2.CV_32F)
+            windows[a.shape] = window
+        (dx, _dy), _response = cv2.phaseCorrelate(a, b, window)
+        if max_residual is not None and abs(dx) > max_residual:
+            dx = 0.0
+        ret.append(e + dx)
+    return ret
+
+
+def fuse_positions(stage_xs,
+                   shifts,
+                   mm_per_pix,
+                   x_start,
+                   x_end,
+                   stage_pix=4.0,
+                   shift_pix=0.5,
+                   alias_pix=8.0,
+                   window=5):
+    """
+    Stage x of each frame of a sweep
+    stage_xs: x from status reports at each frame's exposure time (or None)
+        Reports are too far apart to place moving frames to the pixel
+        but they don't drift
+    shifts: frame_shifts() of the frames: precise but periodic patterns
+        occasionally alias by a period
+    The first and last frames must be still at x_start and x_end
+    *_pix: expected error of each (pixels)
+    An aliased shift steps image positions away from the stage's by
+    alias_pix or more, as seen over window frames either side: it's dropped
+    Then least squares
+    Return (xs, number of shifts dropped)
+    """
+    n = len(stage_xs)
+    assert len(shifts) == n - 1
+    stage = list(stage_xs)
+    stage[0], stage[-1] = x_start, x_end
+    keep = [True] * len(shifts)
+    for _i in range(len(shifts)):
+        # Image position less stage position, bridging dropped shifts by stage
+        ximg = x_start
+        diffs = [0.0]
+        for i, dx in enumerate(shifts):
+            if keep[i] or stage[i] is None or stage[i + 1] is None:
+                ximg -= dx * mm_per_pix
+            else:
+                ximg += stage[i + 1] - stage[i]
+            diffs.append(None if stage[i +
+                                       1] is None else (ximg - stage[i + 1]) /
+                         mm_per_pix)
+        worst = None
+        for i in range(len(shifts)):
+            if not keep[i]:
+                continue
+            before = [
+                d for d in diffs[max(0, i + 1 - window):i + 1] if d is not None
+            ]
+            after = [d for d in diffs[i + 1:i + 1 + window] if d is not None]
+            if not before or not after:
+                continue
+            step = abs(float(np.median(after)) - float(np.median(before)))
+            if worst is None or step > worst[1]:
+                worst = (i, step)
+        if worst is None or worst[1] < alias_pix:
+            break
+        keep[worst[0]] = False
+
+    rows = []
+    rhs = []
+
+    def add(coefs, value, sigma):
+        row = np.zeros(n)
+        for i, c in coefs:
+            row[i] = c / sigma
+        rows.append(row)
+        rhs.append(value / sigma)
+
+    for i, x in enumerate(stage_xs):
+        if x is not None:
+            add([(i, 1.0)], x, stage_pix * mm_per_pix)
+    add([(0, 1.0)], x_start, shift_pix * mm_per_pix)
+    add([(n - 1, 1.0)], x_end, shift_pix * mm_per_pix)
+    for i, dx in enumerate(shifts):
+        if keep[i]:
+            add([(i, -1.0), (i + 1, 1.0)], -dx * mm_per_pix,
+                shift_pix * mm_per_pix)
+    xs = np.linalg.lstsq(np.array(rows), np.array(rhs), rcond=None)[0]
+    return [float(x) for x in xs], keep.count(False)
+
+
+def pushbroom_gray(small):
+    """Map resolution RGB frame => what fit_latency() correlates"""
+    return np.asarray(small, dtype=np.float32).mean(axis=2).astype(np.float32)
+
+
+def fit_latency(times,
+                shifts,
+                timeline,
+                mm_per_pix,
+                x_start,
+                x_end=None,
+                lo=-0.1,
+                hi=0.5,
+                step=0.002):
+    """
+    Camera latency: how long before time.time() at arrival a frame was exposed
+    Relative to status report times, which arrive after the position was
+    sampled: can come out a bit negative for a fast camera
+    times: arrival time of each frame. The first frames should be from before
+        the stage starts moving (from x_start)
+    shifts: frame_shifts() of those frames
+    x_end: the last frame is still there: scale image travel to match
+        (field of view calibration is off a bit at some camera resolutions)
+    Image positions are dead reckoned from x_start by the frame to frame
+    shifts. Only speed changes (start / stop) tell latencies apart
+    Return (latency, median error mm) or None if nothing fits
+    """
+    ximg = [x_start]
+    for dx in shifts:
+        ximg.append(ximg[-1] - dx * mm_per_pix)
+    if x_end is not None and ximg[-1] != x_start:
+        scale = (x_end - x_start) / (ximg[-1] - x_start)
+        ximg = [x_start + (x - x_start) * scale for x in ximg]
+    best = None
+    for i in range(int(round((hi - lo) / step)) + 1):
+        latency = lo + i * step
+        errs = []
+        for t, x in zip(times, ximg):
+            p = timeline.at(t - latency)
+            if p is not None:
+                errs.append(abs(p[0] - x))
+        # Most frames must be explained, not just a few at the ends
+        if len(errs) < 0.8 * len(times):
+            continue
+        err = float(np.median(errs))
+        if best is None or err < best[1]:
+            best = (latency, err)
+    return best
 
 
 def selection_to_centers(x0, y0, x1, y1, fov_w, fov_h):

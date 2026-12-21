@@ -20,6 +20,7 @@ class CapturedImage:
     pixel_format: gstreamer format name the frame was captured as (ex: "RGB", "GRAY16_LE")
     bit_depth: significant bits per sample in data (ex: 12). None if unknown
     bayer_pattern: ex "RGGB" for raw captures from a color camera
+    t_arrival: time.time() the frame reached the capture sink, None if unknown
 
     Native data conventions (see native_kind())
     -Channel order is RGB (written as BGR by OpenCV, read back the same way)
@@ -30,6 +31,7 @@ class CapturedImage:
      resampled or annotated, so a .png / .tif is an intentional raw export
      which may not match the preview. meta["native"] records what was applied
     """
+
     def __init__(self,
                  image,
                  meta=None,
@@ -38,8 +40,10 @@ class CapturedImage:
                  data=None,
                  pixel_format=None,
                  bit_depth=None,
-                 bayer_pattern=None):
+                 bayer_pattern=None,
+                 t_arrival=None):
         self.image = image
+        self.t_arrival = t_arrival
         self.meta = meta
         self.exif_bytes = exif_bytes
         self.microscope = microscope

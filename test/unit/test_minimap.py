@@ -3,6 +3,7 @@
 Stage minimap canvas / coordinate logic (no Qt)
 """
 
+import math
 import unittest
 
 import numpy as np
@@ -261,6 +262,215 @@ class TestMinimapStack(unittest.TestCase):
         self.assertIsNotNone(s.bounds_mm())
         s.clear()
         self.assertTrue(s.empty())
+
+
+class TestPushbroom(unittest.TestCase):
+    MM_PER_PIX = 0.01
+    # Frame size in map pixels
+    W = 40
+    H = 30
+
+    def setUp(self):
+        rng = np.random.default_rng(1)
+        # Sample surface: map pixel (u, v) = world[v, u], x = u * MM_PER_PIX
+        self.world = rng.integers(0, 256, (self.H, 400, 3), dtype=np.uint8)
+
+    def frame(self, x):
+        """Map resolution frame centered at stage x (mm), y = 0"""
+        u0 = int(round(x / self.MM_PER_PIX - self.W / 2))
+        return self.world[:, u0:u0 + self.W]
+
+    def test_timeline(self):
+        tl = minimap.PositionTimeline()
+        self.assertIsNone(tl.at(1.0))
+        tl.add(1.0, {"x": 0.0, "y": 5.0})
+        tl.add(2.0, {"x": 2.0, "y": 5.0})
+        # Out of order samples are ignored
+        tl.add(1.5, {"x": 100.0, "y": 5.0})
+        self.assertEqual(tl.at(1.25), (0.5, 5.0))
+        self.assertIsNone(tl.at(0.5))
+        self.assertIsNone(tl.at(2.5))
+
+    def test_rows(self):
+        for direction in (-1, +1):
+            rows = minimap.pushbroom_rows(1.0, 2.0, 3.0, 2.5, 0.4, 0.3, 0.05,
+                                          direction)
+            self.assertEqual(len(rows),
+                             len(minimap.explore_axis(2.0, 2.5, 0.3, 0.05)))
+            for row in rows:
+                self.assertAlmostEqual(min(row["start"], row["end"]), 1.2)
+                self.assertAlmostEqual(max(row["start"], row["end"]), 2.8)
+                self.assertAlmostEqual(direction * (row["end"] - row["start"]),
+                                       1.6)
+
+    def test_pushbroom_time(self):
+        moves = []
+
+        def move_time(src, dst, velocity):
+            moves.append((dict(src), dst, velocity))
+            return 1.0 if velocity else 2.0
+
+        rows = [{
+            "y": 0.0,
+            "start": 3.0,
+            "end": 1.0
+        }, {
+            "y": 1.0,
+            "start": 3.0,
+            "end": 1.0
+        }]
+        t = minimap.pushbroom_time(rows, {"x": 5.0, "y": 0.0}, 0.5, move_time,
+                                   0.25)
+        self.assertAlmostEqual(t, 2 * (2.0 + 1.0 + 0.25))
+        self.assertEqual(moves, [
+            ({"x": 5.0, "y": 0.0}, {"x": 3.0, "y": 0.0}, None),
+            ({"x": 3.0, "y": 0.0}, {"x": 1.0, "y": 0.0}, 0.5),
+            ({"x": 1.0, "y": 0.0}, {"x": 3.0, "y": 1.0}, None),
+            ({"x": 3.0, "y": 1.0}, {"x": 1.0, "y": 1.0}, 0.5),
+        ])
+
+    def sweep(self, direction, xs):
+        """Paste a sweep through frame centers xs. Return the rendered row"""
+        m = Minimap(self.MM_PER_PIX, origin="ul")
+        x0, x1 = 0.5, 3.5
+        row = minimap.pushbroom_rows(x0, 0, x1, 0, self.W * self.MM_PER_PIX,
+                                     self.H * self.MM_PER_PIX, 0.05,
+                                     direction)[0]
+        strips = minimap.PushbroomRow(row["start"], row["end"], direction)
+        for i, col0, col1 in strips.strips(xs, self.W, self.MM_PER_PIX):
+            x = xs[i]
+            xc = x + ((col0 + col1) / 2 - self.W / 2) * self.MM_PER_PIX
+            m.paste(np.ascontiguousarray(self.frame(x)[:, col0:col1]), xc,
+                    self.H / 2 * self.MM_PER_PIX)
+        u0, u1 = int(x0 / self.MM_PER_PIX), int(x1 / self.MM_PER_PIX)
+        return m.render(u0, 0, u1 - u0, self.H), self.world[:, u0:u1]
+
+    def test_strips_reassemble(self):
+        """Strips of frames along a sweep (uneven spacing) rebuild the sample"""
+        rng = np.random.default_rng(2)
+        xs = [0.6]
+        while xs[-1] < 4.0:
+            xs.append(xs[-1] + rng.uniform(0.02, 0.12))
+        for direction, order in ((+1, xs), (-1, xs[::-1])):
+            got, want = self.sweep(direction, order)
+            # Fully covered
+            self.assertTrue(np.all(got[:, :, 3] == 255), direction)
+            np.testing.assert_array_equal(got[:, :, 0:3], want)
+
+    def test_strip_columns(self):
+        # Binary exact: 1 pix = 1 / 64 mm
+        p = 1 / 64
+        strips = minimap.PushbroomRow(1.0, 2.0, +1)
+        self.assertEqual(
+            strips.strips([
+                0.5, 1.0 - 4 * p, 1.0, 1.0 + 10 * p, 2.0 + 4 * p, 2.0 + 12 * p
+            ], 40, p),
+            [
+                # Last frame running up: the whole frame within the selection
+                (1, 4, 40),
+                # From the last frame's coverage (- 1 pix) to half the
+                # step (+ 1 pix) ahead of center
+                (2, 15, 23),
+                (3, 12, 26),
+                # Past the end: through the leading edge of the selection,
+                # then nothing more
+                (4, 0, 36),
+            ])
+        # Mirrored sweeping -X
+        strips = minimap.PushbroomRow(2.0, 1.0, -1)
+        self.assertEqual(
+            strips.strips([2.0 + 4 * p, 2.0, 2.0 - 10 * p], 40, p),
+            [(0, 0, 36), (1, 17, 25), (2, 14, 28)])
+        # Never got to the start
+        self.assertEqual(
+            minimap.PushbroomRow(1.0, 2.0, +1).strips([0.5, 0.9], 40, p), [])
+
+    def test_frame_shifts(self):
+        a = minimap.pushbroom_gray(self.frame(1.0))
+        b = minimap.pushbroom_gray(self.frame(1.05))
+        (dx, ) = minimap.frame_shifts([a, b])
+        # Stage +X => content moves toward -columns
+        self.assertAlmostEqual(dx, -5.0, delta=0.3)
+
+    def test_frame_shifts_periodic(self):
+        """A shift over a periodic pattern's period aliases without a guess"""
+        rng = np.random.default_rng(1)
+        world = np.tile(rng.random((30, 10), dtype=np.float32), (1, 20))
+        a = np.ascontiguousarray(world[:, 20:80])
+        b = np.ascontiguousarray(world[:, 33:93])
+        (dx, ) = minimap.frame_shifts([a, b])
+        self.assertNotAlmostEqual(dx, -13.0, delta=1.0)
+        (dx, ) = minimap.frame_shifts([a, b], [-11.0])
+        self.assertAlmostEqual(dx, -13.0, delta=0.3)
+
+    def test_timeline_hold(self):
+        tl = minimap.PositionTimeline()
+        tl.hold(1.0)
+        self.assertIsNone(tl.at(0.5))
+        tl.add(0.0, {"x": 0.0, "y": 0.0})
+        tl.add(1.0, {"x": 2.0, "y": 0.0})
+        self.assertIsNone(tl.at(1.5))
+        tl.hold(2.0)
+        self.assertEqual(tl.at(1.5), (2.0, 0.0))
+
+    def test_pushbroom_resolution(self):
+        # lip-vm2: 16:9 modes are binned, 4:3 modes and 2560x1440 are sensor crops
+        resolutions = [(3840, 2160), (2592, 1944), (2560, 1440), (1920, 1080),
+                       (1280, 960), (1280, 720), (640, 480), (640, 360),
+                       (320, 240)]
+        pick = minimap.pushbroom_resolution
+        self.assertEqual(pick(resolutions, (1920, 1080), 1440, 117),
+                         (640, 360))
+        self.assertEqual(pick(resolutions, (3840, 2160), 2880, 117),
+                         (640, 360))
+        # 1280 wide crops to 960: too narrow for 1 um / pix
+        self.assertEqual(pick(resolutions, (3840, 2160), 2880, 1166),
+                         (1920, 1080))
+        # Already the lowest that works
+        self.assertIsNone(pick(resolutions, (640, 360), 480, 117))
+        self.assertIsNone(pick(resolutions, (1920, 1080), 1440, 2000))
+        # A sensor crop mode: don't know how the others line up with it
+        self.assertIsNone(pick(resolutions, (2560, 1440), 1920, 117))
+        # None of the smaller 4:3 modes evenly divide 2592 x 1944
+        self.assertIsNone(pick(resolutions, (2592, 1944), 1944, 117))
+
+    def test_fuse_positions(self):
+        """Jittery stage positions + precise shifts with one aliased by a period"""
+        rng = np.random.default_rng(2)
+        true = [3.0 - 0.1 * min(max(i - 2, 0), 20) for i in range(25)]
+        stage = [x + rng.normal(0, 0.04) for x in true]
+        stage[0], stage[-1] = None, None
+        shifts = [-(b - a) / 0.01 for a, b in zip(true, true[1:])]
+        shifts[10] += 19.0
+        xs, dropped = minimap.fuse_positions(stage, shifts, 0.01, true[0],
+                                             true[-1])
+        self.assertEqual(dropped, 1)
+        for got, want in zip(xs, true):
+            self.assertAlmostEqual(got, want, delta=0.01)
+
+    def test_fit_latency(self):
+        """Frames dead reckoned from their shifts find the camera delay"""
+        latency = 0.2
+
+        def x_at(t):
+            # Still at 3.0, sweep at -2 mm/s for 1 sec, still at 1.0
+            return 3.0 - 2.0 * min(max(t - 1.0, 0.0), 1.0)
+
+        tl = minimap.PositionTimeline()
+        for i in range(40):
+            t = i * 0.1
+            tl.add(t, {"x": x_at(t), "y": 0.0})
+        times = [0.6 + i * 0.05 for i in range(40)]
+        xs = [x_at(t - latency) for t in times]
+        shifts = [-(b - a) / self.MM_PER_PIX for a, b in zip(xs, xs[1:])]
+        got, err = minimap.fit_latency(times, shifts, tl, self.MM_PER_PIX, 3.0)
+        self.assertAlmostEqual(got, latency, delta=0.004)
+        self.assertLess(err, 0.001)
+        # Field of view 3% too small: scaled to the still end
+        got, err = minimap.fit_latency(times, [dx * 1.03 for dx in shifts], tl,
+                                       self.MM_PER_PIX, 3.0, 1.0)
+        self.assertAlmostEqual(got, latency, delta=0.004)
+        self.assertLess(err, 0.001)
 
 
 if __name__ == "__main__":

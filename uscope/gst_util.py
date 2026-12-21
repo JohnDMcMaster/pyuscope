@@ -1,5 +1,6 @@
 import os
 import threading
+import time
 import traceback
 from uscope.imager.image_sequence import CapturedImage
 from uscope import util
@@ -239,7 +240,8 @@ class CaptureSink(CbSink):
                              data=data,
                              pixel_format=image_dict.get("format"),
                              bit_depth=image_dict.get("bit_depth"),
-                             bayer_pattern=image_dict.get("bayer_pattern"))
+                             bayer_pattern=image_dict.get("bayer_pattern"),
+                             t_arrival=image_dict.get("t_arrival"))
 
     def capture_format(self):
         """
@@ -256,6 +258,7 @@ class CaptureSink(CbSink):
 
     def render_cb(self, buffer):
         # print("render_cb()")
+        t_arrival = time.time()
         try:
             '''
             Two major circumstances:
@@ -287,6 +290,7 @@ class CaptureSink(CbSink):
                         "format": vi.get("format"),
                         "stride": vi.get("stride"),
                         "meta": request.meta,
+                        "t_arrival": t_arrival,
                     }
                     request.image_id = image_id
                     request.state = CaptureRequest.STORED

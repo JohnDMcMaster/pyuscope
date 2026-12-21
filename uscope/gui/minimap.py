@@ -8,6 +8,7 @@ from uscope.gui.widgets import ArgusTab
 from uscope.microscope import MicroscopeStop, StopEvent
 from uscope.minimap import MapCoords, MinimapStack, nice_mm_per_pix, DEFAULT_MAX_BYTES
 from uscope.minimap import explore_points, selection_to_centers, xy2p_roi, xy3p_roi
+from uscope.minimap import PositionTimeline, PushbroomRow, fit_latency, fuse_positions, frame_shifts, pushbroom_gray, pushbroom_resolution, pushbroom_rows, pushbroom_time
 from uscope.threads import ShutdownPhase
 from uscope.scan_runner import ScanRunnerListener
 
@@ -19,6 +20,8 @@ import math
 import threading
 import time
 import traceback
+
+import numpy as np
 
 # Scene coordinates are stage um so that layers of any resolution line up
 SCENE_MM_PER_UNIT = 0.001
@@ -49,9 +52,13 @@ CLICK_SLOP = 4
 # (label, mode, help)
 CLICK_MODES = [
     ("Go", "go", "Click to move there. Drag to pan, wheel to zoom"),
-    ("Explore", "explore",
-     "Drag to select an area to quickly image. Middle drag to pan, wheel to zoom"
-     ),
+    ("Explore: tiles", "explore",
+     "Drag to select an area to quickly image, stopping for each frame. "
+     "Middle drag to pan, wheel to zoom"),
+    ("Explore: pushbroom", "pushbroom",
+     "Drag to select an area to image while sweeping across it "
+     "(about 2.5x faster than tiles, a little blur). "
+     "Middle drag to pan, wheel to zoom"),
     ("XY2P", "xy2p",
      "Drag to set the XY2P scan area. Middle drag to pan, wheel to zoom"),
     ("XY3P", "xy3p",
@@ -59,6 +66,28 @@ CLICK_MODES = [
 ]
 # Only needs to cover dead reckoning / backlash error at map resolution
 EXPLORE_OVERLAP = 0.05
+# (label, sweep speed in field of view widths per second, None => axis max)
+# Blur in map pixels is about the same at any objective for a given speed
+PUSHBROOM_SPEEDS = [
+    ("1 FoV/s", 1.0),
+    ("2 FoV/s", 2.0),
+    ("4 FoV/s", 4.0),
+    ("Max", None),
+]
+PUSHBROOM_SPEED_DEFAULT = "2 FoV/s"
+# Vibration from the move to the start of a row
+PUSHBROOM_TSETTLE = 0.2
+# Camera resolution switch (lip-vm2: 0.3 - 0.5 s measured)
+PUSHBROOM_TCAMERA = 0.5
+# Use a row's latency fit if frames dead reckon within this many fields of view
+PUSHBROOM_FIT_MAX_ERR = 0.05
+# Correlate / fit latency rounds per row
+PUSHBROOM_FIT_PASSES = 2
+# Narrower frames can't be correlated reliably: place by stage status
+PUSHBROOM_FIT_MIN_PIX = 32
+# Frame shifts further than this (fraction of width) from the stage's are
+# image correlation failures
+PUSHBROOM_MAX_RESIDUAL = 0.1
 
 
 class MinimapView(QGraphicsView):
@@ -354,10 +383,22 @@ class MinimapTab(ArgusTab):
             self.mode_cb.addItem(label)
         self.mode_cb.setToolTip(
             "Go: move there\n"
-            "Explore: quickly image a dragged area to fill in the map\n"
+            "Explore tiles: quickly image a dragged area, stopping for each frame\n"
+            "Explore pushbroom: same, but image while sweeping rows (faster)\n"
             "XY2P / XY3P: set the panorama scan area by dragging")
         self.mode_cb.currentIndexChanged.connect(self.mode_changed)
         hl.addWidget(self.mode_cb)
+        self.speed_label = QLabel("Speed")
+        hl.addWidget(self.speed_label)
+        self.speed_cb = QComboBox()
+        for label, _fovs in PUSHBROOM_SPEEDS:
+            self.speed_cb.addItem(label)
+        self.speed_cb.setCurrentText(PUSHBROOM_SPEED_DEFAULT)
+        self.speed_cb.setToolTip(
+            "Pushbroom sweep speed in fields of view per second\n"
+            "Max: as fast as the X axis goes\n"
+            "Faster blurs more")
+        hl.addWidget(self.speed_cb)
         hl.addStretch()
         layout.addLayout(hl)
 
@@ -399,6 +440,7 @@ class MinimapTab(ArgusTab):
         cachej["minimap"] = {
             "enable": self.enable_cb.isChecked(),
             "click_mode": self.click_mode(),
+            "pushbroom_speed": self.speed_cb.currentText(),
         }
 
     def _cache_load(self, cachej):
@@ -408,6 +450,10 @@ class MinimapTab(ArgusTab):
         mode = j.get("click_mode", "go")
         if mode in modes:
             self.mode_cb.setCurrentIndex(modes.index(mode))
+        speeds = [label for label, _fovs in PUSHBROOM_SPEEDS]
+        speed = j.get("pushbroom_speed")
+        if speed in speeds:
+            self.speed_cb.setCurrentText(speed)
 
     def click_mode(self):
         return CLICK_MODES[self.mode_cb.currentIndex()][1]
@@ -415,6 +461,9 @@ class MinimapTab(ArgusTab):
     def mode_changed(self):
         self.help_label.setText(CLICK_MODES[self.mode_cb.currentIndex()][2])
         self.view.set_select_mode(self.click_mode() != "go")
+        pushbroom = self.click_mode() == "pushbroom"
+        self.speed_label.setVisible(pushbroom)
+        self.speed_cb.setVisible(pushbroom)
         self.last_roi = None
         self.update_roi()
 
@@ -564,6 +613,8 @@ class MinimapTab(ArgusTab):
         mode = self.click_mode()
         if mode == "explore":
             self.explore_selected(x0, y0, x1, y1)
+        elif mode == "pushbroom":
+            self.pushbroom_selected(x0, y0, x1, y1)
         elif mode in ("xy2p", "xy3p"):
             self.planner_selected(mode, x0, y0, x1, y1)
 
@@ -662,16 +713,34 @@ class MinimapTab(ArgusTab):
             ret.append((x, y))
         return ret
 
-    def explore_selected(self, x0, y0, x1, y1):
+    def explore_can_start(self):
         if self.exploring():
             self.ac.log("Minimap: explore already running")
-            return
+            return False
         if self.ac.is_planner_running():
             self.ac.log("Minimap: can't explore while scan is running")
-            return
+            return False
         if not self.ac.is_idle():
-            return
-        if self.ac.imager is None:
+            return False
+        return self.ac.imager is not None
+
+    def explore_still_ok(self):
+        """State may have changed while a confirmation dialog was up"""
+        return not (self.exploring() or self.ac.is_planner_running()
+                    or not self.ac.is_idle() or not self.enabled())
+
+    def explore_start(self, run, args, what):
+        self.explore_se = StopEvent(self.ac.microscope)
+        self.stop_pb.setEnabled(True)
+        self.mode_cb.setEnabled(False)
+        self.speed_cb.setEnabled(False)
+        self.ac.joystick_disable()
+        self.ac.log("Minimap: %s" % (what, ))
+        se = self.explore_se
+        self.ac.task_thread.offload(lambda ac: run(ac, se, args))
+
+    def explore_selected(self, x0, y0, x1, y1):
+        if not self.explore_can_start():
             return
         fov_w, fov_h = self.fov_wh()
         planner_j = self.ac.usc.usj.get("planner", {})
@@ -700,9 +769,7 @@ class MinimapTab(ArgusTab):
             QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel)
         if ret != QMessageBox.Yes:
             return
-        # State may have changed while the dialog was up
-        if self.exploring() or self.ac.is_planner_running(
-        ) or not self.ac.is_idle() or not self.enabled():
+        if not self.explore_still_ok():
             return
         mm_per_pix = self.mm_per_pix()
         args = {
@@ -713,13 +780,315 @@ class MinimapTab(ArgusTab):
             "x_view": self.ac.objective_config()["x_view"],
             "tsettle_extra": tsettle_extra,
         }
-        self.explore_se = StopEvent(self.ac.microscope)
-        self.stop_pb.setEnabled(True)
-        self.mode_cb.setEnabled(False)
-        self.ac.joystick_disable()
-        self.ac.log("Minimap: exploring %u positions" % len(points))
-        se = self.explore_se
-        self.ac.task_thread.offload(lambda ac: self.explore_run(ac, se, args))
+        self.explore_start(self.explore_run, args,
+                           "exploring %u positions" % len(points))
+
+    def pushbroom_velocity(self, fov_w):
+        """Sweep velocity (mm / sec)"""
+        motion = self.ac.motion_thread.motion
+        # GRBL convention: mm / min
+        vmax = motion.get_max_velocities()["x"] / 60.0
+        fovs = PUSHBROOM_SPEEDS[self.speed_cb.currentIndex()][1]
+        if fovs is None:
+            return vmax
+        return min(fovs * fov_w, vmax)
+
+    def pushbroom_camera_wh(self, mm_per_pix):
+        """Resolution pushbroom would switch the camera to, or None"""
+        selector = self.ac.resolution_selector()
+        if selector is None or not selector.can_select():
+            return None
+        min_w = int(
+            math.ceil(self.ac.objective_config()["x_view"] / mm_per_pix))
+        return pushbroom_resolution([(r["width"], r["height"])
+                                     for r in selector.resolutions],
+                                    tuple(selector.selected_wh()),
+                                    self.ac.usc.imager.cropped_wh()[0], min_w)
+
+    def pushbroom_estimate(self, rows, velocity, camera):
+        """
+        Seconds: moves as the motion controller and backlash compensation
+        will run them, still frames, camera resolution switch
+        """
+        motion = self.ac.motion_thread.motion
+        pos = self.ac.motion_thread.get_pos_cache()
+        if not pos or "x" not in pos or "y" not in pos:
+            pos = {"x": rows[0]["start"], "y": rows[0]["y"]}
+        # Still frames at each end of a row (at the starting latency guess)
+        still = PUSHBROOM_TSETTLE + self.ac.usc.imager.frame_latency()
+        t = pushbroom_time(rows, pos, velocity, motion.estimate_move_time,
+                           2 * still)
+        if camera is not None:
+            t += 2 * PUSHBROOM_TCAMERA
+        return t
+
+    def pushbroom_selected(self, x0, y0, x1, y1):
+        if not self.explore_can_start():
+            return
+        fov_w, fov_h = self.fov_wh()
+        velocity = self.pushbroom_velocity(fov_w)
+        # Sweep the way moves take up backlash so frames line up with still frames
+        # Compensated moves the other way overshoot at full speed
+        direction = self.ac.motion_thread.motion.backlash_compensation().get(
+            "x") or -1
+        rows = pushbroom_rows(x0, y0, x1, y1, fov_w, fov_h, EXPLORE_OVERLAP,
+                              direction)
+        for row in rows:
+            (row["start"], row["y"]), (row["end"],
+                                       _y) = self.clamp_soft_limits([
+                                           (row["start"], row["y"]),
+                                           (row["end"], row["y"])
+                                       ])
+        t = self.pushbroom_estimate(
+            rows, velocity, self.pushbroom_camera_wh(self.mm_per_pix()))
+        ret = QMessageBox.question(
+            self, "Pushbroom?",
+            "Pushbroom %0.2f x %0.2f mm?\n\n%u rows at %0.1f mm/s\n"
+            "About %0.0f seconds" % (x1 - x0, y1 - y0, len(rows), velocity, t),
+            QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel)
+        if ret != QMessageBox.Yes:
+            return
+        if not self.explore_still_ok():
+            return
+        mm_per_pix = self.mm_per_pix()
+        args = {
+            "rows": rows,
+            "direction": direction,
+            "velocity": velocity,
+            "generation": self.generation,
+            "mm_per_pix": mm_per_pix,
+            "downscaler": self.stack.layer(mm_per_pix),
+            "x_view": self.ac.objective_config()["x_view"],
+            "latency": self.ac.usc.imager.frame_latency(),
+        }
+        self.explore_start(
+            self.pushbroom_run, args,
+            "pushbroom %u rows at %0.2f mm/s" % (len(rows), velocity))
+
+    def pushbroom_grab(self, ac, args, frames):
+        capim = ac.imager.get(recover_errors=False, timeout=5.0)
+        # Mock imagers don't timestamp frames
+        t = capim.t_arrival or time.time()
+        w, h = capim.image.size
+        fov_w = args["x_view"]
+        frames.append((t, args["downscaler"].downscale(capim.image, fov_w,
+                                                       fov_w * h / w)))
+
+    def pushbroom_still(self, ac, args, frames, latency):
+        """
+        Grab until a frame exposed after the stage stopped arrives
+        latency: best estimate so far (fit to the last row)
+        """
+        t_still = time.time() + PUSHBROOM_TSETTLE + max(latency, 0.0)
+        while True:
+            self.pushbroom_grab(ac, args, frames)
+            if frames[-1][0] >= t_still:
+                return
+
+    def pushbroom_move(self, ac, row):
+        """Start moving to the start of a row. Return a function to wait for it"""
+        done = threading.Event()
+        result = []
+        ac.motion_thread.move_absolute(
+            {
+                "x": row["start"],
+                "y": row["y"]
+            },
+            callback=lambda _command, _args, ret: result.append(ret),
+            done=done)
+
+        def wait():
+            done.wait()
+            if result and isinstance(result[0], BaseException):
+                raise result[0]
+
+        return wait
+
+    def pushbroom_sweep(self, ac, se, row, args, latency):
+        """
+        Sweep one row, return [(arrival time, map resolution frame), ...]
+        The first and last frames are still at the row's start / end
+        """
+        frames = []
+        self.pushbroom_still(ac, args, frames, latency)
+        # Frames from before were exposed while moving to the row
+        del frames[:-1]
+        done = threading.Event()
+        result = []
+        ac.motion_thread.move_absolute(
+            {"x": row["end"]},
+            velocity=args["velocity"],
+            callback=lambda _command, _args, ret: result.append(ret),
+            done=done)
+        while not done.is_set():
+            self.pushbroom_grab(ac, args, frames)
+        if isinstance(result[0], BaseException):
+            raise result[0]
+        se.poll()
+        self.pushbroom_still(ac, args, frames, latency)
+        return frames
+
+    def pushbroom_place(self, frames, timeline, row, args, latency):
+        """
+        Stage x of each frame (None if unknown)
+        Return (xs, latency, latency fit (latency, error mm) or None,
+        frame shifts dropped as aliased or None if frames weren't correlated)
+        """
+        mm_per_pix = args["mm_per_pix"]
+        times = [t for t, _small in frames]
+
+        def from_timeline(latency):
+            ret = []
+            for t in times:
+                xy = timeline.at(t - latency)
+                ret.append(None if xy is None else xy[0])
+            return ret
+
+        width = frames[0][1].shape[1]
+        if width < PUSHBROOM_FIT_MIN_PIX:
+            return from_timeline(latency), latency, None, None
+        grays = [pushbroom_gray(small) for _t, small in frames]
+        # Steady speed shifts don't depend on latency but speeding up / slowing
+        # down do: refine the guess so they don't alias
+        for _i in range(PUSHBROOM_FIT_PASSES):
+            xs = []
+            for x in from_timeline(latency):
+                if x is None:
+                    x = xs[-1] if xs else row["start"]
+                xs.append(x)
+            expected = [-(b - a) / mm_per_pix for a, b in zip(xs, xs[1:])]
+            shifts = frame_shifts(grays,
+                                  expected,
+                                  max_residual=PUSHBROOM_MAX_RESIDUAL * width)
+            fit = fit_latency(times, shifts, timeline, mm_per_pix,
+                              row["start"], row["end"])
+            if fit is None or fit[1] > PUSHBROOM_FIT_MAX_ERR * args["x_view"]:
+                fit = None
+                break
+            latency = fit[0]
+        xs, dropped = fuse_positions(from_timeline(latency), shifts,
+                                     mm_per_pix, row["start"], row["end"])
+        return xs, latency, fit, dropped
+
+    def pushbroom_pastes(self, frames, xs, row, args):
+        """[(strip, x, y), ...] to paste for a swept row"""
+        mm_per_pix = args["mm_per_pix"]
+        placed = [(x, small) for x, (_t, small) in zip(xs, frames)
+                  if x is not None]
+        if not placed:
+            return []
+        width = placed[0][1].shape[1]
+        strips = PushbroomRow(row["start"], row["end"], args["direction"])
+        ret = []
+        y = row["y"]
+        for i, col0, col1 in strips.strips([x for x, _small in placed], width,
+                                           mm_per_pix):
+            x, small = placed[i]
+            # Strip center relative to the frame center
+            x += ((col0 + col1) / 2 - width / 2) * mm_per_pix
+            ret.append((np.ascontiguousarray(small[:, col0:col1]), x, y))
+        return ret
+
+    def pushbroom_run(self, ac, se, args):
+        """Task thread: sweep each row grabbing frames as fast as they come"""
+        rows = args["rows"]
+        status = "done"
+        timeline = PositionTimeline()
+
+        def motion_status(motion_status):
+            pos = motion_status.get("pos", {})
+            if "x" in pos and "y" in pos:
+                timeline.add(time.time(), pos)
+
+        motion = ac.motion_thread.motion
+        motion.register_status_cb(motion_status)
+        latency = args["latency"]
+        restore_wh = None
+        try:
+            with se:
+                restore_wh = self.pushbroom_camera(ac, args)
+                wait_move = self.pushbroom_move(ac, rows[0])
+                for i, row in enumerate(rows):
+                    wait_move()
+                    se.poll()
+                    frames = self.pushbroom_sweep(ac, se, row, args, latency)
+                    # Still at the end of the row until the next move
+                    timeline.hold(time.time())
+                    # Place this row's frames while moving to the next
+                    if i + 1 < len(rows):
+                        wait_move = self.pushbroom_move(ac, rows[i + 1])
+                    xs, latency, fit, dropped = self.pushbroom_place(
+                        frames, timeline, row, args, latency)
+                    self.exploreFrame.emit({
+                        "pastes":
+                        self.pushbroom_pastes(frames, xs, row, args),
+                        "label":
+                        "Pushbroom row",
+                        "i":
+                        i,
+                        "n":
+                        len(rows),
+                        "generation":
+                        args["generation"],
+                        "mm_per_pix":
+                        args["mm_per_pix"],
+                        "x_view":
+                        args["x_view"],
+                        "log":
+                        "Minimap: pushbroom row %u / %u: %u frames (%s), latency %0.3f s (%s)"
+                        %
+                        (i + 1, len(rows), len(frames), "stage status only"
+                         if dropped is None else "%u image shifts dropped" %
+                         (dropped, ), latency, "fit error %0.1f um" %
+                         (fit[1] * 1000, ) if fit else "not fit, using last"),
+                    })
+        except MicroscopeStop:
+            status = "stopped"
+        except Exception as e:
+            traceback.print_exc()
+            status = "failed: %s" % (e, )
+        finally:
+            motion.unregister_status_cb(motion_status)
+            if restore_wh is not None:
+                try:
+                    ac.set_camera_resolution(restore_wh[0], persist=False)
+                except Exception as e:
+                    ac.microscope.log(
+                        "Minimap: failed to restore camera resolution: %s" %
+                        (e, ))
+        try:
+            self.exploreDone.emit(status)
+        except RuntimeError:
+            # GUI already torn down
+            pass
+
+    def pushbroom_camera(self, ac, args):
+        """
+        Temporarily switch to the lowest camera resolution that still fills
+        map frames: higher frame rate => smaller steps between frames
+        Return (resolution to restore, ) or None if not switched
+        """
+        selector = ac.resolution_selector()
+        if selector is None or not selector.can_select():
+            return None
+        current = tuple(selector.selected_wh())
+        min_w = int(math.ceil(args["x_view"] / args["mm_per_pix"]))
+        wh = pushbroom_resolution([(r["width"], r["height"])
+                                   for r in selector.resolutions], current,
+                                  ac.usc.imager.cropped_wh()[0], min_w)
+        if wh is None:
+            return None
+        restore = selector.override
+        try:
+            ac.set_camera_resolution(wh, persist=False)
+        except Exception as e:
+            ac.microscope.log(
+                "Minimap: pushbroom keeping camera at %ux%u: %s" %
+                (current[0], current[1], e))
+            return None
+        ac.microscope.log("Minimap: pushbroom camera %ux%u (was %ux%u)" %
+                          (wh[0], wh[1], current[0], current[1]))
+        return (restore, )
 
     def explore_run(self, ac, se, args):
         """Task thread: visit each position and grab a single frame"""
@@ -765,14 +1134,31 @@ class MinimapTab(ArgusTab):
             # GUI already torn down
             pass
 
+    def same_objective(self, x_view):
+        """
+        Frames for x_view still match the current objective
+        x_view is recalculated when the camera resolution changes (ex: pushbroom
+        temporarily lowers it): rounding differs
+        """
+        return math.isclose(self.ac.objective_config()["x_view"],
+                            x_view,
+                            rel_tol=1e-3)
+
     def explore_frame(self, j):
-        self.status_label.setText("Explore %u / %u" % (j["i"] + 1, j["n"]))
+        self.status_label.setText(
+            "%s %u / %u" % (j.get("label", "Explore"), j["i"] + 1, j["n"]))
+        if "log" in j:
+            self.ac.log(j["log"])
         if j["generation"] != self.generation or not self.enabled():
             return
-        if self.ac.objective_config()["x_view"] != j["x_view"]:
+        if not self.same_objective(j["x_view"]):
             return
         layer = self.stack.layer(j["mm_per_pix"])
-        self.stack.paste(layer, j["small"], *j["xy"])
+        if "pastes" in j:
+            for small, x, y in j["pastes"]:
+                self.stack.paste(layer, small, x, y)
+        else:
+            self.stack.paste(layer, j["small"], *j["xy"])
         self.update_view_tiles()
         bounds = self.scene_bounds()
         if bounds:
@@ -782,6 +1168,7 @@ class MinimapTab(ArgusTab):
         self.explore_se = None
         self.stop_pb.setEnabled(False)
         self.mode_cb.setEnabled(True)
+        self.speed_cb.setEnabled(True)
         self.ac.joystick_enable()
         self.ac.log("Minimap: explore %s" % (status, ))
         self.update_status()
@@ -960,7 +1347,7 @@ class MinimapTab(ArgusTab):
             (pos["x"], pos["y"]) != args["xy"] or pos.get("z") != args["z"]):
             settled = False
         # Objective changed during capture: frame may not match x_view
-        if self.ac.objective_config()["x_view"] != args["x_view"]:
+        if not self.same_objective(args["x_view"]):
             return
         layer = self.stack.layer(args["mm_per_pix"], moving=not settled)
         self.stack.paste(layer, args["small"], *args["xy"])

@@ -128,6 +128,14 @@ class USCImager:
     def processing_timeout(self):
         return self._processing_timeout
 
+    def frame_latency(self):
+        """
+        Seconds from exposure until a frame reaches the capture sink
+        Places frames taken while moving (ex: minimap pushbroom explore)
+        A pushbroom fits this per row: this is the starting guess / fallback
+        """
+        return float(self.j.get("frame_latency", 0.2))
+
     def source(self):
         return self.j.get("source", "auto")
 
