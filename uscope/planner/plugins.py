@@ -5,7 +5,7 @@ import time
 from uscope.planner.plugin import PlannerPlugin, register_plugin
 from uscope.kinematics import Kinematics
 from numpy import polyfit
-from uscope.imager.autofocus import choose_best_image, Autofocus
+from uscope.imager.autofocus import choose_best_image, Autofocus, AutofocusError
 from enum import Enum
 
 
@@ -623,7 +623,13 @@ class PointGenerator3P(PlannerPlugin):
             self.planner.check_yield()
             self.motion.move_absolute(corners[corner])
             self.planner.check_yield()
-            af.coarse()
+            try:
+                af.coarse()
+            except AutofocusError as e:
+                # Autofocus returned to the planned Z: keep it
+                self.log("WARNING: %s refocus failed, keeping planned Z: %s" %
+                         (corner, e))
+                continue
             self.planner.check_yield()
             pos = self.planner.motion.pos()
             # Only z is refocused: keep the planned xy (and so rows / cols)

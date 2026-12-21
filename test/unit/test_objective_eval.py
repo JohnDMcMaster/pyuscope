@@ -412,6 +412,8 @@ class TestJob(unittest.TestCase):
             "z_step_um": 5.0,
             "clear_n": 1,
             "sweep_crop": 0.5,
+            # Mock camera image doesn't change with Z: autofocus can't succeed
+            "autofocus": False,
         }
         job, logs, metrics = self.run_job(config)
         self.assertTrue(job.succeeded(), (job.result_message, logs))
@@ -457,6 +459,14 @@ class TestJob(unittest.TestCase):
                                                     "analysis.json")))
         self.assertEqual(compare.analyze_run(run.path)["label"], "Mock 5x")
 
+    def test_autofocus_flat(self):
+        # Flat mock image: autofocus refuses rather than picking an endpoint
+        job, _logs, _metrics = self.run_job({"center_n": 1})
+        self.assertFalse(job.succeeded())
+        self.assertIn("flat focus sweep", job.result_message)
+        self.assertEqual(
+            EvalRun.load(job.eval_run.path).manifest["status"], "failed")
+
     def test_missing_primary(self):
         job, logs, _metrics = self.run_job({"primary": "fiducial_0p15mm"})
         self.assertFalse(job.succeeded())
@@ -473,7 +483,8 @@ class TestJob(unittest.TestCase):
             config={
                 "grid_n": 3,
                 "z_range_um": 100,
-                "z_step_um": 2
+                "z_step_um": 2,
+                "autofocus": False,
             },
             objective={"label": "stop"},
             positions={"div_0p01mm": {

@@ -1,5 +1,5 @@
 from uscope.imagep.pipeline import CSImageProcessor
-from uscope.imager.autofocus import Autofocus
+from uscope.imager.autofocus import Autofocus, AutofocusError
 from uscope.threads import CommandThreadBase, SimpleThread
 from uscope.imagep.util import find_qr_code_match
 
@@ -56,6 +56,10 @@ class ImageProcessingThreadBase(CommandThreadBase):
         except MicroscopeStop:
             self.log("Autofocus cancelled")
             raise
+        # Expected outcome, not a thread crash. Callers still see it as an error
+        except AutofocusError as e:
+            self.log("Autofocus failed: %s" % (e, ))
+            return e
         finally:
             self.autofocus_running = False
 

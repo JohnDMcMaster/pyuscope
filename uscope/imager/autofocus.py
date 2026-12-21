@@ -4,7 +4,17 @@ from uscope.imagep.util import RC_CONST
 from uscope.microscope import StopEvent
 
 
-def choose_best_image(images_iter, log=None, verbose=False):
+class AutofocusError(Exception):
+    """
+    Autofocus could not pick a position (ex: flat / saturated sweep)
+    """
+    pass
+
+
+def score_images(images_iter, log=None, verbose=False):
+    """
+    Return [(key, score), ...] in iteration order: every sample is kept
+    """
     take_center = True
 
     if not log:
@@ -12,7 +22,7 @@ def choose_best_image(images_iter, log=None, verbose=False):
         def log(s):
             print(s)
 
-    scores = {}
+    samples = []
     verbose and log(" AF choose")
     for fni, (imagek, im_pil) in enumerate(images_iter):
 
@@ -38,9 +48,45 @@ def choose_best_image(images_iter, log=None, verbose=False):
         im_cv = image_pil2cv(im_pil)
         score = get_score(im_cv)
         verbose and log("  AF choose %u (%0.6f): %0.3f" % (fni, imagek, score))
-        scores[score] = imagek, fni
-    _score, (k, fni) = sorted(scores.items())[-1]
-    verbose and log(" AF choose winner: %s" % k)
+        samples.append((imagek, score))
+    return samples
+
+
+def best_run(scores, strict=True):
+    """
+    Return (first, last) indices of the highest scoring run of samples
+    Ties are kept: adjacent equal maxima form one run
+    strict: raise AutofocusError if there is no single peak:
+        every sample scores the same (ex: blank or saturated images)
+        or the maximum occurs at separated positions
+    Otherwise the first highest run is used
+    """
+    best = max(scores)
+    indices = [i for i, score in enumerate(scores) if score == best]
+    if strict:
+        if min(scores) == best:
+            raise AutofocusError(
+                "flat focus sweep (blank or saturated images?)")
+        if indices[-1] - indices[0] + 1 != len(indices):
+            raise AutofocusError(
+                "ambiguous focus sweep: separated equal peaks")
+    last = indices[0]
+    while last + 1 < len(scores) and scores[last + 1] == best:
+        last += 1
+    return indices[0], last
+
+
+def choose_best_image(images_iter, log=None, verbose=False, strict=False):
+    """
+    Return (key, index) of the sharpest image
+    Equal scores resolve to the middle of the highest run
+    strict: see best_run()
+    """
+    samples = score_images(images_iter, log=log, verbose=verbose)
+    first, last = best_run([score for _k, score in samples], strict=strict)
+    fni = (first + last) // 2
+    k = samples[fni][0]
+    verbose and (log or print)(" AF choose winner: %s" % k)
     return k, fni
 
 
@@ -61,12 +107,35 @@ class Autofocus:
         self.imager = imager
         self.kinematics = kinematics
         self.poll = poll
-        # Last auto_focus_pass() picked the first or last image
+        # Last auto_focus_pass() peak touched the first or last image
         self.last_at_end = False
+        # Which: "first", "last" or None
+        self.last_end = None
 
     def move_absolute_wait(self, pos):
         self.move_absolute(pos, block=True)
         self.kinematics.wait_autofocus()
+
+    def z_limits(self):
+        """
+        Configured (min, max) Z soft limits, either may be None
+        """
+        motion = getattr(self.microscope, "motion", None)
+        if motion is None:
+            return None, None
+        limits = motion.get_soft_limits()
+        return limits["mins"].get("z"), limits["maxs"].get("z")
+
+    def check_z_limits(self, lo, hi):
+        """
+        Refuse a sweep before moving rather than fail part way through
+        """
+        zmin, zmax = self.z_limits()
+        if (zmin is not None and lo < zmin) or (zmax is not None
+                                                and hi > zmax):
+            raise AutofocusError(
+                "autofocus sweep %0.6f to %0.6f exceeds Z limits %s to %s" %
+                (lo, hi, zmin, zmax))
 
     def auto_focus_pass(self,
                         se,
@@ -75,20 +144,16 @@ class Autofocus:
                         move_target=True,
                         start_pos=None):
         """
-        for outer_i in range(3):
-            self.log("autofocus: try %u / 3" % (outer_i + 1,))
-            # If we are reasonably confident we found the local minima stop
-            # TODO: if repeats should bias further since otherwise we are repeating steps
-            if abs(step_pm - fni) <= 2:
-                self.log("autofocus: converged")
-                return
-        self.log("autofocus: timed out")
+        Raises AutofocusError, without moving to a result, if the sweep
+        is out of Z limits or has no single peak
         """
 
         # Very basic short range
         if start_pos is None:
             start_pos = self.pos()["z"]
         steps = step_pm * 2 + 1
+        self.check_z_limits(start_pos - step_pm * abs(step_size),
+                            start_pos + step_pm * abs(step_size))
 
         # Doing generator allows easier to process images as movement is done / settling
         def gen_images():
@@ -107,10 +172,19 @@ class Autofocus:
         se.poll()
         if self.poll:
             self.poll()
-        target_pos, fni = choose_best_image(gen_images())
+        samples = score_images(gen_images())
+        first, last = best_run([score for _k, score in samples])
+        fni = (first + last) // 2
+        target_pos = samples[fni][0]
         self.log("autofocus: set %0.6f at %u / %u" %
                  (target_pos, fni + 1, steps))
-        self.last_at_end = fni in (0, steps - 1)
+        if first == 0:
+            self.last_end = "first"
+        elif last == steps - 1:
+            self.last_end = "last"
+        else:
+            self.last_end = None
+        self.last_at_end = self.last_end is not None
         se.poll()
         if self.poll:
             self.poll()
@@ -148,33 +222,53 @@ class Autofocus:
         """
         max_extend: coarse passes to add, centered on the best position,
             while the best image is at the end of the range
+        On AutofocusError return to the starting Z then re-raise
+        On STOP (MicroscopeStop) or any other error leave Z where it is
         """
         with StopEvent(self.microscope) as se:
-            # MVP intended for 20x
-            # 2 um is standard focus step size
-            self.log("autofocus: coarse")
-            parameters = self.coarse_parameters(objective_config)
+            start_z = self.pos()["z"]
+            try:
+                self._coarse(se, objective_config, max_extend, start_z)
+            except AutofocusError as e:
+                self.log("autofocus: failed: %s" % (e, ))
+                # Never travel once STOP was requested
+                se.poll()
+                if self.poll:
+                    self.poll()
+                if self.pos()["z"] != start_z:
+                    self.log("autofocus: returning to start %0.6f" %
+                             start_z)
+                    self.move_absolute_wait({"z": start_z})
+                raise
+
+    def _coarse(self, se, objective_config, max_extend, start_z):
+        # MVP intended for 20x
+        # 2 um is standard focus step size
+        self.log("autofocus: coarse")
+        parameters = self.coarse_parameters(objective_config)
+        coarse_z = self.auto_focus_pass(se,
+                                        step_size=parameters["step_size"],
+                                        step_pm=parameters["step_pm"],
+                                        move_target=False,
+                                        start_pos=start_z)
+        direction = self.last_end
+        for _ in range(max_extend):
+            # Only keep going the same way: the other side was already swept
+            if self.last_end is None or self.last_end != direction:
+                break
+            self.log("autofocus: best at the end of the range, extending")
             coarse_z = self.auto_focus_pass(se,
                                             step_size=parameters["step_size"],
                                             step_pm=parameters["step_pm"],
-                                            move_target=False)
-            for _ in range(max_extend):
-                if not self.last_at_end:
-                    break
-                self.log("autofocus: best at the end of the range, extending")
-                coarse_z = self.auto_focus_pass(
-                    se,
-                    step_size=parameters["step_size"],
-                    step_pm=parameters["step_pm"],
-                    move_target=False,
-                    start_pos=coarse_z)
-            self.log("autofocus: fine")
-            parameters = self.fine_parameters(objective_config)
-            self.auto_focus_pass(se,
-                                 step_size=parameters["step_size"],
-                                 step_pm=parameters["step_pm"],
-                                 start_pos=coarse_z)
-            self.log("autofocus: done")
+                                            move_target=False,
+                                            start_pos=coarse_z)
+        self.log("autofocus: fine")
+        parameters = self.fine_parameters(objective_config)
+        self.auto_focus_pass(se,
+                             step_size=parameters["step_size"],
+                             step_pm=parameters["step_pm"],
+                             start_pos=coarse_z)
+        self.log("autofocus: done")
 
 
 class AutoStacker:
