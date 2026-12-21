@@ -1,6 +1,7 @@
 import os
 from PIL import Image
 from uscope.imager import pixel_format as pixel_format_mod
+from uscope.imager import exif_io
 """
 PIL im objects are core
 However EXIF and stuff isn't written until end in some API contexts
@@ -110,7 +111,7 @@ class CapturedImage:
         (.png, .tif, .tiff) the full depth data is written
         Otherwise the 8 bit RGB image is written
 
-        Native writes go through OpenCV which can't embed EXIF
+        Native writes go through OpenCV. EXIF is added afterwards
         meta["save_info"] records what was actually written
         """
         info = {"source": "image", "exif": self.exif_bytes is not None}
@@ -121,14 +122,13 @@ class CapturedImage:
             if reason:
                 raise ValueError(f"Cannot save native image {fn}: {reason}")
             self._save_data(fn)
+            exif_io.embed_exif(fn, self.exif_bytes)
             info = {
                 "source": "native",
                 "kind": self.native_kind(),
                 "dtype": str(self.data.dtype),
-                "exif": False,
+                "exif": self.exif_bytes is not None,
             }
-            if self.exif_bytes is not None:
-                info["exif_dropped"] = True
             self.set_meta_kv("save_info", info)
             return
         if self.exif_bytes is not None:

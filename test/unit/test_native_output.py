@@ -6,13 +6,24 @@ from unittest.mock import Mock, patch
 
 import cv2
 import numpy as np
+import piexif
 from PIL import Image
 
 from uscope.imagep.plugins import (SHARP1_KERNEL, CorrectWhiteBalancePlugin,
-                                   get_plugin_ctors, sharpen)
+                                   StabilizationPlugin, get_plugin_ctors,
+                                   sharpen)
+from uscope.imager import exif_io
 from uscope.imagep.streams import SnapshotCSIP
 from uscope.imagep.util import EtherealImageR, EtherealImageW
 from uscope.imager.image_sequence import CapturedImage
+
+# As ImagerProperties.prepare_exif_bytes()
+EXIF = piexif.dump({"Exif": {34850: 1, 33434: (12345, 1000000)}})
+
+
+def exposure(fn):
+    exif = exif_io.read_exif_bytes(fn)
+    return exif and piexif.load(exif)["Exif"].get(33434)
 
 
 class TestNativeOutput(unittest.TestCase):
@@ -54,18 +65,20 @@ class TestNativeOutput(unittest.TestCase):
                 decoded = decoded[:, :, ::-1]
             self.assertEqual(decoded.dtype, expected.dtype)
             np.testing.assert_array_equal(decoded, expected)
+            if capim.exif_bytes is not None:
+                self.assertEqual(exposure(fn), (12345, 1000000), fn)
 
     def test_geometry_and_precision(self):
         for dtype in (np.uint8, np.uint16):
             rgb = self.rgb.astype(dtype)
             preview = (rgb >> 8).astype(np.uint8) if dtype == np.uint16 else rgb
             capim = CapturedImage(Image.fromarray(preview), data=rgb,
-                                  exif_bytes=b"metadata")
+                                  exif_bytes=EXIF)
             self.process(capim, scale_factor=0.5, videoflip_method="rotate-180")
             self.round_trip(capim, rgb[1::2, 1::2][::-1, ::-1])
             np.testing.assert_array_equal(np.asarray(capim.image),
                                           preview[1::2, 1::2][::-1, ::-1])
-            self.assertTrue(capim.meta["save_info"]["exif_dropped"])
+            self.assertTrue(capim.meta["save_info"]["exif"])
             self.assertEqual(capim.meta["native"]["geometry"], "final")
 
     def test_raw_geometry(self):
@@ -96,6 +109,7 @@ class TestNativeOutput(unittest.TestCase):
         src = os.path.join(self.directory, "input.png")
         dst = os.path.join(self.directory, "output.tif")
         self.assertTrue(cv2.imwrite(src, self.rgb[:, :, ::-1]))
+        exif_io.embed_exif(src, EXIF)
         CorrectWhiteBalancePlugin(log=Mock()).run(
             {"image": EtherealImageR(fn=src)},
             {"image": EtherealImageW(want_fn=dst)},
@@ -104,6 +118,21 @@ class TestNativeOutput(unittest.TestCase):
         expected[:, :, 2] *= 2
         np.testing.assert_array_equal(cv2.imread(dst, cv2.IMREAD_UNCHANGED),
                                       expected[:, :, ::-1])
+        self.assertEqual(exposure(dst), (12345, 1000000))
+
+    def test_directory_stabilization(self):
+        srcs = []
+        for i in range(3):
+            src = os.path.join(self.directory, "input_%u.tif" % i)
+            self.assertTrue(cv2.imwrite(src, (self.rgb + i)[:, :, ::-1]))
+            exif_io.embed_exif(src, EXIF)
+            srcs.append(EtherealImageR(fn=src))
+        dst = os.path.join(self.directory, "stabilized.tif")
+        StabilizationPlugin(log=Mock()).run(
+            {"images": srcs}, {"image": EtherealImageW(want_fn=dst)})
+        np.testing.assert_array_equal(cv2.imread(dst, cv2.IMREAD_UNCHANGED),
+                                      (self.rgb + 1)[:, :, ::-1])
+        self.assertEqual(exposure(dst), (12345, 1000000))
 
     def test_unsupported_native_plugin(self):
         capim = CapturedImage(Image.new("RGB", (12, 8)), data=self.rgb,

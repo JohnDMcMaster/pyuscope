@@ -2,6 +2,7 @@ from uscope.imager.imager_util import format_mm_3dec
 from uscope.imager import crop as cropmod
 from uscope.imager import pixel_format
 from uscope.imager.image_sequence import NATIVE_EXTENSIONS
+from uscope.imager import exif_io
 from uscope.cal.analysis.color import apply_gains, apply_gains_pil, effective_gains
 from uscope.cal.analysis.illumination import frame_full_scale
 
@@ -152,12 +153,42 @@ class IPPlugin:
         finally:
             if self.tmp_dir:
                 self.clear_tmp_dir()
+        self.carry_exif(data_in, data_out)
+
+    # Output EXIF (exposure etc) describes the (first) input. Off for merges
+    # where that would be wrong (ex: HDR)
+    carries_exif = True
+
+    def carry_exif(self, data_in, data_out):
+        """
+        Copy the input file's EXIF to an output file written without it
+        (ex: OpenCV / enfuse writes). Best effort: never fails the run
+        """
+        image_out = data_out.get("image")
+        if not self.carries_exif or image_out is None or image_out.want_im:
+            return
+        image_in = data_in.get("image")
+        if image_in is None and data_in.get("images"):
+            image_in = data_in["images"][0]
+        fn_in = file_input(image_in) if image_in is not None else None
+        fn_out = image_out.get_filename()
+        if not fn_in or not fn_out or not os.path.exists(fn_out):
+            return
+        try:
+            exif = exif_io.read_exif_bytes(fn_in)
+            if exif and not exif_io.read_exif_bytes(fn_out):
+                exif_io.embed_exif(fn_out, exif)
+        except Exception as e:
+            self.log(f"WARNING: {fn_out}: EXIF not copied: {e}")
 
     def _run(self, data_in, data_out, options={}):
         assert 0, "required"
 
 
 class HDREnfusePlugin(IPPlugin):
+    # Merged exposures: no single exposure to report
+    carries_exif = False
+
     def __init__(self, log, default_options={}, microscope=None):
         super().__init__(log=log,
                          microscope=microscope,
@@ -204,6 +235,9 @@ luminance-hdr-cli --tmo ferradans --tmoFerRho 1.0 --tmoFerInvAlpha 0.5 -o out/ou
 
 
 class HDRLuminancePlugin(IPPlugin):
+    # Merged exposures: no single exposure to report
+    carries_exif = False
+
     def __init__(self, log, default_options={}, microscope=None):
         super().__init__(log=log,
                          microscope=microscope,
