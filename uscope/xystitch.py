@@ -24,11 +24,14 @@ scan of a job to download its results into
 """
 
 from uscope.util import readj, utcnow
+import contextlib
 import json
 import os
 import re
 import shutil
+import signal
 import subprocess
+import threading
 import time
 
 ENV_XY_JOB = "PYUSCOPE_XY_JOB"
@@ -37,6 +40,8 @@ OUT_DIR = "xystitch"
 RECEIPT_FN = "xystitch_remote.json"
 REGISTRY_FN = "xystitch_jobs.json"
 STATUS_FN = "status.json"
+# In OUT_DIR, while it is stitched
+SCRATCH_DIRS = ("work", "tmp")
 
 MODES = ("local", "remote")
 FINAL_STATES = ("done", "rejected", "failed", "cancelled")
@@ -92,6 +97,8 @@ def describe(job):
         ret += ": " + "; ".join(job.get("reasons") or ["see log"])
     elif state == "failed":
         ret += ": %s" % (job.get("error") or "see log", )
+    elif state == "cancelled" and job.get("error"):
+        ret += ": %s" % (job["error"], )
     return ret
 
 
@@ -204,6 +211,53 @@ def clear_out_dir(job_dir):
     shutil.rmtree(job_dir)
 
 
+def exit_error(rc, what="xy-job"):
+    """Why a process that didn't tell itself exited"""
+    if rc < 0:
+        ret = f"{what} was killed (signal {-rc})"
+        if -rc in (signal.SIGKILL, signal.SIGTERM):
+            # The kernel, earlyoom, systemd-oomd
+            ret += ", probably out of memory"
+        return ret
+    return f"{what} exited with status {rc}"
+
+
+@contextlib.contextmanager
+def stop_with_us(popen):
+    """
+    Don't leave popen running if we are interrupted or terminated: it would
+    keep writing to a scan that a new stitch may be started on
+    """
+
+    def stop():
+        if popen.poll() is None:
+            # xy-job stops its children and cleans up
+            popen.terminate()
+            try:
+                popen.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                popen.kill()
+                popen.wait()
+
+    def terminated(signum, _frame):
+        stop()
+        # As if there was no handler: a queued job stays queued
+        signal.signal(signum, signal.SIG_DFL)
+        os.kill(os.getpid(), signum)
+
+    old = None
+    try:
+        # Only allowed in the main thread
+        if (threading.current_thread() is threading.main_thread()
+                and signal.getsignal(signal.SIGTERM) == signal.SIG_DFL):
+            old = signal.signal(signal.SIGTERM, terminated)
+        yield
+    finally:
+        stop()
+        if old is not None:
+            signal.signal(signal.SIGTERM, old)
+
+
 def stitch_local(image_dir,
                  scan_dir=None,
                  name=None,
@@ -240,15 +294,19 @@ def stitch_local(image_dir,
     log(f"xystitch: stitching {image_dir} (log: {job_dir}/log/stitch.log)")
     popen = subprocess.Popen([xy_job, "run", job_dir])
     last = None
-    while True:
-        rc = popen.poll()
-        status = local_status(scan_dir) or {}
-        if status and describe(status) != last:
-            last = describe(status)
-            log("xystitch: " + last)
-        if rc is not None:
-            break
-        time.sleep(poll)
+    with stop_with_us(popen):
+        while True:
+            rc = popen.poll()
+            status = local_status(scan_dir) or {}
+            if status and describe(status) != last:
+                last = describe(status)
+                log("xystitch: " + last)
+            if rc is not None:
+                break
+            time.sleep(poll)
+    # Left if it was killed, can be many GB
+    for name in SCRATCH_DIRS:
+        shutil.rmtree(os.path.join(job_dir, name), ignore_errors=True)
     state = status.get("state")
     if state == "done" and rc == 0:
         log(f"xystitch: wrote {job_dir}/out")
@@ -256,7 +314,7 @@ def stitch_local(image_dir,
     if state not in FINAL_STATES:
         status = dict(status,
                       state="failed",
-                      error=f"xy-job exited with status {rc}")
+                      error=exit_error(rc))
     raise XystitchError("xystitch: %s. See %s/log/stitch.log" %
                         (describe(status), job_dir))
 

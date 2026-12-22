@@ -223,13 +223,14 @@ class TestQueue(LocalStitchTestCase):
         thread.command = lambda fn: ["sh", "-c", "kill -9 $$"]
         fn = self.add("bad")
         thread.run_one(fn, stitch_queue.queue_jobs(self.queue_dir)[0][1])
-        self.assertLogged("exit code -9")
+        self.assertLogged("was killed (signal 9), probably out of memory")
         # Not tried forever
         self.assertFalse(os.path.exists(fn))
         status = stitch.get_engine("xystitch-local").status(
             os.path.join(self.tmp, "bad"))
         self.assertEqual((status["state"], status["error"]),
-                         ("failed", "exit code -9"))
+                         ("failed", "stitch process was killed (signal 9), "
+                          "probably out of memory"))
 
     def test_shutdown(self):
         """The running one completes on its own, the queued one is kept"""

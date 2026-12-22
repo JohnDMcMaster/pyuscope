@@ -7,10 +7,14 @@ against an in memory stand in for the xystitch job server
 import hashlib
 import json
 import os
+import psutil
 import shutil
+import signal
 import stat
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -59,6 +63,9 @@ def write_scan(scan_dir, processed=None):
     with open(os.path.join(image_dir, "notes.jpg"), "wb") as f:
         f.write(b"x")
     return image_dir
+
+
+time_sleep = time.sleep
 
 
 class XystitchTestCase(unittest.TestCase):
@@ -175,6 +182,79 @@ class TestLocal(XystitchTestCase):
                                   xy_job=self.xy_job,
                                   log=self.log,
                                   poll=0.01)
+
+    def write_xy_job(self, code):
+        with open(self.xy_job, "w") as f:
+            f.write("#!%s\nimport os, signal, sys, time\njob = sys.argv[2]\n%s"
+                    % (sys.executable, code))
+
+    def test_killed(self):
+        self.write_xy_job("""
+os.makedirs(os.path.join(job, "tmp", "x"))
+open(os.path.join(job, "status.json"), "w").write('{"state": "running"}')
+os.kill(os.getpid(), signal.SIGKILL)
+""")
+        scan = os.path.join(self.tmp, "scan")
+        write_scan(scan)
+        with self.assertRaisesRegex(xystitch.XystitchError,
+                                    "failed: .*signal 9.*out of memory"):
+            xystitch.stitch_local(scan, xy_job=self.xy_job, log=self.log)
+        self.assertFalse(os.path.exists(os.path.join(scan, "xystitch", "tmp")))
+        # Again
+        with open(self.xy_job, "w") as f:
+            f.write(FAKE_XY_JOB)
+        status = xystitch.stitch_local(scan,
+                                       xy_job=self.xy_job,
+                                       log=self.log,
+                                       poll=0.01)
+        self.assertEqual(status["state"], "done")
+
+    def test_stopped_with_us(self):
+        self.write_xy_job("""
+open(os.path.join(job, "pid"), "w").write(str(os.getpid()))
+time.sleep(60)
+""")
+        scan = os.path.join(self.tmp, "scan")
+        write_scan(scan)
+        pid_fn = os.path.join(scan, "xystitch", "pid")
+
+        def wait_pid(alive):
+            end = time.monotonic() + 20
+            while not (os.path.exists(pid_fn) and open(pid_fn).read()):
+                self.assertLess(time.monotonic(), end)
+                time.sleep(0.05)
+            pid = int(open(pid_fn).read())
+            self.assertTrue(alive or not psutil.pid_exists(pid))
+
+        # Interrupted
+        with mock.patch.object(xystitch.time, "sleep",
+                               side_effect=KeyboardInterrupt) as sleep:
+
+            def interrupt(_seconds):
+                sleep.side_effect = None
+                with mock.patch.object(xystitch.time, "sleep", time_sleep):
+                    wait_pid(True)
+                raise KeyboardInterrupt
+
+            sleep.side_effect = interrupt
+            with self.assertRaises(KeyboardInterrupt):
+                xystitch.stitch_local(scan, xy_job=self.xy_job, log=self.log)
+        wait_pid(False)
+
+        # Terminated
+        shutil.rmtree(os.path.join(scan, "xystitch"))
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path))
+        proc = subprocess.Popen([
+            sys.executable, "-c", "import sys; from uscope import xystitch; "
+            "xystitch.stitch_local(sys.argv[1], xy_job=sys.argv[2], options={})",
+            scan, self.xy_job
+        ],
+                                env=env)
+        self.addCleanup(proc.kill)
+        wait_pid(True)
+        proc.terminate()
+        self.assertEqual(proc.wait(timeout=30), -signal.SIGTERM)
+        wait_pid(False)
 
     def test_not_a_job(self):
         scan = os.path.join(self.tmp, "scan")

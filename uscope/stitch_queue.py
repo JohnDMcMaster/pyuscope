@@ -322,7 +322,7 @@ class LocalStitchThread(SimpleThread):
             rc = popen.returncode
             if rc not in (0, EXIT_FAILED, EXIT_GONE):
                 # Didn't get to record it itself
-                self.record_failed(job, f"exit code {rc}")
+                self.record_failed(job, self.exit_error(rc))
             self.log_result(job, rc, time.time() - tstart)
         except Exception as e:
             self.log(f"WARNING: local stitch of {describe(job)} failed: {e}")
@@ -335,6 +335,10 @@ class LocalStitchThread(SimpleThread):
                 # memory) don't try forever
                 queue_remove(fn)
                 self.update_status(queue_jobs(self.queue_dir))
+
+    @staticmethod
+    def exit_error(rc):
+        return xystitch.exit_error(rc, "stitch process")
 
     def record_failed(self, job, error):
         started = stitch.read_record(job["scan_dir"]).get(job["engine"],
@@ -370,7 +374,7 @@ class LocalStitchThread(SimpleThread):
             )
         else:
             why = (last_line(self.log_fn(job))
-                   if rc == EXIT_FAILED else None) or f"exit code {rc}"
+                   if rc == EXIT_FAILED else None) or self.exit_error(rc)
             self.log(
                 f"WARNING: local stitch of {describe(job)} failed after {elapsed}: {why}. See {self.log_fn(job)}"
             )
