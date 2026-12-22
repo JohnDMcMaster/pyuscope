@@ -270,28 +270,58 @@ class MainWindow(AMainWindow):
     def expertViewTriggered(self):
         """
         Show / hide tabs and options most users don't need
-        (QTabWidget.setTabVisible() is Qt 5.15+ => remove / re-insert)
         """
         expert = self.expertView.isChecked()
         self.enableRtspServer.setVisible(expert)
         for _plugin, tab in self.plugin_tabs:
             tab.set_expert_view(expert)
-        all_tabs = list(self.ac.tabs.items())
-        for name, tab in all_tabs:
-            if tab not in self.expert_tabs:
+        self.place_tabs()
+
+    def place_tabs(self):
+        """
+        Update the top level tabs and groups from ac.tabs, without the expert
+        only ones unless in expert view. The selected tabs stay selected
+        """
+        expert = self.expertView.isChecked()
+        top = []
+        members = {}
+        for title, tab in self.ac.tabs.items():
+            if tab in self.expert_tabs and not expert:
+                # Not placed yet at startup => would draw over the main window
+                tab.hide()
                 continue
-            index = self.tab_widget.indexOf(tab)
-            if expert and index < 0:
-                # Restore original position relative to tabs still shown
-                insert_at = 0
-                for _name, other in all_tabs:
-                    if other is tab:
-                        break
-                    if self.tab_widget.indexOf(other) >= 0:
-                        insert_at += 1
-                self.tab_widget.insertTab(insert_at, tab, name)
-            elif not expert and index >= 0:
-                self.tab_widget.removeTab(index)
+            group = self.tab_groups.get(tab)
+            if group is None:
+                top.append((title, tab))
+                continue
+            if group not in members:
+                members[group] = []
+                top.append((group, self.group_widgets[group]))
+            members[group].append((title, tab))
+        for group, widget in self.group_widgets.items():
+            self.sync_tab_widget(widget, members.get(group, []))
+            if group not in members:
+                widget.hide()
+        self.sync_tab_widget(self.tab_widget, top)
+
+    @staticmethod
+    def sync_tab_widget(tab_widget, wanted):
+        """
+        wanted: [(title, widget)]
+        (QTabWidget.setTabVisible() is Qt 5.15+ => remove / re-insert)
+        """
+        widgets = [widget for _title, widget in wanted]
+        for index in reversed(range(tab_widget.count())):
+            if tab_widget.widget(index) not in widgets:
+                tab_widget.removeTab(index)
+        for index, (title, widget) in enumerate(wanted):
+            if tab_widget.widget(index) is not widget:
+                tab_widget.insertTab(index, widget, title)
+
+    def tab_container(self, tab):
+        """QTabWidget a main tab goes in: its group's or the top level one"""
+        return self.group_widgets.get(self.tab_groups.get(tab),
+                                      self.tab_widget)
 
     def get_tab(self, name):
         """
@@ -315,14 +345,17 @@ class MainWindow(AMainWindow):
             self.argus_options_window.show()
             self.argus_options_window.raise_()
             return tab
-        if self.tab_widget.indexOf(tab) < 0:
+        container = self.tab_container(tab)
+        if container.indexOf(tab) < 0:
             if tab not in self.expert_tabs:
                 return None
             self.ac.log("Enabling expert view to show the %s tab" %
                         self.tab_widget_name(tab))
             self.expertView.setChecked(True)
             self.expertViewTriggered()
-        self.tab_widget.setCurrentWidget(tab)
+        container.setCurrentWidget(tab)
+        if container is not self.tab_widget:
+            self.tab_widget.setCurrentWidget(container)
         self.raise_()
         self.activateWindow()
         return tab
@@ -357,6 +390,9 @@ class MainWindow(AMainWindow):
         # Every tab and Advanced options page (uscope/gui/plugins.py)
         self.plugin_tabs = []
         self.expert_tabs = set()
+        # Grouped tab => group name, group name => QTabWidget
+        self.tab_groups = {}
+        self.group_widgets = {}
         layout = self.layout_arg
         if layout is None:
             layout = self.ac.aconfig.layout()
@@ -370,6 +406,10 @@ class MainWindow(AMainWindow):
                 self.ac.tabs[plugin.title] = tab
                 if plugin.expert_only:
                     self.expert_tabs.add(tab)
+                if plugin.group:
+                    self.tab_groups[tab] = plugin.group
+                    if plugin.group not in self.group_widgets:
+                        self.group_widgets[plugin.group] = QTabWidget(self)
 
         # Shell features (menus, ...) operating on built in tabs
         # None if the layout doesn't have them
@@ -392,11 +432,12 @@ class MainWindow(AMainWindow):
         self.argus_options_window = ArgusOptionsWindow(self)
 
     def builtin_tab_names(self):
+        """Including the groups"""
         instrument_tabs = list(self.instrumentTabs.values())
         return [
             name for name, tab in self.ac.tabs.items()
             if tab not in instrument_tabs
-        ]
+        ] + [name for name in self.group_widgets if name not in self.ac.tabs]
 
     def instrument_tab_add(self, entry, live=False):
         """
@@ -414,24 +455,24 @@ class MainWindow(AMainWindow):
             # Not in a layout => must hide or it draws over the main window
             tab.hide()
         else:
-            # Insert after any other instrument tabs, before Batch
+            # Insert after any other instrument tabs, before the Advanced group
             tabs = list(self.ac.tabs.items())
             index = len(tabs)
-            if self.batchTab is not None:
-                index = [t for _name, t in tabs].index(self.batchTab)
-            tabs.insert(index, (entry["tab_name"], tab))
+            for i, (_name, other) in enumerate(tabs):
+                if self.tab_groups.get(other) == gui_plugins.GROUP_ADVANCED:
+                    index = i
+                    break
+            tab_name = entry["tab_name"]
+            # Saved before a built in tab got this name
+            if tab_name in self.builtin_tab_names():
+                tab_name += " (instrument)"
+            tabs.insert(index, (tab_name, tab))
             self.ac.tabs = dict(tabs)
         if live:
             # Not initUI(): that also re-runs ArgusCommon.initUI()
             tab._initUI()
             if entry["visible"]:
-                insert_at = 0
-                for _name, other in self.ac.tabs.items():
-                    if other is tab:
-                        break
-                    if self.tab_widget.indexOf(other) >= 0:
-                        insert_at += 1
-                self.tab_widget.insertTab(insert_at, tab, entry["tab_name"])
+                self.place_tabs()
             tab._post_ui_init()
         return tab
 
@@ -752,9 +793,8 @@ class MainWindow(AMainWindow):
             self.ac.top_widget = self.top_widget
             layout.addWidget(self.top_widget)
 
+            # Filled by place_tabs()
             self.tab_widget = QTabWidget()
-            for tab_name, tab in self.ac.tabs.items():
-                self.tab_widget.addTab(tab, tab_name)
             layout.addWidget(self.tab_widget)
 
             return layout
@@ -766,6 +806,7 @@ class MainWindow(AMainWindow):
         self.central_widget.setLayout(layout)
         self.setCentralWidget(self.central_widget)
         self.createMenuBar()
+        self.place_tabs()
 
     def initUI(self):
         super().initUI()

@@ -6,6 +6,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 _TMP = tempfile.mkdtemp(prefix="pyuscope-argus-gui-")
 os.environ["PYUSCOPE_DATA_DIR"] = _TMP
@@ -27,8 +28,11 @@ video_sink.setup_qt_platform()
 app = QApplication.instance() or QApplication([])
 
 from uscope import config as uconfig
+from uscope import local_stitch
 from uscope.app.argus.main import MainWindow
 from uscope.planner import xy3p
+
+ROOT = os.path.realpath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
 MAIN_TABS = [
     "Main",
@@ -38,14 +42,9 @@ MAIN_TABS = [
     "Panorama",
     "Imager",
 ]
-EXPERT_TABS = [
-    "GRBL",
-    "Calibrate",
-    "Objective eval",
-    "Batch",
-    "Scripting",
-    "CloudStitch",
-]
+PANORAMA_TABS = ["Scan", "Stitching"]
+PANORAMA_EXPERT_TABS = ["Batch", "CloudStitch"]
+ADVANCED_TABS = ["GRBL", "Objective eval", "Scripting", "Calibrate"]
 
 
 class TestArgusGui(unittest.TestCase):
@@ -59,20 +58,147 @@ class TestArgusGui(unittest.TestCase):
     def tearDownClass(cls):
         cls.mw.shutdown()
 
-    def shown_tabs(self):
-        tw = self.mw.tab_widget
+    def shown_tabs(self, group=None):
+        tw = self.mw.group_widgets[group] if group else self.mw.tab_widget
         return [tw.tabText(i) for i in range(tw.count())]
 
+    def set_expert(self, expert):
+        self.mw.expertView.setChecked(expert)
+        self.mw.expertViewTriggered()
+
     def test_tab_order(self):
-        self.assertEqual(list(self.mw.ac.tabs), MAIN_TABS + EXPERT_TABS)
+        self.assertEqual(
+            list(self.mw.ac.tabs), MAIN_TABS[:4] + PANORAMA_TABS +
+            PANORAMA_EXPERT_TABS + ["Imager"] + ADVANCED_TABS)
 
     def test_expert_view(self):
-        self.mw.expertView.setChecked(False)
-        self.mw.expertViewTriggered()
-        self.assertEqual(self.shown_tabs(), MAIN_TABS)
-        self.mw.expertView.setChecked(True)
-        self.mw.expertViewTriggered()
-        self.assertEqual(self.shown_tabs(), MAIN_TABS + EXPERT_TABS)
+        for _i in range(2):
+            self.set_expert(False)
+            self.assertEqual(self.shown_tabs(), MAIN_TABS)
+            self.assertEqual(self.shown_tabs("Panorama"), PANORAMA_TABS)
+            self.assertEqual(self.shown_tabs("Advanced"), [])
+            for name in ("Batch", "GRBL"):
+                self.assertFalse(self.mw.get_tab(name).isVisible(), name)
+            self.set_expert(True)
+            self.assertEqual(self.shown_tabs(), MAIN_TABS + ["Advanced"])
+            self.assertEqual(self.shown_tabs("Panorama"),
+                             PANORAMA_TABS + PANORAMA_EXPERT_TABS)
+            self.assertEqual(self.shown_tabs("Advanced"), ADVANCED_TABS)
+
+    def test_expert_view_keeps_selection(self):
+        mw = self.mw
+        self.set_expert(True)
+        mw.show_tab("Stitching")
+        for expert in (False, True):
+            self.set_expert(expert)
+            self.assertIs(mw.tab_widget.currentWidget(),
+                          mw.group_widgets["Panorama"])
+            self.assertTrue(mw.get_tab("Stitching").isVisible())
+
+    def test_show_tab(self):
+        mw = self.mw
+        for name in ("Panorama", "Calibrate", "Main", "Scripting", "Batch",
+                     "ObjectiveEval"):
+            self.set_expert(False)
+            tab = mw.show_tab(name)
+            self.assertIs(tab, mw.get_tab(name))
+            self.assertTrue(tab.isVisible(), name)
+        self.assertTrue(mw.expertView.isChecked())
+        self.assertIsNone(mw.show_tab("nonexistent"))
+        self.assertIs(mw.panoramaTab, mw.get_tab("Panorama"))
+
+    def test_instrument_tab(self):
+        """Top level, before Advanced, also when that is hidden"""
+        mw = self.mw
+        entry = {
+            "name": "grouptest",
+            "tab_name": "Stitching",
+            "visible": True,
+            "enabled": True,
+            "plugin_path": os.path.join(ROOT, "uscope", "script", "test",
+                                        "instrument_simple.py"),
+        }
+        self.assertIn("Advanced", mw.builtin_tab_names())
+        for expert in (False, True):
+            self.set_expert(expert)
+            with patch.object(mw.instrument_db, "resolve_path",
+                              return_value=entry["plugin_path"]):
+                tab = mw.instrument_tab_add(entry, live=True)
+            try:
+                # Doesn't replace the built in one
+                want = MAIN_TABS + ["Stitching (instrument)"]
+                self.assertEqual(self.shown_tabs(),
+                                 want + (["Advanced"] if expert else []))
+                self.assertIs(mw.show_tab("instrument:grouptest"), tab)
+                self.assertTrue(tab.isVisible())
+            finally:
+                mw.instrument_tab_remove("grouptest")
+            self.assertEqual(self.shown_tabs(),
+                             MAIN_TABS + (["Advanced"] if expert else []))
+        self.assertIn("Stitching", mw.ac.tabs)
+
+    def test_stitching_tab(self):
+        ac = self.mw.ac
+        tab = self.mw.show_tab("Stitching")
+        d = os.path.join(_TMP, "stitch_scan")
+        os.makedirs(d, exist_ok=True)
+
+        def job(name, state, **kwargs):
+            return dict(local_stitch.make_job("fiji", d, d, name=name),
+                        fn=name, state=state, **kwargs)
+
+        def text(row):
+            return [
+                tab.table.item(row, col).text()
+                for col in range(tab.table.columnCount())
+            ]
+
+        now = time.time()
+        a = job("a", "running", started=now, elapsed=65)
+        b = job("b", "queued")
+        c = job("c", "done", started=now, elapsed=5,
+                output=os.path.join(d, "fiji"))
+        os.makedirs(c["output"], exist_ok=True)
+        e = job("e", "failed", started=0, elapsed=1, error="out of\nmemory")
+        with patch.object(ac.local_stitch_thread, "jobs") as jobs, \
+             patch.object(ac.local_stitch_thread, "cancel",
+                          return_value=True) as cancel:
+            jobs.return_value = [b]
+            tab.refresh()
+            self.assertEqual(text(0), ["b", "Fiji", "Queued", "", "", ""])
+            self.assertIn("0 running, 1 queued", tab.summary_label.text())
+
+            tab.table.selectRow(0)
+            jobs.return_value = [a, b, c, e]
+            ac.localStitchChanged.emit("Stitching a")
+            self.assertEqual(tab.table.rowCount(), 4)
+            self.assertEqual(text(0)[:3] + text(0)[4:],
+                             ["a", "Fiji", "Running", "1:05", ""])
+            self.assertEqual(text(2)[-1], "fiji")
+            self.assertEqual(text(3)[-1], "out of memory")
+            # Follows the job, not the row
+            self.assertEqual(tab.selected_job()["name"], "b")
+            buttons = tab.job_buttons
+            self.assertTrue(buttons["Remove from queue"].isEnabled())
+            self.assertFalse(buttons["Open result"].isEnabled())
+            self.assertFalse(buttons["Show log"].isEnabled())
+            buttons["Remove from queue"].click()
+            cancel.assert_called_once_with("b")
+
+            with open(os.path.join(d, local_stitch.LOG_FN), "w") as f:
+                f.write("line 1\n")
+            tab.table.selectRow(2)
+            self.assertFalse(buttons["Remove from queue"].isEnabled())
+            self.assertTrue(buttons["Open result"].isEnabled())
+            buttons["Show log"].click()
+            self.assertIn("line 1", tab.log_te.toPlainText())
+            with open(os.path.join(d, local_stitch.LOG_FN), "a") as f:
+                f.write("line 2\n")
+            tab.refresh()
+            self.assertIn("line 2", tab.log_te.toPlainText())
+        tab.refresh()
+        self.assertEqual(tab.table.rowCount(), 0)
+        ac.localStitchChanged.emit("")
 
     def test_get_tab(self):
         for name in ("Main", "Panorama", "Calibrate", "ObjectiveEval",

@@ -24,8 +24,14 @@ script dir (bc script_dirs, same as the Scripting tab and instruments). A
 plugin that fails to import logs a warning and is skipped. See
 examples/gui_plugins/probe_station for a complete external package
 
+Groups: main tabs with the same group= are sub-tabs of one top level tab
+labeled with the group name. GROUPS has the built in ones, any other name
+makes a new group where its first tab would be. A group is hidden while all
+of its tabs are
+
 Layouts: which main tabs exist and in what order (LAYOUTS, plus LAYOUTS
-dicts in plugin packages). Selected by argus --layout, else microscope
+dicts in plugin packages). A layout lists the tabs, not their groups: a group
+is where its first listed tab is. Selected by argus --layout, else microscope
 config apps.argus.layout, else "full" (every tab). A layout may also be a
 list of tab names. Tabs not in the layout aren't created, so a tab must
 not assume any other tab exists: use the services below, mw.get_tab()
@@ -94,21 +100,24 @@ class GuiPlugin:
     Describes one tab. Resolve the class with load(), create the tab with
     create()
     """
-    # Display order of the built in tabs / options pages
-    # Instrument tabs are inserted before Batch
+    # Display order of the built in tabs / options pages, within the group
+    # for grouped tabs. Instrument tabs are inserted before the Advanced group
     ORDER_MAIN = 10
     ORDER_SNAPSHOTS = 20
     ORDER_MEASURE = 30
     ORDER_MINIMAP = 40
     ORDER_PANORAMA = 50
+    ORDER_STITCHING = 55
     ORDER_IMAGER = 60
     ORDER_XYSTITCH = 65
     ORDER_GRBL = 70
-    ORDER_CALIBRATE = 80
+    ORDER_OBJECTIVE_EVAL = 80
     ORDER_DEFAULT = 85
     ORDER_BATCH = 90
     ORDER_SCRIPTING = 100
+    ORDER_CALIBRATE = 105
     ORDER_CLOUD_STITCH = 110
+    ORDER_ADVANCED = 120
     # Advanced options pages (after General)
     ORDER_OBJECTIVES = 10
     ORDER_OPTICS = 20
@@ -123,7 +132,8 @@ class GuiPlugin:
                  placement=MAIN,
                  order=ORDER_DEFAULT,
                  required=False,
-                 present=None):
+                 present=None,
+                 group=None):
         """
         name: aname, unique. Used by mw.get_tab() / show_tab()
         tab: ArgusTab subclass or import string (see module doc)
@@ -136,8 +146,11 @@ class GuiPlugin:
             whether the hardware (or service) the tab needs is there. Checked once at
             startup before the tab is imported; the tab is skipped if false
             or if the check raises
+        group: main tab only: make it a sub-tab of this top level tab (see
+            GROUPS), default a top level tab of its own
         """
         assert placement in (MAIN, OPTIONS), placement
+        assert group is None or placement == MAIN, group
         self.name = name
         self.tab = tab
         self.title = title or name
@@ -146,6 +159,7 @@ class GuiPlugin:
         self.order = order
         self.required = required
         self.present = present
+        self.group = group
         # Set by the loader: package name for relative imports / log context
         self.package = None
         self.source = "built in"
@@ -185,6 +199,14 @@ class GuiPlugin:
         return self.load()(ac=ac, aname=self.name, parent=parent)
 
 
+GROUP_PANORAMA = "Panorama"
+GROUP_ADVANCED = "Advanced"
+# Group name => order of its top level tab
+GROUPS = {
+    GROUP_PANORAMA: GuiPlugin.ORDER_PANORAMA,
+    GROUP_ADVANCED: GuiPlugin.ORDER_ADVANCED,
+}
+
 # Built in tabs described the same way, so the expert view set and display
 # order come from one list
 BUILTIN_TABS = [
@@ -206,8 +228,14 @@ BUILTIN_TABS = [
               required=True),
     GuiPlugin("Panorama",
               tab="uscope.gui.imaging:PanoramaTab",
+              title="Scan",
+              group=GROUP_PANORAMA,
               order=GuiPlugin.ORDER_PANORAMA,
               required=True),
+    GuiPlugin("Stitching",
+              tab="uscope.gui.stitching_tab:LocalStitchTab",
+              group=GROUP_PANORAMA,
+              order=GuiPlugin.ORDER_STITCHING),
     GuiPlugin("Imager",
               tab="uscope.gui.imaging:ImagerTab",
               order=GuiPlugin.ORDER_IMAGER,
@@ -215,25 +243,30 @@ BUILTIN_TABS = [
     # Only with a stitch server configured
     GuiPlugin("xystitch",
               tab="uscope.gui.xystitch_tab:XystitchTab",
+              group=GROUP_PANORAMA,
               order=GuiPlugin.ORDER_XYSTITCH,
               present="uscope.xystitch:remote_configured"),
     GuiPlugin("GRBL",
               tab="uscope.gui.machine:MachineTab",
+              group=GROUP_ADVANCED,
               expert_only=True,
               order=GuiPlugin.ORDER_GRBL,
               required=True),
     GuiPlugin("Batch",
               tab="uscope.gui.widgets:BatchImageTab",
+              group=GROUP_PANORAMA,
               expert_only=True,
               order=GuiPlugin.ORDER_BATCH,
               required=True),
     GuiPlugin("Scripting",
               tab="uscope.gui.scripting:ScriptingTab",
+              group=GROUP_ADVANCED,
               expert_only=True,
               order=GuiPlugin.ORDER_SCRIPTING,
               required=True),
     GuiPlugin("CloudStitch",
               tab="uscope.gui.widgets:StitchingTab",
+              group=GROUP_PANORAMA,
               expert_only=True,
               order=GuiPlugin.ORDER_CLOUD_STITCH,
               required=True),
@@ -385,6 +418,29 @@ def resolve_layout(layout, layouts):
     return list(layout)
 
 
+def main_tab_key(plugins, tab_names=None):
+    """
+    Sort key for main tabs: display order with the tabs of a group together
+    tab_names: layout order, None for GuiPlugin.order
+    """
+    if tab_names is None:
+        position = lambda p: p.order
+        groups = dict(GROUPS)
+    else:
+        position = lambda p: tab_names.index(p.name)
+        groups = {}
+    for plugin in sorted(plugins, key=position):
+        if plugin.group:
+            groups.setdefault(plugin.group, position(plugin))
+
+    def key(plugin):
+        if plugin.group:
+            return groups[plugin.group], plugin.group, position(plugin)
+        return position(plugin), "", 0
+
+    return key
+
+
 def load_plugins(script_dirs=None, log=print, layout=None):
     """
     Loaded descriptors (cls resolved): main tabs in display order, then
@@ -448,12 +504,9 @@ def load_plugins(script_dirs=None, log=print, layout=None):
         titles.add(plugin.title)
         ret.append(plugin)
 
-    if tab_names is None:
-        # Stable: listing order within the same order value
-        main_key = lambda p: p.order
-    else:
-        main_key = lambda p: tab_names.index(p.name)
-    main = sorted([p for p in ret if p.placement == MAIN], key=main_key)
+    main = [p for p in ret if p.placement == MAIN]
+    # Stable: listing order within the same order value
+    main.sort(key=main_tab_key(main, tab_names))
     options = sorted([p for p in ret if p.placement == OPTIONS],
                      key=lambda p: p.order)
     return main + options

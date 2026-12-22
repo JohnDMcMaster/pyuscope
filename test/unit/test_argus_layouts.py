@@ -8,6 +8,7 @@ import os
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 _TMP = tempfile.mkdtemp(prefix="pyuscope-argus-layouts-")
 os.environ["PYUSCOPE_DATA_DIR"] = _TMP
@@ -70,6 +71,37 @@ class TestResolveLayout(unittest.TestCase):
         self.assertTrue(any("Bogus" in l for l in logs), logs)
 
 
+    def test_group_order(self):
+        """A group's tabs stay together, where its first one is listed"""
+
+        def order(plugins, tab_names=None):
+            key = gui_plugins.main_tab_key(plugins, tab_names)
+            return [p.name for p in sorted(plugins, key=key)]
+
+        P = gui_plugins.GuiPlugin
+        plugins = [
+            P("a", tab="", order=10),
+            P("g2", tab="", order=200, group="New"),
+            P("scripting", tab="", order=100, group="Advanced"),
+            P("b", tab="", order=30),
+            P("g1", tab="", order=20, group="New"),
+            P("c", tab="", order=110),
+        ]
+        self.assertEqual(order(plugins),
+                         ["a", "g1", "g2", "b", "c", "scripting"])
+        self.assertEqual(
+            order(plugins, ["scripting", "g2", "a", "g1", "c", "b"]),
+            ["scripting", "g2", "g1", "a", "c", "b"])
+
+    def test_xystitch_group(self):
+        """Next to Stitching when a stitch server is configured"""
+        with mock.patch("uscope.xystitch.remote_configured",
+                        return_value=True):
+            plugins = gui_plugins.load_plugins(log=lambda _msg: None)
+        self.assertEqual([p.title for p in plugins if p.group == "Panorama"],
+                         ["Scan", "Stitching", "xystitch", "Batch", "CloudStitch"])
+
+
 class LayoutTest(unittest.TestCase):
     LAYOUT = None
 
@@ -84,6 +116,10 @@ class LayoutTest(unittest.TestCase):
 
     def shown_tabs(self):
         tw = self.mw.tab_widget
+        return [tw.tabText(i) for i in range(tw.count())]
+
+    def group_tabs(self, group):
+        tw = self.mw.group_widgets[group]
         return [tw.tabText(i) for i in range(tw.count())]
 
     def take_snapshot(self):
@@ -130,6 +166,17 @@ class TestCameraLayout(LayoutTest):
         for name in ("Panorama", "Minimap", "Batch", "CloudStitch", "GRBL"):
             self.assertIsNone(self.mw.get_tab(name), name)
         self.assertIsNone(self.mw.ac.scan.planner)
+        self.assertEqual(list(self.mw.group_widgets), ["Advanced"])
+        self.mw.expertView.setChecked(True)
+        self.mw.expertViewTriggered()
+        self.assertEqual(self.shown_tabs(),
+                         ["Main", "Snapshots", "Measure", "Imager", "Advanced"])
+        self.assertEqual(self.group_tabs("Advanced"),
+                         ["Calibrate", "Scripting"])
+        self.mw.expertView.setChecked(False)
+        self.mw.expertViewTriggered()
+        self.assertEqual(self.shown_tabs(),
+                         ["Main", "Snapshots", "Measure", "Imager"])
 
     def test_common(self):
         self.check_common()

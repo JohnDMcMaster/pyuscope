@@ -496,11 +496,6 @@ class InstrumentsTab(ArgusTab):
             tab.kill_pb_clicked()
 
     def goto_clicked(self):
-        tab = self.mw.instrumentTabs.get(self.selected_name())
-        if tab is None:
-            return
-        index = self.mw.tab_widget.indexOf(tab)
-        if index >= 0:
-            self.mw.tab_widget.setCurrentIndex(index)
-            self.mw.raise_()
-            self.mw.activateWindow()
+        name = self.selected_name()
+        if name in self.mw.instrumentTabs:
+            self.mw.show_tab("instrument:" + name)

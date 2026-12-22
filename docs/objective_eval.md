@@ -21,7 +21,7 @@ camera settings, same exposure), then compare the run directories with
 
 ## User flow
 
-1. File => Expert view, open the Objective eval tab.
+1. File => Expert view, open the Advanced => Objective eval tab.
 2. Select the objective in Argus as usual (the run records the pyuscope
    objective config). Fill in the identity box: label (free text, ex
    "Mitutoyo M Plan Apo 5x"), optional serial, NA, magnification, notes.
