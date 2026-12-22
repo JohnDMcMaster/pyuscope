@@ -274,17 +274,85 @@ class TestQueue(LocalStitchTestCase):
         self.assertTrue(thread.cancel(c["fn"]))
         self.assertFalse(thread.cancel(c["fn"]))
         self.go("a", "bad")
-        self.wait(lambda: thread.status == "" and len(thread.jobs()) == 2,
+        self.wait(lambda: thread.status == "" and len(thread.jobs()) == 3,
                   "idle")
         self.assertNotIn("start c", self.events())
         # Latest first, also after a restart
         for t in (thread, local_stitch.LocalStitchThread(self.queue_dir)):
-            self.assertEqual(self.states(t), [("bad", "failed"),
+            self.assertEqual(self.states(t), [("c", "removed"),
+                                              ("bad", "failed"),
                                               ("a", "done")])
-        bad, a = thread.jobs()
+        bad, a = [job for job in thread.jobs() if job["state"] != "removed"]
         self.assertIn("boom", bad["error"])
         self.assertEqual(a["output"],
                          os.path.join(self.tmp, "a", "xystitch", "out"))
+
+    def test_run_again(self):
+        thread = self.start()
+        self.go("a", "bad")
+        self.add("a")
+        self.add("bad")
+        self.wait(lambda: len(local_stitch.done_jobs(self.queue_dir)) == 2,
+                  "done")
+        self.wait_empty()
+        bad, a = thread.jobs()
+        marker = os.path.join(self.tmp, "a", "xystitch", "old")
+        open(marker, "w").close()
+        os.unlink(os.path.join(self.tmp, "a.go"))
+        # The same scan selected twice: once
+        self.assertEqual(thread.run_again([a, a, bad]), [])
+        self.wait(lambda: self.events().count("start a") == 2, "again")
+        # Not skipped as already stitched
+        self.assertFalse(os.path.exists(marker))
+        refused = thread.run_again([a, bad])
+        self.assertEqual([job["name"] for job, _why in refused], ["a", "bad"])
+        self.assertLogged("not running a (xystitch) again: a stitch of this")
+        self.go("a")
+        self.wait(lambda: len(local_stitch.done_jobs(self.queue_dir)) == 4,
+                  "done")
+        self.wait_empty()
+        self.assertEqual(self.events().count("start a"), 2)
+        self.assertEqual(self.states(thread)[:2], [("bad", "failed"),
+                                                   ("a", "done")])
+        shutil.rmtree(os.path.join(self.tmp, "a"))
+        (_job, why), = thread.run_again([a])
+        self.assertIn("is gone", why)
+
+    def test_run_again_kinds(self):
+        """Fiji and xystitch of one scan together, also removed ones"""
+        thread = local_stitch.LocalStitchThread(self.queue_dir)
+        d = self.make_scan("a")
+        for kind in ("fiji", "xystitch"):
+            fn = local_stitch.queue_add(self.queue_dir,
+                                        local_stitch.make_job(kind, d, d))
+            self.assertTrue(thread.cancel(fn))
+        jobs = thread.jobs()
+        self.assertEqual([job["state"] for job in jobs], ["removed"] * 2)
+        self.assertEqual(thread.run_again(jobs), [])
+        queued = [job for _fn, job in local_stitch.queue_jobs(self.queue_dir)]
+        self.assertEqual(sorted(job["kind"] for job in queued),
+                         ["fiji", "xystitch"])
+        self.assertFalse(any(job["lazy"] for job in queued))
+
+    def test_cli_again(self):
+        self.go("a")
+        d = self.make_scan("a")
+        job = local_stitch.make_job("xystitch", d, d)
+        local_stitch.done_add(os.path.join(self.queue_dir, "1.json"), job,
+                              time.time())
+
+        def main(*args):
+            with mock.patch.object(local_stitch, "default_queue_dir",
+                                   return_value=self.queue_dir), \
+                 mock.patch.object(local_stitch, "NICE", 0), \
+                 mock.patch.object(sys, "argv", ["local_stitch", *args]):
+                return local_stitch.main()
+
+        self.assertEqual(main("--again", d + "/"), 0)
+        self.assertEqual(self.events(), ["start a", "end a"])
+        self.assertEqual(len(local_stitch.done_jobs(self.queue_dir)), 2)
+        self.assertEqual(main("--again", self.tmp), local_stitch.EXIT_FAILED)
+        self.assertEqual(self.events(), ["start a", "end a"])
 
     def test_done_limit(self):
         job = local_stitch.make_job("fiji", self.tmp, self.tmp)

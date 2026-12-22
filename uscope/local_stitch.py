@@ -61,6 +61,14 @@ def describe(job):
     return f"{job['name']} ({KINDS[job['kind']]})"
 
 
+def output_path(job):
+    """Where the stitch goes, a previous one is replaced"""
+    if job["kind"] == "fiji":
+        return os.path.join(job["scan_dir"], fiji_stitch.OUT_DIR,
+                            fiji_stitch.OUT_IMAGE)
+    return os.path.join(job["scan_dir"], xystitch.OUT_DIR, "out")
+
+
 def format_elapsed(seconds):
     seconds = int(seconds)
     ret = "%u:%02u" % (seconds // 60 % 60, seconds % 60)
@@ -84,7 +92,7 @@ def run_job(job, log=print):
                               name=job["name"],
                               lazy=job["lazy"],
                               log=log)
-        return os.path.join(job["scan_dir"], xystitch.OUT_DIR, "out")
+        return output_path(job)
     else:
         raise ValueError(f"Bad local stitch {job['kind']!r}")
 
@@ -125,16 +133,81 @@ def queue_remove(fn):
         os.unlink(fn)
 
 
+def outstanding(queue_dir, scan_dir):
+    """Is a stitch of this scan running or queued?"""
+    scan_dir = os.path.realpath(scan_dir)
+    return any(
+        os.path.realpath(job["scan_dir"]) == scan_dir
+        for _fn, job in queue_jobs(queue_dir))
+
+
+def run_again(queue_dir, jobs):
+    """
+    Queue finished (or removed) jobs again, as new ones that replace the
+    previous output
+    Both stitches (Fiji, xystitch) of a scan can be queued in one call
+    Returns ([queued file name], [(job, why it wasn't queued)])
+    """
+    fns = []
+    refused = []
+    added = set()
+    busy = {
+        job["scan_dir"]
+        for job in jobs if outstanding(queue_dir, job["scan_dir"])
+    }
+    for job in jobs:
+        key = (job["kind"], job["scan_dir"])
+        if job["scan_dir"] in busy:
+            refused.append(
+                (job, "a stitch of this scan is running or queued"))
+        elif not os.path.isdir(job["image_dir"]):
+            refused.append((job, f"no images: {job['image_dir']} is gone"))
+        elif key not in added:
+            # Not twice if several runs of it are selected
+            added.add(key)
+            fns.append(
+                queue_add(
+                    queue_dir,
+                    make_job(job["kind"],
+                             job["image_dir"],
+                             job["scan_dir"],
+                             name=job["name"],
+                             lazy=False)))
+    return fns, refused
+
+
+def done_jobs(queue_dir, cache={}):
+    """
+    {queue file name: job}, latest first
+    cache: a previous return value, they don't change
+    """
+    done_dir = os.path.join(queue_dir, DONE_DIR)
+    ret = {}
+    for name in reversed(done_names(done_dir)):
+        fn = os.path.join(queue_dir, name)
+        job = cache.get(fn) or xystitch.read_json(os.path.join(done_dir, name))
+        if job and job.get("kind") in KINDS:
+            ret[fn] = dict(job, fn=fn)
+    return ret
+
+
 def done_add(fn, job, started, output=None, error=None):
-    """Record the result of a queued job. Doesn't remove it from the queue"""
+    """
+    Record the result of a queued job. Doesn't remove it from the queue
+    started: None if it was removed instead of run
+    """
+    if started is None:
+        state = "removed"
+    else:
+        state = "failed" if error else "done"
     done_dir = os.path.join(os.path.dirname(fn), DONE_DIR)
     os.makedirs(done_dir, exist_ok=True)
     xystitch.write_json(
         os.path.join(done_dir, os.path.basename(fn)),
         dict(job,
-             state="failed" if error else "done",
+             state=state,
              started=started,
-             elapsed=time.time() - started,
+             elapsed=None if started is None else time.time() - started,
              output=output,
              error=error))
     for name in done_names(done_dir)[:-DONE_MAX]:
@@ -241,11 +314,7 @@ class LocalStitchThread(SimpleThread):
             self.stopping = True
 
     def outstanding(self, scan_dir):
-        """Is a stitch of this scan running or queued?"""
-        scan_dir = os.path.realpath(scan_dir)
-        return any(
-            os.path.realpath(job["scan_dir"]) == scan_dir
-            for _fn, job in queue_jobs(self.queue_dir))
+        return outstanding(self.queue_dir, scan_dir)
 
     def unfinished(self):
         """(running job or None, [queued jobs])"""
@@ -263,21 +332,14 @@ class LocalStitchThread(SimpleThread):
         """
         Every job for display: running, queued (next first), then finished
         ones (latest first), as dicts with
-        "fn", "state": "running", "queued", "done" or "failed",
-        "started" (time.time()) and "elapsed" (s): None if queued
+        "fn", "state": "running", "queued", "done", "failed" or "removed",
+        "started" (time.time()) and "elapsed" (s): None if it wasn't
         "output", "error" if finished
         """
         current = self.current
         # Before done: a job is recorded there first, then leaves the queue
         queue = queue_jobs(self.queue_dir)
-        done_dir = os.path.join(self.queue_dir, DONE_DIR)
-        cache = {}
-        for name in reversed(done_names(done_dir)):
-            fn = os.path.join(self.queue_dir, name)
-            job = self.done_cache.get(fn) or xystitch.read_json(
-                os.path.join(done_dir, name))
-            if job and job.get("kind") in KINDS:
-                cache[fn] = dict(job, fn=fn)
+        cache = done_jobs(self.queue_dir, self.done_cache)
         self.done_cache = cache
 
         running = []
@@ -307,9 +369,22 @@ class LocalStitchThread(SimpleThread):
             job = xystitch.read_json(fn)
             if job is None:
                 return False
+            with contextlib.suppress(OSError):
+                done_add(fn, job, None)
             queue_remove(fn)
         self.log(f"Local stitch: removed {describe(job)} from the queue")
         return True
+
+    def run_again(self, jobs):
+        """See run_again(). Returns the refused ones"""
+        fns, refused = run_again(self.queue_dir, jobs)
+        for fn in fns:
+            job = xystitch.read_json(fn)
+            if job:
+                self.log(f"Local stitch: running {describe(job)} again")
+        for job, why in refused:
+            self.log(f"Local stitch: not running {describe(job)} again: {why}")
+        return refused
 
     def shutdown_summary(self):
         """Lines on what happens to the unfinished stitches"""
@@ -454,7 +529,13 @@ def main():
         description="Run queued local (Fiji, xystitch) stitches")
     parser.add_argument("--list",
                         action="store_true",
-                        help="Only show what is queued")
+                        help="Only show what is queued and finished")
+    parser.add_argument(
+        "--again",
+        metavar="SCAN_DIR",
+        action="append",
+        help=
+        "Run the finished stitches of this scan again (replaces their output)")
     parser.add_argument("jobs",
                         nargs="*",
                         help="Queued job files (default: all of them)")
@@ -463,11 +544,29 @@ def main():
     if args.list:
         for fn, job in queue_jobs(default_queue_dir()):
             print(f"{fn}: {describe(job)}: {job['scan_dir']}")
+        for job in done_jobs(default_queue_dir()).values():
+            print(f"{job['state']}: {describe(job)}: {job['scan_dir']}")
         return 0
+
+    again = []
+    if args.again:
+        scan_dirs = [os.path.realpath(d) for d in args.again]
+        jobs = [
+            job for job in done_jobs(default_queue_dir()).values()
+            if os.path.realpath(job["scan_dir"]) in scan_dirs
+        ]
+        again, refused = run_again(default_queue_dir(), jobs)
+        for job, why in refused:
+            print(f"Local stitch: not running {describe(job)} again: {why}")
+        if not again:
+            if not jobs:
+                print("Local stitch: no finished stitch of " +
+                      ", ".join(args.again))
+            return EXIT_FAILED
 
     if hasattr(os, "nice"):
         os.nice(max(0, NICE - os.nice(0)))
-    fns = args.jobs or [fn for fn, _job in queue_jobs(default_queue_dir())]
+    fns = again + args.jobs or [fn for fn, _job in queue_jobs(default_queue_dir())]
     if not fns:
         print("Local stitch: nothing queued")
     ret = 0

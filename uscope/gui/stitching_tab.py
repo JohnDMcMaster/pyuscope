@@ -31,7 +31,9 @@ class LocalStitchTab(ArgusTab):
         "queued": "Queued",
         "done": "Done",
         "failed": "Failed",
+        "removed": "Removed",
     }
+    AGAIN_STATES = ("done", "failed", "removed")
     # Seconds, while the tab is shown
     POLL = 1.0
     LOG_TAIL = 64 * 1024
@@ -53,7 +55,7 @@ class LocalStitchTab(ArgusTab):
         self.table = QTableWidget(0, len(self.COLUMNS))
         self.table.setHorizontalHeaderLabels(self.COLUMNS)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setWordWrap(False)
         self.table.verticalHeader().setVisible(False)
@@ -70,8 +72,11 @@ class LocalStitchTab(ArgusTab):
             ("Open scan", self.open_scan_clicked, "Open the scan directory"),
             ("Open result", self.open_result_clicked,
              "Open the stitched image / directory"),
+            ("Run again", self.run_again_clicked,
+             "Queue finished or removed stitches again. Replaces their output"
+             ),
             ("Remove from queue", self.remove_clicked,
-             "Don't run a queued stitch. The scan isn't changed"),
+             "Don't run queued stitches. The scans aren't changed"),
         ):
             pb = QPushButton(label)
             pb.setToolTip(tip)
@@ -130,7 +135,7 @@ class LocalStitchTab(ArgusTab):
                 local_stitch.format_elapsed(elapsed), result)
 
     def set_jobs(self, jobs):
-        selected = self.selected_job()
+        selected = {job["fn"] for job in self.selected_jobs()}
         moved = [job["fn"] for job in jobs] != [job["fn"] for job in self.jobs]
         self.jobs = jobs
         self.table.setRowCount(len(jobs))
@@ -145,21 +150,33 @@ class LocalStitchTab(ArgusTab):
                     item.setToolTip(text)
             self.table.item(row, 0).setToolTip(job["scan_dir"])
         if moved:
-            self.table.clearSelection()
+            selection = QItemSelection()
             for row, job in enumerate(jobs):
-                if selected and job["fn"] == selected["fn"]:
-                    self.table.selectRow(row)
+                if job["fn"] in selected:
+                    index = self.table.model().index(row, 0)
+                    selection.select(index, index)
+            self.table.selectionModel().select(
+                selection, QItemSelectionModel.ClearAndSelect
+                | QItemSelectionModel.Rows)
         running = sum(1 for job in jobs if job["state"] == "running")
         queued = sum(1 for job in jobs if job["state"] == "queued")
         self.summary_label.setText("Local stitches: %u running, %u queued" %
                                    (running, queued))
         self.selection_changed()
 
+    def selected_jobs(self, *states):
+        """states: only jobs in one of these"""
+        rows = sorted(index.row()
+                      for index in self.table.selectionModel().selectedRows())
+        return [
+            self.jobs[row] for row in rows if row < len(self.jobs) and (
+                not states or self.jobs[row]["state"] in states)
+        ]
+
     def selected_job(self):
-        rows = self.table.selectionModel().selectedRows()
-        if not rows or rows[0].row() >= len(self.jobs):
-            return None
-        return self.jobs[rows[0].row()]
+        """None unless exactly one is selected"""
+        jobs = self.selected_jobs()
+        return jobs[0] if len(jobs) == 1 else None
 
     def job_log_fn(self, job):
         return os.path.join(job["scan_dir"], local_stitch.LOG_FN)
@@ -172,7 +189,8 @@ class LocalStitchTab(ArgusTab):
             and os.path.exists(self.job_log_fn(job)),
             "Open scan": job is not None and os.path.isdir(job["scan_dir"]),
             "Open result": bool(output) and os.path.exists(output),
-            "Remove from queue": job is not None and job["state"] == "queued",
+            "Run again": bool(self.selected_jobs(*self.AGAIN_STATES)),
+            "Remove from queue": bool(self.selected_jobs("queued")),
         }
         for label, pb in self.job_buttons.items():
             pb.setEnabled(enabled[label])
@@ -212,11 +230,33 @@ class LocalStitchTab(ArgusTab):
         if job and job.get("output"):
             QDesktopServices.openUrl(QUrl.fromLocalFile(job["output"]))
 
-    def remove_clicked(self):
-        job = self.selected_job()
-        if not job:
+    def run_again_clicked(self):
+        jobs = self.selected_jobs(*self.AGAIN_STATES)
+        if not jobs:
             return
-        if not self.ac.local_stitch_thread.cancel(job["fn"]):
-            self.ac.log("Local stitch: %s already started" %
-                        local_stitch.describe(job))
+        outputs = sorted({
+            fn
+            for fn in map(local_stitch.output_path, jobs) if os.path.exists(fn)
+        })
+        if outputs:
+            ret = QMessageBox.question(
+                self, "Run again?",
+                "This replaces the previous result:\n\n%s" %
+                "\n".join(outputs), QMessageBox.Yes | QMessageBox.Cancel,
+                QMessageBox.Cancel)
+            if ret != QMessageBox.Yes:
+                return
+        refused = self.ac.local_stitch_thread.run_again(jobs)
+        self.refresh()
+        if refused:
+            QMessageBox.warning(
+                self, "Not run again", "\n".join(
+                    "%s: %s" % (local_stitch.describe(job), why)
+                    for job, why in refused))
+
+    def remove_clicked(self):
+        for job in self.selected_jobs("queued"):
+            if not self.ac.local_stitch_thread.cancel(job["fn"]):
+                self.ac.log("Local stitch: %s already started" %
+                            local_stitch.describe(job))
         self.refresh()
