@@ -555,6 +555,44 @@ class TestArgusGui(unittest.TestCase):
         self.assertEqual(imaging.job_name_le.text(), "snapname")
         self.assertEqual(scan_widget.scan_name_le.text(), "scanname")
 
+    def test_die_tab_scan_widget(self):
+        """Die tab: only the scan's file name, not its options / Scan"""
+        panorama = self.mw.panoramaTab
+        tabs = panorama.planner_widget_tabs
+        orig = tabs.currentWidget()
+        scan_widget = panorama.scan_widget
+        try:
+            tabs.setCurrentWidget(panorama.die_setup_widget)
+            self.assertFalse(scan_widget.isHidden())
+            self.assertFalse(scan_widget.scan_name_le.isHidden())
+            self.assertTrue(scan_widget.controls_w.isHidden())
+            tabs.setCurrentWidget(panorama.planner_widget_xy3p)
+            self.assertFalse(scan_widget.controls_w.isHidden())
+        finally:
+            tabs.setCurrentWidget(orig)
+
+    def test_die_setup_cache_exposure(self):
+        """Die setup always starts sampling exposure"""
+        widget = self.mw.panoramaTab.die_setup_widget
+        exposure = widget.input.iws["Exposure"].widget
+        step = widget.input.iws["Edge step (fraction of view)"].widget
+        orig_step = step.text()
+        try:
+            exposure.setCurrentText("Keep current")
+            step.setText("0.5")
+            cachej = {}
+            widget._cache_save(cachej)
+            self.assertNotIn("exposure", cachej["die_setup"])
+            cachej["die_setup"]["exposure"] = "Keep current"
+            exposure.setCurrentText("Sample")
+            step.setText(orig_step)
+            widget._cache_load(cachej)
+            self.assertEqual(exposure.currentText(), "Sample")
+            self.assertEqual(step.text(), "0.5")
+        finally:
+            exposure.setCurrentText("Sample")
+            step.setText(orig_step)
+
     def test_scan_settings_summary(self):
         ac = self.mw.ac
         self.assertIn(self.mw.imagerTab.scan_settings_summary,

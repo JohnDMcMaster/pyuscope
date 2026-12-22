@@ -1198,14 +1198,20 @@ class PanoramaScanWidget(AWidget):
         name_layout.addWidget(QLabel("File name"))
         name_layout.addWidget(self.scan_name_le)
         layout.addLayout(name_layout)
-        layout.addWidget(self.options_gb())
-        layout.addWidget(self.go_pause_pb)
+        # Everything but the name: hidden on the Die tab
+        self.controls_w = QWidget()
+        controls_layout = QVBoxLayout()
+        controls_layout.setContentsMargins(0, 0, 0, 0)
+        controls_layout.addWidget(self.options_gb())
+        controls_layout.addWidget(self.go_pause_pb)
         progress_layout = QHBoxLayout()
         progress_layout.addWidget(self.progress_bar, 1)
         self.eta_l = QLabel("")
         self.eta_l.setToolTip("From the average time per image so far")
         progress_layout.addWidget(self.eta_l)
-        layout.addLayout(progress_layout)
+        controls_layout.addLayout(progress_layout)
+        self.controls_w.setLayout(controls_layout)
+        layout.addWidget(self.controls_w)
         self.local_stitch_l = QLabel("")
         self.local_stitch_l.setWordWrap(True)
         self.local_stitch_l.setToolTip(
@@ -1957,7 +1963,7 @@ class PanoramaTab(ArgusTab):
 
     def planner_tab_changed(self, _index=None):
         # Die mode scans with the settings from the XY3P tab
-        self.scan_widget.setVisible(not self.die_mode())
+        self.scan_widget.controls_w.setVisible(not self.die_mode())
         # QTabWidget is as tall as its tallest page otherwise (Die: log)
         current = self.planner_widget_tabs.currentWidget()
         for i in range(self.planner_widget_tabs.count()):
