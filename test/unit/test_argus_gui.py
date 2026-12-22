@@ -375,6 +375,17 @@ class TestArgusGui(unittest.TestCase):
                                  [(panorama.planner_widget_xy3p, True, False)])
                 self.assertIn("scanning", widget.status_l.text())
                 self.assertTrue(widget.find_scan_pb.isEnabled())
+                # The XY3P tab is shown once the scan starts, once
+                panorama.planner_widget_tabs.setCurrentWidget(widget)
+                ac.scan.runningChanged.emit(True)
+                ac.scan.runningChanged.emit(False)
+                self.assertIs(panorama.planner_widget_tabs.currentWidget(),
+                              panorama.planner_widget_xy3p)
+                panorama.planner_widget_tabs.setCurrentWidget(widget)
+                ac.scan.runningChanged.emit(True)
+                ac.scan.runningChanged.emit(False)
+                self.assertIs(panorama.planner_widget_tabs.currentWidget(),
+                              widget)
 
                 # Find die fails: no scan, the error is shown
                 scans.clear()

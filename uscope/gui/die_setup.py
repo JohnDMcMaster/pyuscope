@@ -50,6 +50,9 @@ class DieSetupWidget(AWidget):
         self.scan_widget = scan_widget
         # Find + Scan: scan once this Find die succeeds
         self.scan_after = False
+        # Find + Scan: show the XY3P tab once its scan starts
+        self.show_scan = False
+        self.ac.scan.runningChanged.connect(self.scan_running_changed)
         self.host = QtScriptHost(parent=self)
         self.host.log_sig.connect(self.log_local)
         self.host.show_image_sig.connect(self.show_image)
@@ -179,6 +182,7 @@ class DieSetupWidget(AWidget):
         except (ValueError, OperationBusy) as e:
             self.set_status(f"not started: {e}", log=True)
             return False
+        self.show_scan = False
         self.log_widget.clear()
         self.set_find_enabled(False)
         self.stop_pb.setEnabled(True)
@@ -225,7 +229,18 @@ class DieSetupWidget(AWidget):
             QMessageBox.warning(self, "Scan not started", text)
             return
         self.set_status("Find die done, scanning", log=True)
+        # Corner autofocus may run first: the scan starts later
+        self.show_scan = True
         self.scan_widget.start_scan(die_mode=True)
+
+    def scan_running_changed(self, running):
+        if not running:
+            return
+        show, self.show_scan = self.show_scan, False
+        panorama = getattr(self.scan_widget, "panorama", None)
+        if show and panorama is not None:
+            panorama.planner_widget_tabs.setCurrentWidget(
+                panorama.planner_widget_xy3p)
 
     def show_image(self, im, title):
         ImageViewerDialog(im, title=title, parent=self).show()
