@@ -15,6 +15,7 @@ from uscope.util import add_bool_arg
 from uscope.gui.widgets import AMainWindow
 from uscope import config
 from uscope import app_log
+from uscope import local_stitch
 from uscope.gui.input_widget import InputWidget
 
 from PyQt5 import Qt
@@ -179,8 +180,9 @@ class ArgusOptionsWindow(QWidget):
 class FullscreenVideo(QWidget):
     closing = pyqtSignal()
 
-    def __init__(self, widget):
+    def __init__(self, widget, confirm_close):
         super().__init__()
+        self.confirm_close = confirm_close
         self.setWindowTitle("pyuscope fullscreen")
         layout = QVBoxLayout()
         layout.addWidget(widget)
@@ -191,6 +193,9 @@ class FullscreenVideo(QWidget):
         self.showMaximized()
 
     def closeEvent(self, event):
+        if not self.confirm_close():
+            event.ignore()
+            return
         self.closing.emit()
 
 
@@ -224,6 +229,31 @@ class MainWindow(AMainWindow):
         self.setWindowState(self.windowState() | Qt.WindowMaximized)
         self.show()
         QTimer.singleShot(250, self.ensure_maximized)
+
+    def confirm_close(self):
+        thread = self.ac.local_stitch_thread
+        # Logging out: don't hold it up
+        if (self.shutting_down or thread is None
+                or QApplication.instance().isSavingSession()):
+            return True
+        running, queued = thread.unfinished()
+        if not running and not queued:
+            return True
+        counts = []
+        notes = []
+        if running:
+            counts.append("1 local stitch in progress (%s)" % running["name"])
+            notes.append("The running stitch continues in the background.")
+        if queued:
+            counts.append("%u local stitch%s queued" %
+                          (len(queued), "" if len(queued) == 1 else "es"))
+            notes.append("Queued stitches resume when Argus is started again "
+                         "(or run %s)." % local_stitch.RERUN_CLI)
+        ret = QMessageBox.question(
+            self, "Quit?", "%s.\n\n%s\n\nQuit anyway?" %
+            ("\n".join(counts), "\n".join(notes)),
+            QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel)
+        return ret == QMessageBox.Yes
 
     def ensure_maximized(self):
         if self.isMaximized() or self.isFullScreen():
@@ -653,7 +683,7 @@ class MainWindow(AMainWindow):
         widget = self.ac.vidpip.add_full_widget()
         if widget is None:
             return
-        self.fullscreen_widget = FullscreenVideo(widget)
+        self.fullscreen_widget = FullscreenVideo(widget, self.confirm_close)
         self.fullscreen_widget.show()
         self.ac.vidpip.full_restart_pipeline()
         self.fullscreen_widget.closing.connect(self.shutdown)

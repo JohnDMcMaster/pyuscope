@@ -204,18 +204,26 @@ class LocalStitchThread(SimpleThread):
             os.path.realpath(job["scan_dir"]) == scan_dir
             for _fn, job in queue_jobs(self.queue_dir))
 
+    def unfinished(self):
+        """(running job or None, [queued jobs])"""
+        current = self.current
+        running = None
+        queued = []
+        for fn, job in queue_jobs(self.queue_dir):
+            if current and fn == current[0]:
+                running = job
+            else:
+                queued.append(job)
+        return running, queued
+
     def shutdown_summary(self):
         """Lines on what happens to the unfinished stitches"""
-        current = self.current
+        running, queued = self.unfinished()
         ret = []
-        if current:
+        if running:
             ret.append(
-                f"Local stitch: {describe(current[1])} continues in the background, log: {self.log_fn(current[1])}"
+                f"Local stitch: {describe(running)} continues in the background, log: {self.log_fn(running)}"
             )
-        queued = [
-            job for fn, job in queue_jobs(self.queue_dir)
-            if not current or fn != current[0]
-        ]
         for job in queued:
             ret.append(f"Local stitch: still queued: {describe(job)}")
         if queued:

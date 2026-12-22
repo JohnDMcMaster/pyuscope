@@ -176,6 +176,58 @@ class TestArgusGui(unittest.TestCase):
             ac.stitch_add(_TMP, {"cloud_stitch": False})
             add.assert_called_once()
 
+    def try_close(self, unfinished, answer=None, window=None):
+        """Returns (closed, shut down, dialog text or None)"""
+        from unittest.mock import patch
+        from PyQt5.QtWidgets import QMessageBox
+        with patch.object(self.mw.ac.local_stitch_thread, "unfinished",
+                          return_value=unfinished), \
+             patch.object(QMessageBox, "question",
+                          return_value=answer) as question, \
+             patch.object(self.mw, "shutdown") as shutdown:
+            try:
+                closed = (window or self.mw).close()
+            finally:
+                self.mw.show()
+        text = question.call_args[0][2] if question.called else None
+        return closed, shutdown.called, text
+
+    def test_close_confirmation(self):
+        from PyQt5.QtWidgets import QMessageBox
+        a, b, c = [{"name": name} for name in "abc"]
+        self.assertEqual(self.try_close((None, [])), (True, True, None))
+
+        closed, shutdown, text = self.try_close((a, [b, c]),
+                                                QMessageBox.Cancel)
+        self.assertFalse(closed)
+        self.assertFalse(shutdown)
+        self.assertTrue(self.mw.isVisible())
+        self.assertIn("1 local stitch in progress (a)", text)
+        self.assertIn("2 local stitches queued", text)
+        self.assertIn("continues in the background", text)
+        self.assertIn("utils/local_stitch.py", text)
+
+        closed, shutdown, text = self.try_close((None, [b]), QMessageBox.Yes)
+        self.assertTrue(closed)
+        self.assertTrue(shutdown)
+        self.assertNotIn("in progress", text)
+        self.assertIn("1 local stitch queued", text)
+
+    def test_close_confirmation_fullscreen(self):
+        """Closing the full screen video closes Argus"""
+        from PyQt5.QtWidgets import QMessageBox, QWidget
+        from uscope.app.argus.main import FullscreenVideo
+        window = FullscreenVideo(QWidget(), self.mw.confirm_close)
+        closing = []
+        window.closing.connect(lambda: closing.append(True))
+        unfinished = ({"name": "a"}, [])
+        self.assertFalse(
+            self.try_close(unfinished, QMessageBox.Cancel, window)[0])
+        self.assertEqual(closing, [])
+        self.assertTrue(
+            self.try_close(unfinished, QMessageBox.Yes, window)[0])
+        self.assertEqual(closing, [True])
+
     def test_xystitch_option(self):
         scan_widget = self.mw.panoramaTab.scan_widget
         self.assertIsNone(scan_widget.ippj()["xystitch"])

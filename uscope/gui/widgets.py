@@ -95,7 +95,17 @@ class AMainWindow(QMainWindow):
         if self.ac:
             self.ac.shutdown_join()
 
+    def confirm_close(self):
+        """
+        The user is closing the window: return False to keep it open
+        Not called when shutdown() is called directly (ex: fatal error)
+        """
+        return True
+
     def closeEvent(self, event):
+        if not self.shutting_down and not self.confirm_close():
+            event.ignore()
+            return
         self.shutdown()
         # Other top level windows (ex: imaging options popup) would
         # otherwise keep the event loop alive with all threads shut down

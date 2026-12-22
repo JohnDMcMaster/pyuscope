@@ -155,6 +155,9 @@ class TestQueue(LocalStitchTestCase):
         # Would have started by now
         time.sleep(0.5)
         self.assertEqual(self.events(), ["start a"])
+        running, queued = thread.unfinished()
+        self.assertEqual(running["name"], "a")
+        self.assertEqual([job["name"] for job in queued], ["b", "c"])
         # Allowed to finish, but not its turn
         self.go("c")
         self.go("a")
@@ -239,6 +242,7 @@ class TestQueue(LocalStitchTestCase):
     def test_outstanding(self):
         thread = local_stitch.LocalStitchThread(self.queue_dir)
         self.assertEqual(thread.shutdown_summary(), [])
+        self.assertEqual(thread.unfinished(), (None, []))
         self.add("a")
         self.assertTrue(thread.outstanding(os.path.join(self.tmp, "a") + "/"))
         self.assertFalse(thread.outstanding(os.path.join(self.tmp, "b")))
