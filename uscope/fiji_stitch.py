@@ -22,6 +22,10 @@ TILE_CONFIGURATION = "TileConfiguration.txt"
 # Relative to the scan directory
 OUT_DIR = "fiji"
 OUT_IMAGE = "stitched.tif"
+RECEIPT_FN = "fiji_stitch.json"
+# In a scan directory, but not (processed) images of the scan. xystitch/in/
+# has links to them
+NOT_IMAGE_DIRS = (OUT_DIR, "xystitch", "die_setup", "summary")
 
 # Old launcher (ImageJ-*) and Fiji 2.15+ Jaunch launcher (fiji-*)
 FIJI_EXE_NAMES = (
@@ -141,10 +145,7 @@ def find_image_dir(scan_dir):
     best_depth = -1
     for root, dirs, _files in os.walk(scan_dir):
         dirs.sort()
-        # Our own output
-        if os.path.basename(root) == OUT_DIR:
-            dirs[:] = []
-            continue
+        dirs[:] = [d for d in dirs if d not in NOT_IMAGE_DIRS]
         try:
             iindex = index_scan_images(root)
         # Unrelated images (ex: summary/quick_pano.jpg)
@@ -361,7 +362,7 @@ def stitch_dir(image_dir,
         out_dir = os.path.join(image_dir, OUT_DIR)
     output_fn = os.path.join(out_dir, OUT_IMAGE)
     # Written last: without it stitched.tif may be incomplete (interrupted)
-    done_fn = os.path.join(out_dir, "fiji_stitch.json")
+    done_fn = os.path.join(out_dir, RECEIPT_FN)
     if lazy and os.path.exists(output_fn) and os.path.exists(done_fn):
         log(f"Fiji stitch: lazy skip, already have {output_fn}")
         return output_fn
