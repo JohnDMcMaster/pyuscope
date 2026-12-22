@@ -263,13 +263,18 @@ class DieSetupWidget(AWidget):
 
     def _cache_save(self, cachej):
         try:
-            cachej["die_setup"] = self.input.getValues()
+            values = self.input.getValues()
         except ValueError:
-            pass
+            return
+        # Skipping the exposure sample is a one off: always start sampling
+        values.pop("exposure", None)
+        cachej["die_setup"] = values
 
     def _cache_load(self, cachej):
         try:
-            self.input.setValues(cachej.get("die_setup", {}))
+            values = dict(cachej.get("die_setup", {}))
+            values.pop("exposure", None)
+            self.input.setValues(values)
         except Exception as e:
             self.ac.log(f"Die setup: failed to load settings: {e}")
 
