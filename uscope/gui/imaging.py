@@ -783,6 +783,7 @@ class XYPlanner2PWidget(PlannerWidget):
 
             connect_corner_widget(corner_name)
 
+        gl.setRowStretch(row, 1)
         self.setLayout(gl)
 
     def af_corners(self):
@@ -1023,6 +1024,7 @@ class XYPlanner3PWidget(PlannerWidget):
         self.track_z_cb.setVisible(show_track_z)
 
         row += 1
+        gl.setRowStretch(row, 1)
 
         self.setLayout(gl)
 
@@ -1895,6 +1897,15 @@ class PanoramaTab(ArgusTab):
     def planner_tab_changed(self, _index=None):
         # Die mode scans with the settings from the XY3P tab
         self.scan_widget.setVisible(not self.die_mode())
+        # QTabWidget is as tall as its tallest page otherwise (Die: log)
+        current = self.planner_widget_tabs.currentWidget()
+        for i in range(self.planner_widget_tabs.count()):
+            page = self.planner_widget_tabs.widget(i)
+            policy = (QSizePolicy.Preferred
+                      if page is current else QSizePolicy.Ignored)
+            page.setSizePolicy(policy, policy)
+            page.updateGeometry()
+        self.planner_widget_tabs.updateGeometry()
 
     def active_planner_widget(self):
         # Die mode scans the XY3P corners it found
