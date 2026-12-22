@@ -471,6 +471,8 @@ class RecordingImagerMixin:
         job.imager_set_auto_exposure = lambda v: self.ops.append(
             ("auto", bool(v)))
         job.imager_set_exposure = lambda v: self.ops.append(("exposure", v))
+        job.imager_set_disp_properties = lambda v: self.ops.append(
+            ("auto_state", dict(v)))
         job.log = lambda s: None
 
 
@@ -484,18 +486,22 @@ class DieSetupRestoreTestCase(RecordingImagerMixin, unittest.TestCase):
 
     def test_stop_restores_auto_exposure(self):
         plugin = self.plugin()
-        plugin.exposure_restore = {"auto": True, "exposure": 50}
+        auto = {"Auto Exposure (SW)": False, "Auto Exposure (HW)": True}
+        plugin.exposure_restore = {"auto": auto, "exposure": 50}
         plugin.stop_cleanup()
-        self.assertEqual(self.ops, [("auto", True)])
+        # Exposure first: ignored while the camera's auto exposure is on
+        expected = [("exposure", 50), ("auto_state", auto)]
+        self.assertEqual(self.ops, expected)
         # Once only
         plugin.cleanup()
-        self.assertEqual(self.ops, [("auto", True)])
+        self.assertEqual(self.ops, expected)
 
     def test_stop_restores_manual_exposure(self):
         plugin = self.plugin()
-        plugin.exposure_restore = {"auto": False, "exposure": 50}
+        auto = {"Auto Exposure (SW)": False, "Auto Exposure (HW)": False}
+        plugin.exposure_restore = {"auto": auto, "exposure": 50}
         plugin.stop_cleanup()
-        self.assertEqual(self.ops, [("exposure", 50)])
+        self.assertEqual(self.ops, [("exposure", 50), ("auto_state", auto)])
 
     def test_locked_exposure_kept(self):
         plugin = self.plugin()

@@ -315,6 +315,7 @@ class TestArgusGui(unittest.TestCase):
             if fail:
                 plugin.fail("No die")
             plugin.summary = {"width": 2.0, "height": 2.0, "rotation": 0.0}
+            plugin.exposure_lock = 173
             plugin.planner_set_xy3p_corners({
                 "ll": {"x": 1.0, "y": 1.0, "z": 0.0},
                 "ul": {"x": 1.0, "y": 3.0, "z": 0.0},
@@ -387,6 +388,25 @@ class TestArgusGui(unittest.TestCase):
                 self.assertIs(panorama.planner_widget_tabs.currentWidget(),
                               widget)
 
+                # XY3P tab scans of the found corners lock Find die's exposure
+                panorama.planner_widget_tabs.setCurrentWidget(
+                    panorama.planner_widget_xy3p)
+                self.assertEqual(panorama.exposure_lock(), 173)
+                answer[:] = [imaging_mod.QMessageBox.Cancel]
+                panorama.scan_widget.confirm_scan(die_mode=False)
+                self.assertIn("Exposure: 173, fixed by Find die", texts[-1])
+                runs = []
+                with mock.patch.object(
+                        ac.scan, "run",
+                        lambda hconfigs, **_kw: runs.append(hconfigs)):
+                    type(panorama).go_current_pconfig(panorama)
+                self.assertEqual(
+                    runs[0][0]["pconfig"]["imager"]["lock_exposure"], 173)
+                panorama.planner_widget_tabs.setCurrentWidget(
+                    panorama.planner_widget_xy2p)
+                self.assertIsNone(panorama.exposure_lock())
+                answer[:] = [imaging_mod.QMessageBox.Yes]
+
                 # Find die fails: no scan, the error is shown
                 scans.clear()
                 release.clear()
@@ -400,6 +420,7 @@ class TestArgusGui(unittest.TestCase):
                     wait_done()
                     mb.warning.assert_called_once()
                 self.assertEqual(scans, [])
+                self.assertIsNone(panorama.exposure_lock(die_mode=True))
                 self.assertIn("failed: No die", widget.status_l.text())
                 self.assertFalse(widget.scan_after)
         finally:

@@ -154,7 +154,9 @@ class ScanRunner:
         try:
             if not dry:
                 self.check_capture_resolution()
-            if self.session.imager_properties.auto_exposure_enabled():
+            if any("lock_exposure" not in hconfig["pconfig"].get("imager", {})
+                   for hconfig in hconfigs
+                   ) and self.session.imager_properties.auto_exposure_enabled():
                 self.log(
                     "WARNING: auto-exposure is enabled. This may result in an unevently exposed panorama"
                 )
@@ -329,6 +331,12 @@ class ScanRunner:
                 self.log("Run aborted: directory already exists")
                 ret["result"] = "init_failure"
                 return ret
+            # Fixed exposure, whatever happened to the camera since it was chosen
+            exposure = pconfig.get("imager", {}).get("lock_exposure")
+            if exposure is not None and not dry:
+                exposure = self.session.imager_properties.lock_exposure(
+                    exposure)
+                self.log(f"Auto exposure off, exposure locked at {exposure}")
             if "hdr" in pconfig.get(
                     "imager",
                 {}) and self.session.imager_properties.auto_exposure_enabled():

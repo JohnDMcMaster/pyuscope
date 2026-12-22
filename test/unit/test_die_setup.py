@@ -4,6 +4,7 @@ Dry run of uscope/script/die_setup.py against a headless mock microscope
 whose camera renders a synthetic die at the stage position
 """
 
+from collections import OrderedDict
 import json
 import math
 import os
@@ -30,8 +31,9 @@ from uscope.scripting import (HeadlessScriptHost, ScriptRunner,
                               input_defaults)
 from uscope.session import HeadlessSession
 from uscope.script.die_setup import (METER_TARGET, SEARCH_MOSAIC, SEARCH_WALK,
-                                     Runout, bottom_row, edge_inset,
-                                     highlight_level, left_row, top_row)
+                                     Runout, bottom_row, choose_exposure,
+                                     edge_inset, highlight_level, left_row,
+                                     top_row)
 from uscope import pushbroom
 from uscope.minimap import row_axis, row_pos
 
@@ -96,14 +98,36 @@ class DieImager(MockImager):
 
 
 class DieImagerProperties(MockImagerProperties):
+    """exposure / auto_exposure of the DieImager"""
+    def __init__(self, session):
+        super().__init__(session,
+                         groups=OrderedDict([("Controls", [
+                             {
+                                 "prop_name": "exposure",
+                                 "type": "int",
+                                 "min": 1,
+                                 "max": 1000000,
+                                 "default": 1000,
+                             },
+                             {
+                                 "prop_name": "auto_exposure",
+                                 "type": "bool",
+                                 "default": False,
+                             },
+                         ])]))
+        self.setup()
+
+    def _raw_prop_write(self, name, value):
+        self.session.imager._set_properties({name: value})
+
+    def _raw_prop_read(self, name):
+        return self.session.imager._get_properties()[name]
+
     def get_exposure_disp_property(self):
         return "exposure"
 
     def get_auto_exposure_disp_property(self):
         return "auto_exposure"
-
-    def auto_exposure_enabled(self):
-        return self.session.imager.auto_exposure
 
 
 class TestDieSetup(unittest.TestCase):
@@ -199,10 +223,9 @@ class TestDieSetup(unittest.TestCase):
                         "%s\n%s" % (plugin.result_message, "\n".join(
                             self.logs)))
         self.check_corners(die)
-        # Exposure: sampled with auto exposure then locked
+        # Exposure: sampled then locked, auto exposure off
         self.assertFalse(self.imager.auto_exposure)
-        self.assertNotEqual(self.imager.exposure, 1000)
-        self.assertTrue(any("Locking exposure at" in l for l in self.logs))
+        self.assertEqual(plugin.exposure_lock, self.imager.exposure)
         self.assertTrue(any("off by" in l for l in self.logs), self.logs)
 
     def test_real_die(self):
@@ -232,27 +255,49 @@ class TestDieSetup(unittest.TestCase):
         for fn in ("start.jpg", "view_01.jpg", "corners.json", "log.txt"):
             self.assertIn(fn, files)
 
-    def test_exposure_metered(self):
+    def check_metered(self, level, auto):
         """
-        Camera auto exposure leaves the highlights at a quarter of full scale:
-        the locked exposure brings them up to METER_TARGET
+        Highlights at level of full scale at the start: ends with auto
+        exposure off and them at METER_TARGET
         """
         self.session.xy3p.clear()
         die = self.setup_die(ll=(20.0, 30.0), width=1.2, height=1.0)
         start = self.session.motion_thread.get_pos_cache()
-        # Classifier trains at the starting exposure
         self.imager.exposure = self.imager.ideal_exposure(start)
-        self.imager.response = 0.25 / highlight_level(
+        self.imager.response = level / highlight_level(
             Image.fromarray(die.render((start["x"], start["y"]))))
+        self.imager.auto_exposure = auto
         try:
             plugin = self.run_script({"after": "Set corners only"})
-            self.assertTrue(plugin.succeeded(), "\n".join(self.logs))
             im = self.imager.get().image
-            self.assertAlmostEqual(highlight_level(im),
-                                   METER_TARGET,
-                                   delta=0.08)
         finally:
             self.imager.response = None
+        self.assertTrue(plugin.succeeded(), "\n".join(self.logs))
+        self.assertFalse(self.imager.auto_exposure)
+        self.assertEqual(plugin.exposure_lock, self.imager.exposure)
+        self.assertAlmostEqual(highlight_level(im), METER_TARGET, delta=0.08)
+
+    def test_exposure_dark(self):
+        self.check_metered(0.1, False)
+
+    def test_exposure_clipped_auto(self):
+        self.check_metered(1.5, True)
+
+    def test_choose_exposure(self):
+        self.assertEqual(choose_exposure([102, 114, 120, 130, 111]), 102)
+        # Glint
+        self.assertEqual(choose_exposure([10, 100, 110, 120, 130]), 55)
+
+    def test_exposure_restored(self):
+        """Failed run: auto exposure back on"""
+        self.setup_die(ll=(20.0, 30.0))
+        self.imager.die = SyntheticDie(ll=(50.0, 50.0),
+                                       wh=(800, 750),
+                                       mm_per_px=self.mm_per_px)
+        self.imager.auto_exposure = True
+        plugin = self.run_script()
+        self.assertFalse(plugin.succeeded())
+        self.assertTrue(self.imager.auto_exposure)
 
     def test_corner_focus_seeded(self):
         """
@@ -410,6 +455,43 @@ class TestDieSetup(unittest.TestCase):
             uscan = json.load(f)
         self.assertGreater(
             uscan["pconfig"]["app"]["objective"]["um_per_pixel"], 0)
+        self.assertEqual(uscan["pconfig"]["imager"]["lock_exposure"],
+                         plugin.exposure_lock)
+
+    def test_start_scan_locks(self):
+        """
+        Auto exposure turned back on after Find die: the scan turns it off
+        and puts the chosen exposure back
+        """
+        self.session.xy3p.clear()
+        self.setup_die(ll=(20.0, 30.0), width=1.2, height=1.0)
+        self.host.assume_yes = True
+        basename = "die_" + os.path.basename(self.tmp)
+        plugin = self.run_script({"name": basename, "stacking": "None"},
+                                 patch=self.ae_on_before_scan)
+        self.assertTrue(plugin.succeeded(), "\n".join(self.logs))
+        self.assertEqual(self.exposures_scanned, {plugin.exposure_lock})
+
+    def ae_on_before_scan(self, plugin):
+        run_planner_hconfig = plugin.run_planner_hconfig
+        self.exposures_scanned = set()
+        imager = self.imager
+        get = imager.get
+
+        def capture(**kwargs):
+            self.exposures_scanned.add(imager.exposure)
+            self.assertFalse(imager.auto_exposure)
+            return get(**kwargs)
+
+        def run(hconfig):
+            imager.auto_exposure = True
+            imager.get = capture
+            try:
+                return run_planner_hconfig(hconfig)
+            finally:
+                del imager.get
+
+        plugin.run_planner_hconfig = run
 
 
 class FakeSweeper:
@@ -837,6 +919,17 @@ class TestResultFreshness(unittest.TestCase):
                          "bad")
         self.assertEqual(self.level(self.last(), 1001.0, objective="10x"),
                          "bad")
+
+    def test_exposure_lock(self):
+        from uscope.die_setup import exposure_lock
+        last = self.last()
+        last["exposure"] = 173
+        self.assertEqual(exposure_lock(last, "5x", self.xy3p()),
+                         173)
+        self.assertIsNone(
+            exposure_lock(last, "5x", self.xy3p(lr=(11.1, 2.0))))
+        self.assertIsNone(exposure_lock(last, "10x", self.xy3p()))
+        self.assertIsNone(exposure_lock(None, "5x", None))
 
     def test_corners(self):
         last = self.last()

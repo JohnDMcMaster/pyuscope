@@ -1440,7 +1440,10 @@ class PanoramaScanWidget(AWidget):
         Returns True if confirmed
         """
         autofocus = self.scan_autofocus(die_mode)
-        auto_exposure = self.ac.auto_exposure_enabled() and not find_exposure
+        # Scans of a Find die result lock its exposure
+        lock = None if find_first else self.panorama.exposure_lock(die_mode)
+        locked = find_first or lock is not None
+        auto_exposure = self.ac.auto_exposure_enabled() and not locked
         auto_color = self.ac.auto_color_enabled()
         auto_color = False
         mb_type = QMessageBox.question
@@ -1452,8 +1455,6 @@ class PanoramaScanWidget(AWidget):
 
         if find_first:
             warning += "\n\nDie corners: Find die runs first, then the scan starts"
-            if find_exposure:
-                warning += "\nExposure: sampled and locked by Find die"
         elif die_mode:
             level, text = self.panorama.die_setup_widget.freshness()
             if level in ("warn", "bad"):
@@ -1461,6 +1462,17 @@ class PanoramaScanWidget(AWidget):
                 mb_type = QMessageBox.warning
             else:
                 warning += "\n\nDie corners: " + text
+
+        if find_first and find_exposure:
+            warning += "\nExposure: sampled across the die by Find die, then fixed (auto exposure off for the scan)"
+        elif find_first:
+            warning += "\nExposure: current value, fixed by Find die (auto exposure off for the scan)"
+        elif locked:
+            warning += f"\nExposure: {lock}, fixed by Find die (auto exposure off for the scan)"
+        if locked:
+            if self.ac.auto_color_enabled():
+                warning += "\nWARNING: auto white balance is on: colors may vary between images"
+                mb_type = QMessageBox.warning
 
         scan_settings = "Scan settings:"
         if die_mode:
@@ -1894,9 +1906,23 @@ class PanoramaTab(ArgusTab):
         # Leave image controls at current value when not batching?
         # Should be a nop but better to just leave alone
         del planner_hconfig["pconfig"]["imager"]["properties"]
+        if planner is self.planner_widget_xy3p:
+            lock = self.die_setup_widget.exposure_lock()
+            if lock is not None:
+                planner_hconfig["pconfig"]["imager"]["lock_exposure"] = lock
         if callback_done:
             planner_hconfig["callback_done"] = callback_done
         self.ac.scan.run([planner_hconfig], parent=parent)
+
+    def exposure_lock(self, die_mode=False):
+        """
+        Find die's exposure lock if the scan is of its corners, else None
+        die_mode: scan of the XY3P corners whatever tab is shown
+        """
+        if not die_mode and self.active_planner_widget(
+        ) is not self.planner_widget_xy3p:
+            return None
+        return self.die_setup_widget.exposure_lock()
 
     def emit_go_current_pconfig(self, callback_done=None, parent=None,
                                 done=None):

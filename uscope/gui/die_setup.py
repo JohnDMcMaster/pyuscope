@@ -6,7 +6,7 @@ Front end for uscope/die_setup.py
 from uscope.gui.widgets import AWidget, ImageViewerDialog
 from uscope.gui.input_widget import InputWidget
 from uscope.gui.scripting import QtScriptHost, exec_prompt
-from uscope.die_setup import DieSetup, result_freshness
+from uscope.die_setup import DieSetup, exposure_lock, result_freshness
 from uscope.operations import OperationBusy
 from uscope.threads import ShutdownPhase
 
@@ -131,6 +131,11 @@ class DieSetupWidget(AWidget):
                                 corners,
                                 time.time(),
                                 running=status["state"] == "running")
+
+    def exposure_lock(self):
+        return exposure_lock(
+            self.die_setup.status()["last"], self.ac.get_active_objective(),
+            self.xy3p_corners() if self.xy3p_corners else None)
 
     def update_freshness(self):
         level, text = self.freshness()

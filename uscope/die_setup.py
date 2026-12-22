@@ -41,6 +41,33 @@ def format_age(seconds):
     return "%u h %u min" % (seconds // 3600, seconds % 3600 // 60)
 
 
+def corners_changed(last, xy3p_corners):
+    """
+    XY3P corners ({name: (x, y)}, None if unknown) differ from the ok
+    Find die result last
+    """
+    if xy3p_corners is None or not last["corners"]:
+        return False
+    for name, pos in last["corners"].items():
+        cur = xy3p_corners.get(name)
+        if cur is None or max(abs(cur[0] - pos["x"]), abs(
+                cur[1] - pos["y"])) > CORNER_TOLERANCE:
+            return True
+    return False
+
+
+def exposure_lock(last, objective, xy3p_corners):
+    """
+    Exposure for a scan of the XY3P corners (pconfig imager lock_exposure)
+    while they are the Find die result last, else None
+    """
+    if (last is None or last["result"] != "ok"
+            or last["objective"] != objective
+            or corners_changed(last, xy3p_corners)):
+        return None
+    return last["exposure"]
+
+
 def result_freshness(last, objective, xy3p_corners, now, running=False):
     """
     How much to trust that the XY3P corners are the last Find die result
@@ -62,14 +89,10 @@ def result_freshness(last, objective, xy3p_corners, now, running=False):
         return "bad", (
             "Find die: done %s with objective %s, now %s: run it again" %
             (when, last["objective"], objective))
-    if xy3p_corners is not None and last["corners"]:
-        for name, pos in last["corners"].items():
-            cur = xy3p_corners.get(name)
-            if cur is None or max(abs(cur[0] - pos["x"]), abs(
-                    cur[1] - pos["y"])) > CORNER_TOLERANCE:
-                return "bad", (
-                    "Find die: done %s but the XY3P corners were changed since"
-                    % when)
+    if corners_changed(last, xy3p_corners):
+        return "bad", (
+            "Find die: done %s but the XY3P corners were changed since" %
+            when)
     text = "Find die: done %s" % when
     summary = last.get("summary")
     if summary:
@@ -356,6 +379,7 @@ class DieSetup:
                 # View centers, only valid for this objective
                 "corners": plugin.corners if ok else None,
                 "objective": plugin.objective if ok else None,
+                "exposure": plugin.exposure_lock if ok else None,
                 "debug_dir": plugin.debug_dir,
                 "t": time.time(),
             }
@@ -367,6 +391,7 @@ class DieSetup:
                     "summary": None,
                     "corners": None,
                     "objective": None,
+                    "exposure": None,
                     "debug_dir": None,
                     "t": time.time(),
                 }

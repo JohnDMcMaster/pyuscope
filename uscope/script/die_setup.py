@@ -13,8 +13,8 @@ The script then:
         locally. Walks the edge only without any estimate
     -Walk: steps along the die bottom and left edges
 -Adds a border around the die (default 20% of the view)
--Samples exposure around the die and locks the median: camera auto exposure
- then metered so the die highlights are at METER_TARGET
+-Meters the die corners and center (auto exposure off) and locks an exposure
+ that keeps the brightest unclipped, also for the scan
 -Autofocuses each XY3P corner
 -Fills in the XY3P corners and optionally starts the scan
 
@@ -68,8 +68,13 @@ STACK_MODES = {
     "Die double steps": (1, 2),
 }
 
+# Exposure sampling reuses edge search views this close (views) to a point
+SAMPLE_NEAR = 0.25
 # Exposure sampling puts the highlights (see highlight_level()) here
 METER_TARGET = 0.8
+# Correct the exposure once and meter again outside of this
+METER_DARK = 0.25
+METER_CLIP = 0.93
 
 SEARCH_MOSAIC = "Mosaic, then measure corners"
 SEARCH_WALK = "Walk edges"
@@ -169,8 +174,8 @@ class Plugin(ScriptingPlugin):
             "Exposure": {
                 "widget": "QComboBox",
                 "key": "exposure",
-                "values": ["Sample median", "Sample minimum", "Keep current"],
-                "default": "Sample median",
+                "values": ["Sample", "Keep current"],
+                "default": "Sample",
             },
             "Check upper right corner": {
                 "widget": "QComboBox",
@@ -222,6 +227,10 @@ class Plugin(ScriptingPlugin):
         self.views = 0
         # Imaging state to put back on failure / STOP, see restore_exposure()
         self.exposure_restore = None
+        # Fixed exposure for scanning the corners
+        self.exposure_lock = None
+        # [((x, y), exposure)] usable views, see add_meter()
+        self.metered = []
 
     def fail(self, message):
         self.error = message
@@ -265,14 +274,16 @@ class Plugin(ScriptingPlugin):
         # Edges are classified with the model trained on the first view
         # so exposure must not change during the search
         # Restored if the run doesn't get as far as locking an exposure
-        auto_exposure = self.imager_get_auto_exposure()
+        properties = self.session.imager_properties
         self.exposure_restore = {
-            "auto": auto_exposure,
+            "auto": properties.auto_exposure_state(),
             "exposure": self.imager_get_exposure(),
         }
-        if auto_exposure:
-            self.log("Locking exposure for the edge search")
-            self.imager_set_auto_exposure(False)
+        self.set_exposure(None)
+        if properties.auto_color_enabled():
+            self.log("WARNING: auto white balance is on: colors may vary")
+        if vals["exposure"] != "Keep current":
+            self.meter_here()
 
         start = self.position()
         im = self.image()
@@ -327,12 +338,8 @@ class Plugin(ScriptingPlugin):
             self.session.motion.check_valid_position(pos)
 
         if vals["exposure"] != "Keep current":
-            self.sample_exposure(positions, corners,
-                                 vals["exposure"] == "Sample minimum")
-        elif self.exposure_restore["auto"]:
-            self.log(
-                "WARNING: auto exposure left off; panoramas need a fixed exposure"
-            )
+            self.sample_exposure(corners, SAMPLE_NEAR * x_view)
+        self.exposure_lock = self.imager_get_exposure()
         # Intentional from here on: don't turn auto exposure back on
         self.exposure_restore = None
 
@@ -354,6 +361,8 @@ class Plugin(ScriptingPlugin):
                         z = seed
                     positions[name]["z"] = z
 
+        # Autofocus may have restarted the camera
+        self.set_exposure(self.exposure_lock)
         for name in ("ll", "ul", "lr"):
             self.log("XY3P %s: %s" %
                      (name, self.position_format(positions[name])))
@@ -388,11 +397,10 @@ class Plugin(ScriptingPlugin):
         self.exposure_restore = None
         if not restore:
             return
-        if restore["auto"]:
-            self.imager_set_auto_exposure(True)
-        elif restore["exposure"] is not None:
-            # Exposure sampling may have been interrupted
+        # First: doesn't stick while the camera's auto exposure is on
+        if restore["exposure"] is not None:
             self.imager_set_exposure(restore["exposure"])
+        self.imager_set_disp_properties(restore["auto"])
 
     def observe(self, center):
         self.move_absolute({"x": float(center[0]), "y": float(center[1])})
@@ -400,6 +408,7 @@ class Plugin(ScriptingPlugin):
         if self.refocus_views > 0 and self.views % self.refocus_views == 0:
             self.autofocus_here()
         im = self.image()
+        self.add_meter(im, center)
         obs = Observation(im,
                           center,
                           self.mm_per_px,
@@ -773,63 +782,69 @@ class Plugin(ScriptingPlugin):
                 " (border %0.4f, %0.4f). Scan may cut off the upper right" %
                 (outside[0], outside[1], border[0], border[1]))
 
-    def wait_auto_exposure(self, timeout=15.0, tolerance=0.03, samples=3):
+    def set_exposure(self, exposure):
         """
-        Return the exposure once auto exposure stops changing
+        Every auto exposure off, fixed exposure (None: current)
         """
-        history = []
-        tstart = time.time()
-        while time.time() - tstart < timeout:
-            self.sleep(0.5)
-            history.append(self.imager_get_exposure())
-            recent = history[-samples:]
-            if len(recent) == samples and max(recent) <= min(recent) * (
-                    1 + tolerance):
-                break
-        else:
-            self.log("  WARNING: auto exposure didn't settle")
-        return history[-1]
+        exposure = self.session.imager_properties.lock_exposure(exposure)
+        self.log("Auto exposure off, exposure %s" % (exposure, ))
+        # Frames in flight have the old exposure
+        self.sleep(2 * self.session.usc.imager.frame_latency())
 
-    def sample_exposure(self, positions, corners, use_min):
-        if self.imager_get_auto_exposure() is None or self.imager_get_exposure(
-        ) is None:
-            self.log("Camera has no auto exposure: keeping current exposure")
+    def add_meter(self, im, pos):
+        """
+        Note the exposure that puts im's highlights at METER_TARGET
+        Returns the highlight level
+        """
+        level = highlight_level(im)
+        exposure = self.imager_get_exposure()
+        if exposure is not None and METER_DARK <= level <= METER_CLIP:
+            self.metered.append((pos, exposure * METER_TARGET / level))
+        return level
+
+    def meter_here(self):
+        """
+        One view, a second one if it was clipped / dark
+        """
+        pos = self.position()
+        pos = (pos["x"], pos["y"])
+        level = self.add_meter(self.image(), pos)
+        exposure = self.imager_get_exposure()
+        if exposure is None or METER_DARK <= level <= METER_CLIP:
             return
-        ur = predict_ur(positions_xy(positions))
-        center = (corners["lr"] + corners["ul"]) / 2
-        points = [positions[k] for k in ("ll", "lr", "ul")]
-        points += [{
-            "x": float(ur[0]),
-            "y": float(ur[1])
-        }, {
-            "x": float(center[0]),
-            "y": float(center[1])
-        }]
-        self.log("Sampling exposure at %u points" % len(points))
+        # Clipped: no telling by how much
+        scale = 0.4 if level > METER_CLIP else METER_TARGET / max(level, 0.1)
+        self.set_exposure(max(1, exposure * scale))
+        self.add_meter(self.image(), pos)
+
+    def sample_exposure(self, corners, near):
+        """
+        Die corners (normally edge search views) and center
+        near: reuse views this close (mm)
+        """
+        if self.imager_get_exposure() is None:
+            self.log("Camera has no exposure control")
+            return
+        points = dict(corners,
+                      ur=predict_ur(corners),
+                      center=(corners["lr"] + corners["ul"]) / 2)
         exposures = []
-        self.imager_set_auto_exposure(True)
-        try:
-            for pos in points:
-                self.move_absolute(pos)
-                ae = self.wait_auto_exposure()
-                # Camera auto exposure targets vary (ex: HY-800B UVC: highlights
-                # at half scale). Use it as a starting point and meter the
-                # highlights to METER_TARGET assuming a linear response
-                bright = highlight_level(self.image())
-                exposure = ae * METER_TARGET / max(bright, 0.01)
-                self.log("  %s: auto exposure %s, highlights %0.2f => %0.1f" %
-                         (self.position_format(pos), ae, bright, exposure))
-                exposures.append(exposure)
-        finally:
-            self.imager_set_auto_exposure(False)
-        if use_min:
-            exposure = min(exposures)
-        else:
-            exposure = statistics.median(exposures)
-        exposure = max(1, int(round(exposure)))
-        self.log("Locking exposure at %s (range %0.1f to %0.1f)" %
-                 (exposure, min(exposures), max(exposures)))
-        self.imager_set_exposure(exposure)
+        for name, p in points.items():
+
+            def metered():
+                return [e for q, e in self.metered if math.dist(p, q) < near]
+
+            if not metered():
+                self.move_absolute({"x": float(p[0]), "y": float(p[1])})
+                self.meter_here()
+            if not metered():
+                self.log("  WARNING: %s: too bright / dark to meter" % name)
+                continue
+            exposures.append(metered()[-1])
+            self.log("  %s: exposure %0.1f" % (name, exposures[-1]))
+        if not exposures:
+            self.fail("Couldn't find a scan exposure")
+        self.set_exposure(choose_exposure(exposures))
 
     def ask_scan(self, vals, objective, positions, scan):
         stack = STACK_MODES[vals["stacking"]]
@@ -839,6 +854,7 @@ class Plugin(ScriptingPlugin):
         if stack:
             text += "\nStack drift correction: %s" % ("Yes"
                                                       if drift else "No")
+        text += "\nExposure: %s, auto exposure off" % (self.exposure_lock, )
         text += "\n\nStitching / other Argus scan settings are not applied."
         text += " Answer No and press Go to scan with them"
         if self.prompt("Start scan?", text, ("Yes", "No")) != "Yes":
@@ -853,6 +869,8 @@ class Plugin(ScriptingPlugin):
         pconfig = microscope_to_planner_config(self.session.microscope,
                                                objective=objective,
                                                corners=corners)
+        if self.exposure_lock is not None:
+            pconfig["imager"]["lock_exposure"] = self.exposure_lock
         # Post processing (ex: quick pano) reads the objective from here
         pconfig["app"] = {
             "app": "die_setup",
@@ -998,8 +1016,9 @@ def highlight_level(im, percentile=99.0):
     return float(np.percentile(a, percentile))
 
 
-def positions_xy(positions):
-    return {
-        k: np.array((v["x"], v["y"]))
-        for k, v in positions.items()
-    }
+def choose_exposure(exposures):
+    """
+    The brightest point's, but a glint can't darken the rest by more than half
+    exposures: per point, highlights at METER_TARGET
+    """
+    return max(min(exposures), statistics.median(exposures) / 2)
