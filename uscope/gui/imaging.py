@@ -1194,11 +1194,14 @@ class PanoramaScanWidget(AWidget):
     def _initUI(self):
         layout = QVBoxLayout()
         layout.setContentsMargins(0, 0, 0, 0)
+        # Hidden on the Die tab, which has its own name row
+        self.name_w = QWidget()
         name_layout = QHBoxLayout()
+        name_layout.setContentsMargins(0, 0, 0, 0)
         name_layout.addWidget(QLabel("File name"))
         name_layout.addWidget(self.scan_name_le)
-        layout.addLayout(name_layout)
-        # Everything but the name: hidden on the Die tab
+        self.name_w.setLayout(name_layout)
+        layout.addWidget(self.name_w)
         self.controls_w = QWidget()
         controls_layout = QVBoxLayout()
         controls_layout.setContentsMargins(0, 0, 0, 0)
@@ -1220,6 +1223,19 @@ class PanoramaScanWidget(AWidget):
         self.ac.localStitchChanged.connect(self.local_stitch_changed)
         layout.addWidget(self.local_stitch_l)
         self.setLayout(layout)
+
+    def linked_name_le(self):
+        """Another line edit for the scan's file name, kept in sync"""
+        ret = QLineEdit(self.scan_name_le.text())
+
+        def link(src, dst):
+            # setText() moves the cursor: not back to the one being edited
+            src.textChanged.connect(lambda text: dst.text() == text or dst.
+                                    setText(text))
+
+        link(ret, self.scan_name_le)
+        link(self.scan_name_le, ret)
+        return ret
 
     def local_stitch_changed(self, text):
         self.local_stitch_l.setText(text)
@@ -1982,6 +1998,7 @@ class PanoramaTab(ArgusTab):
 
     def planner_tab_changed(self, _index=None):
         # Die mode scans with the settings from the XY3P tab
+        self.scan_widget.name_w.setVisible(not self.die_mode())
         self.scan_widget.controls_w.setVisible(not self.die_mode())
         # QStackedWidget is as tall as its tallest page otherwise (Die: log)
         current = self.planner_widget_tabs.currentWidget()

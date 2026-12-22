@@ -76,6 +76,13 @@ class DieSetupWidget(AWidget):
         self.input = InputWidget()
         layout.addWidget(self.input)
 
+        if self.scan_widget is not None:
+            hl = QHBoxLayout()
+            hl.addWidget(QLabel("File name"))
+            self.scan_name_le = self.scan_widget.linked_name_le()
+            hl.addWidget(self.scan_name_le)
+            layout.addLayout(hl)
+
         hl = QHBoxLayout()
         self.find_pb = QPushButton("Find die")
         self.find_pb.clicked.connect(self.find_clicked)

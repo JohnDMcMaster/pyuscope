@@ -113,7 +113,8 @@ class TestArgusGui(unittest.TestCase):
                 group.bar.setCurrentIndex(index)
                 self.assertEqual(label(), page)
                 self.assertTrue(widget.isVisible())
-                self.assertTrue(scan_widget.scan_name_le.isVisible())
+                self.assertEqual(scan_widget.scan_name_le.isVisible(),
+                                 page != "Die")
                 self.assertEqual(scan_widget.controls_w.isVisible(),
                                  page != "Die")
                 self.assertEqual(panorama.die_mode(), page == "Die")
@@ -774,19 +775,45 @@ class TestArgusGui(unittest.TestCase):
         self.assertEqual(scan_widget.scan_name_le.text(), "scanname")
 
     def test_die_tab_scan_widget(self):
-        """Die tab: only the scan's file name, not its options / Scan"""
+        """
+        Die tab: only the scan's file name, above the Find die buttons, not
+        its options / Scan
+        """
         panorama = self.mw.panoramaTab
         tabs = panorama.planner_widget_tabs
         orig = tabs.currentWidget()
         scan_widget = panorama.scan_widget
+        die = panorama.die_setup_widget
+        orig_name = scan_widget.scan_name_le.text()
+        self.mw.show_tab("Panorama")
         try:
-            tabs.setCurrentWidget(panorama.die_setup_widget)
+            tabs.setCurrentWidget(die)
+            # Local stitch status
             self.assertFalse(scan_widget.isHidden())
-            self.assertFalse(scan_widget.scan_name_le.isHidden())
+            self.assertTrue(scan_widget.name_w.isHidden())
             self.assertTrue(scan_widget.controls_w.isHidden())
+            app.processEvents()
+            self.assertTrue(die.scan_name_le.isVisible())
+            self.assertGreater(die.scan_name_le.y(), die.input.y())
+            self.assertLess(die.scan_name_le.y(), die.find_pb.y())
+
+            # Same name, whichever is edited
+            die.scan_name_le.setText("diename")
+            self.assertEqual(scan_widget.scan_name_le.text(), "diename")
+            self.assertEqual(
+                panorama.active_planner_widget().get_current_planner_hconfig()
+                ["out_dir_config"]["user_basename"], "diename")
+            die.scan_name_le.setCursorPosition(3)
+            die.scan_name_le.insert("X")
+            self.assertEqual(scan_widget.scan_name_le.text(), "dieXname")
+            self.assertEqual(die.scan_name_le.cursorPosition(), 4)
             tabs.setCurrentWidget(panorama.planner_widget_xy3p)
+            self.assertFalse(scan_widget.name_w.isHidden())
             self.assertFalse(scan_widget.controls_w.isHidden())
+            scan_widget.scan_name_le.setText("xyname")
+            self.assertEqual(die.scan_name_le.text(), "xyname")
         finally:
+            scan_widget.scan_name_le.setText(orig_name)
             tabs.setCurrentWidget(orig)
 
     def test_die_setup_cache_exposure(self):
