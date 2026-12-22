@@ -6,7 +6,8 @@ The queue is a directory with one .json file per stitch, oldest first:
 -Scan processing (cs_auto) adds a job once the scan's final images are in place
 -LocalStitchThread (Argus) runs the jobs one at a time, each in its own low
 priority process
--That process removes the job when the stitch finished or failed
+-That process moves the job to done/ (with the result) when the stitch
+finished or failed
 
 A running stitch isn't tied to Argus: it completes if Argus is closed
 Queued ones stay on disk until Argus is started again (or
@@ -21,10 +22,14 @@ import contextlib
 import os
 import subprocess
 import sys
+import threading
 import time
 import traceback
 
 QUEUE_DIR = "local_stitch"
+# Relative to the queue: finished and failed jobs, same file names
+DONE_DIR = "done"
+DONE_MAX = 50
 # Relative to the scan directory
 LOG_FN = "local_stitch.log"
 KINDS = {"fiji": "Fiji", "xystitch": "xystitch"}
@@ -65,19 +70,21 @@ def format_elapsed(seconds):
 
 
 def run_job(job, log=print):
-    """Stitch now. Raises on failure"""
+    """Stitch now. Returns the output file / directory. Raises on failure"""
     if job["kind"] == "fiji":
-        fiji_stitch.stitch_dir(job["image_dir"],
-                               out_dir=os.path.join(job["scan_dir"],
-                                                    fiji_stitch.OUT_DIR),
-                               lazy=job["lazy"],
-                               log=log)
+        return fiji_stitch.stitch_dir(job["image_dir"],
+                                      out_dir=os.path.join(
+                                          job["scan_dir"],
+                                          fiji_stitch.OUT_DIR),
+                                      lazy=job["lazy"],
+                                      log=log)
     elif job["kind"] == "xystitch":
         xystitch.stitch_local(job["image_dir"],
                               scan_dir=job["scan_dir"],
                               name=job["name"],
                               lazy=job["lazy"],
                               log=log)
+        return os.path.join(job["scan_dir"], xystitch.OUT_DIR, "out")
     else:
         raise ValueError(f"Bad local stitch {job['kind']!r}")
 
@@ -118,6 +125,30 @@ def queue_remove(fn):
         os.unlink(fn)
 
 
+def done_add(fn, job, started, output=None, error=None):
+    """Record the result of a queued job. Doesn't remove it from the queue"""
+    done_dir = os.path.join(os.path.dirname(fn), DONE_DIR)
+    os.makedirs(done_dir, exist_ok=True)
+    xystitch.write_json(
+        os.path.join(done_dir, os.path.basename(fn)),
+        dict(job,
+             state="failed" if error else "done",
+             started=started,
+             elapsed=time.time() - started,
+             output=output,
+             error=error))
+    for name in done_names(done_dir)[:-DONE_MAX]:
+        queue_remove(os.path.join(done_dir, name))
+
+
+def done_names(done_dir):
+    """Oldest first"""
+    try:
+        return sorted(n for n in os.listdir(done_dir) if n.endswith(".json"))
+    except FileNotFoundError:
+        return []
+
+
 @contextlib.contextmanager
 def queue_lock(queue_dir, log=print):
     """One stitch at a time, also across processes"""
@@ -148,17 +179,25 @@ def run_queued(fn, log=print):
             log(f"Local stitch: {fn} is no longer queued")
             return EXIT_GONE
         ret = 0
+        output = None
+        error = None
         tstart = time.time()
         log(f"Local stitch: {utcnow().isoformat()}: starting {describe(job)}")
         try:
-            run_job(job, log=log)
+            output = run_job(job, log=log)
             log(f"Local stitch: finished {describe(job)} in {format_elapsed(time.time() - tstart)}"
                 )
         except Exception as e:
             traceback.print_exc()
             # Last line: shown by LocalStitchThread
             log(f"ERROR: {e}")
+            error = str(e) or type(e).__name__
             ret = EXIT_FAILED
+        try:
+            done_add(fn, job, tstart, output=output, error=error)
+        except OSError:
+            # Only for display: the job must still leave the queue
+            traceback.print_exc()
         queue_remove(fn)
         return ret
 
@@ -191,7 +230,11 @@ class LocalStitchThread(SimpleThread):
         self.stopping = False
         # (file name, job, start time)
         self.current = None
+        # current vs cancel()
+        self.lock = threading.Lock()
         self.seen = set()
+        # File name => job, they don't change
+        self.done_cache = {}
 
     def shutdown_request(self, phase):
         if phase == ShutdownPhase.FINAL:
@@ -215,6 +258,58 @@ class LocalStitchThread(SimpleThread):
             else:
                 queued.append(job)
         return running, queued
+
+    def jobs(self):
+        """
+        Every job for display: running, queued (next first), then finished
+        ones (latest first), as dicts with
+        "fn", "state": "running", "queued", "done" or "failed",
+        "started" (time.time()) and "elapsed" (s): None if queued
+        "output", "error" if finished
+        """
+        current = self.current
+        # Before done: a job is recorded there first, then leaves the queue
+        queue = queue_jobs(self.queue_dir)
+        done_dir = os.path.join(self.queue_dir, DONE_DIR)
+        cache = {}
+        for name in reversed(done_names(done_dir)):
+            fn = os.path.join(self.queue_dir, name)
+            job = self.done_cache.get(fn) or xystitch.read_json(
+                os.path.join(done_dir, name))
+            if job and job.get("kind") in KINDS:
+                cache[fn] = dict(job, fn=fn)
+        self.done_cache = cache
+
+        running = []
+        queued = []
+        for fn, job in queue:
+            if current and fn == current[0]:
+                running.append(
+                    dict(job,
+                         fn=fn,
+                         state="running",
+                         started=current[2],
+                         elapsed=time.time() - current[2]))
+            elif fn not in cache:
+                queued.append(
+                    dict(job, fn=fn, state="queued", started=None,
+                         elapsed=None))
+        active = {job["fn"] for job in running}
+        return running + queued + [
+            job for fn, job in cache.items() if fn not in active
+        ]
+
+    def cancel(self, fn):
+        """Remove a queued job. Returns False if it is running or gone"""
+        with self.lock:
+            if self.current and self.current[0] == fn:
+                return False
+            job = xystitch.read_json(fn)
+            if job is None:
+                return False
+            queue_remove(fn)
+        self.log(f"Local stitch: removed {describe(job)} from the queue")
+        return True
 
     def shutdown_summary(self):
         """Lines on what happens to the unfinished stitches"""
@@ -275,6 +370,8 @@ class LocalStitchThread(SimpleThread):
             queued = sum(1 for fn2, _job in jobs if fn2 != fn)
             if queued:
                 text += f", {queued} queued"
+        elif jobs:
+            text = f"{len(jobs)} local stitch{'' if len(jobs) == 1 else 'es'} queued"
         if text != self.status:
             self.status = text
             if self.status_changed:
@@ -284,7 +381,11 @@ class LocalStitchThread(SimpleThread):
         tstart = time.time()
         detached = False
         try:
-            self.current = (fn, job, tstart)
+            with self.lock:
+                if not os.path.exists(fn):
+                    # cancel()
+                    return
+                self.current = (fn, job, tstart)
             self.log(f"Local stitch: starting {describe(job)}")
             popen = self.popen(fn, job)
             while popen.poll() is None:
@@ -293,17 +394,23 @@ class LocalStitchThread(SimpleThread):
                     return
                 self.poll_queue()
                 time.sleep(self.POLL)
-            self.log_result(job, popen.returncode, time.time() - tstart)
+            rc = popen.returncode
+            if rc not in (0, EXIT_FAILED, EXIT_GONE):
+                # Didn't get to record it itself
+                done_add(fn, job, tstart, error=f"exit code {rc}")
+            self.log_result(job, rc, time.time() - tstart)
         except Exception as e:
             self.log(f"WARNING: local stitch of {describe(job)} failed: {e}")
             traceback.print_exc()
+            with contextlib.suppress(OSError):
+                done_add(fn, job, tstart, error=str(e))
         finally:
             if not detached:
                 self.current = None
                 # Normally gone. If the process was killed (ex: out of
                 # memory) don't try forever
                 queue_remove(fn)
-                self.update_status([])
+                self.update_status(queue_jobs(self.queue_dir))
 
     def popen(self, fn, job):
         env = dict(os.environ)

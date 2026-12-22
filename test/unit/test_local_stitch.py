@@ -199,6 +199,9 @@ class TestQueue(LocalStitchTestCase):
         self.assertLogged("exit code -9")
         # Not tried forever
         self.assertFalse(os.path.exists(fn))
+        job, = thread.jobs()
+        self.assertEqual((job["state"], job["error"]),
+                         ("failed", "exit code -9"))
 
     def test_shutdown(self):
         """The running one completes on its own, the queued one is kept"""
@@ -246,6 +249,60 @@ class TestQueue(LocalStitchTestCase):
         self.add("a")
         self.assertTrue(thread.outstanding(os.path.join(self.tmp, "a") + "/"))
         self.assertFalse(thread.outstanding(os.path.join(self.tmp, "b")))
+
+    def states(self, thread):
+        return [(job["name"], job["state"]) for job in thread.jobs()]
+
+    def test_jobs(self):
+        idle = local_stitch.LocalStitchThread(self.queue_dir)
+        self.assertEqual(idle.jobs(), [])
+        self.add("a")
+        self.add("bad")
+        self.assertEqual(self.states(idle), [("a", "queued"),
+                                             ("bad", "queued")])
+        self.assertIsNone(idle.jobs()[0]["started"])
+
+        thread = self.start()
+        self.wait_event("start a")
+        self.add("c")
+        self.assertEqual(self.states(thread), [("a", "running"),
+                                               ("bad", "queued"),
+                                               ("c", "queued")])
+        a, _bad, c = thread.jobs()
+        self.assertGreater(a["elapsed"], 0)
+        self.assertFalse(thread.cancel(a["fn"]))
+        self.assertTrue(thread.cancel(c["fn"]))
+        self.assertFalse(thread.cancel(c["fn"]))
+        self.go("a", "bad")
+        self.wait(lambda: thread.status == "" and len(thread.jobs()) == 2,
+                  "idle")
+        self.assertNotIn("start c", self.events())
+        # Latest first, also after a restart
+        for t in (thread, local_stitch.LocalStitchThread(self.queue_dir)):
+            self.assertEqual(self.states(t), [("bad", "failed"),
+                                              ("a", "done")])
+        bad, a = thread.jobs()
+        self.assertIn("boom", bad["error"])
+        self.assertEqual(a["output"],
+                         os.path.join(self.tmp, "a", "xystitch", "out"))
+
+    def test_done_limit(self):
+        job = local_stitch.make_job("fiji", self.tmp, self.tmp)
+        with mock.patch.object(local_stitch, "DONE_MAX", 2):
+            for i in range(4):
+                fn = os.path.join(self.queue_dir, "%u.json" % i)
+                local_stitch.done_add(fn, dict(job, name=str(i)), time.time())
+        thread = local_stitch.LocalStitchThread(self.queue_dir)
+        self.assertEqual(self.states(thread), [("3", "done"), ("2", "done")])
+
+    def test_status_queued_only(self):
+        thread = local_stitch.LocalStitchThread(self.queue_dir)
+        self.add("a")
+        thread.poll_queue()
+        self.assertEqual(thread.status, "1 local stitch queued")
+        self.add("b")
+        thread.poll_queue()
+        self.assertEqual(thread.status, "2 local stitches queued")
 
     def test_format_elapsed(self):
         self.assertEqual(local_stitch.format_elapsed(5.9), "0:05")
