@@ -159,6 +159,18 @@ class TestGeometry(unittest.TestCase):
         self.assertTrue(out[6, 31])
         self.assertEqual(out.sum(), 25 * 45)
 
+    def test_clean_mask_bridge(self):
+        """
+        Die band along a row cut by a narrow gap: bridged along the row only
+        """
+        mask = np.zeros((20, 100), dtype=bool)
+        mask[:6, 10:] = True
+        mask[:6, 60:63] = False
+        self.assertEqual(clean_mask(mask)[0].nonzero()[0].max(), 59)
+        out = clean_mask(mask, bridge=(1, 5))
+        self.assertEqual(out[0].nonzero()[0].max(), 99)
+        self.assertEqual(out.sum(), 6 * 90)
+
     def test_xy3p_corners_aligned(self):
         corners = {"ll": (0.0, 0.0), "lr": (4.0, 0.0), "ul": (0.0, 3.0)}
         ret = xy3p_corners(corners, view_wh=(1.0, 0.75), border=(0.2, 0.15))
@@ -366,6 +378,95 @@ class TestMosaic(unittest.TestCase):
         points["top"] = points["top"][:3]
         with self.assertRaises(DieFindError):
             die_finder.rough_corners(points, tol=0.02)
+
+    def test_predict_corners(self):
+        rng = np.random.default_rng(2)
+        die = SyntheticDie(width=13.0, height=14.0, rotation=0.5, skew=0.2)
+        c = die.corners()
+        xdir = die.u / np.linalg.norm(die.u)
+        ydir = die.v / np.linalg.norm(die.v)
+        points = {
+            "bottom": self.edge_points(die, "bottom", 0.0, 1.0, rng=rng),
+            "left": self.edge_points(die, "left", 0.0, 1.0, rng=rng),
+            "top": self.edge_points(die, "top", 0.0, 0.9, rng=rng),
+            "right": self.edge_points(die, "right", 0.0, 0.02, n=10, rng=rng),
+        }
+        ends = {"lr": c["lr"][0], "ul": c["ul"][1]}
+        slack = (0.5, 0.4)
+
+        def predict(points, ends, xdir=xdir, ydir=ydir):
+            return die_finder.predict_corners(c["ll"],
+                                              xdir,
+                                              ydir,
+                                              points,
+                                              ends,
+                                              tol=0.02,
+                                              slack=slack)
+
+        got = predict(points, ends)
+        for k, d in (("lr", xdir), ("ul", ydir)):
+            np.testing.assert_allclose(got[k][0], c[k], atol=0.01)
+            np.testing.assert_allclose(got[k][1], d, atol=0.001)
+            self.assertEqual(got[k][2], "edges")
+        # No right / top edge: where the die ended along the bottom / left
+        got = predict({k: points[k] for k in ("bottom", "left")}, ends)
+        for k in ("lr", "ul"):
+            np.testing.assert_allclose(got[k][0], c[k], atol=0.01)
+            self.assertEqual(got[k][2], "extent")
+        # Right edge fit short of where the die was seen: misclassified end
+        short = dict(points)
+        short["right"] = points["right"] - (1.0, 0.0)
+        got = predict(short, ends)
+        np.testing.assert_allclose(got["lr"][0], c["lr"], atol=0.01)
+        self.assertEqual(got["lr"][2], "extent")
+        # ... within the slack: the fit
+        short["right"] = points["right"] - (0.3, 0.0)
+        got = predict(short, ends)
+        self.assertAlmostEqual(got["lr"][0][0], c["lr"][0] - 0.3, delta=0.01)
+        # No bottom / left edge points: from ll along xdir / ydir
+        got = predict({}, ends)
+        for k in ("lr", "ul"):
+            np.testing.assert_allclose(got[k][0], c[k], atol=0.01)
+        # No top end: no ul estimate
+        got = predict({k: points[k] for k in ("bottom", "left")},
+                      {"lr": ends["lr"]})
+        self.assertEqual(sorted(got), ["lr"])
+
+    def test_search_corner(self):
+        die = SyntheticDie(width=4.0, rotation=1.0)
+        _start, obs = die.start_observation()
+        observe = die.observer(obs.classifier)
+        vw, vh = die.view_wh()
+        c = die.corners()
+        xdir = die.u / np.linalg.norm(die.u)
+        ydir = die.v / np.linalg.norm(die.v)
+        # (corner, edge direction, views off, most views to find it)
+        cases = (
+            # In view: as refine_corner()
+            ("lr", xdir, -0.1, 2),
+            # Short (ex: die end misclassified in the mosaic)
+            ("lr", xdir, -1.5, 5),
+            # Past the corner
+            ("lr", xdir, 1.3, 5),
+            ("ul", ydir, -1.6, 5),
+        )
+        for corner, d, off, max_views in cases:
+            die.views = 0
+            size = vw if corner == "lr" else vh
+            got = die_finder.search_corner(observe, c[corner] + off * size * d,
+                                           corner, d, die.view_wh())
+            np.testing.assert_allclose(got, c[corner], atol=0.02 * vw)
+            self.assertLessEqual(die.views, max_views, (corner, off))
+        # Not around: bounded
+        die.views = 0
+        with self.assertRaises(DieFindError):
+            die_finder.search_corner(observe,
+                                     c["lr"] + (0.0, 3.0),
+                                     "lr",
+                                     xdir,
+                                     die.view_wh(),
+                                     max_views=4)
+        self.assertEqual(die.views, 4)
 
     def mosaic(self, die, x0, y0, x1, y1, mm_per_px, valid=None):
         """

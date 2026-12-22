@@ -260,17 +260,21 @@ def train_classifier(bim, region_frac=0.2, refine=True, min_rel_scale=0.0):
     return clf
 
 
-def clean_mask(mask, max_hole=0.35):
+def clean_mask(mask, max_hole=0.35, bridge=None):
     """
     Boolean die mask => single die blob with holes filled
     max_hole: also fill background touching the frame border if its extent is
         below this fraction of the frame in both directions (ex: a bump cut by
         the frame). Substrate spans most of the frame along a die edge
+    bridge: (rows, cols) close gaps up to this size before picking the blob
+        Ex: a narrow die band along a mosaic row cut by a texture change
     """
     m = np.asarray(mask, dtype=np.uint8)
     kernel = np.ones((3, 3), np.uint8)
     m = cv2.morphologyEx(m, cv2.MORPH_OPEN, kernel)
     m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, kernel)
+    if bridge is not None:
+        m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones(bridge, np.uint8))
     n, labels, stats, _centroids = cv2.connectedComponentsWithStats(
         m, connectivity=4)
     if n <= 1:
@@ -596,7 +600,8 @@ class Observation:
                  classifier=None,
                  block=None,
                  valid=None,
-                 min_rel_scale=0.0):
+                 min_rel_scale=0.0,
+                 bridge=None):
         """
         im: PIL image or numpy array
         center: stage (x, y) at the image center
@@ -605,6 +610,7 @@ class Observation:
         block: see BlockImage
         valid: per pixel bool array, False => not imaged: treated as substrate
         min_rel_scale: training, see SubstrateClassifier
+        bridge: (rows, cols) blocks, see clean_mask()
         """
         self.bim = BlockImage(im, block=block)
         self.view = ViewGeometry(center, (self.bim.w, self.bim.h), mm_per_px)
@@ -615,7 +621,7 @@ class Observation:
         mask = classifier.classify(self.bim)
         if valid is not None:
             mask &= block_all(valid, self.bim)
-        self.mask = clean_mask(mask)
+        self.mask = clean_mask(mask, bridge=bridge)
 
     def die_fraction(self):
         return float(self.mask.mean())
@@ -920,10 +926,89 @@ def rough_corners(points, tol, min_points=8):
     return ret
 
 
+def predict_corners(ll, xdir, ydir, points, ends, tol, slack, min_points=8):
+    """
+    Rough lr / ul corners from what a (partial) mosaic found
+    Edges that fit intersect, a missing bottom / left edge runs from ll along
+    xdir / ydir and a missing right / top edge is where the die was seen to end
+    ll, xdir, ydir: see find_ll()
+    points: side => stage (N, 2) edge sample points (ex:
+        Observation.edge_points() of mosaic areas where that side was imaged)
+        Bottom / left sampled along most of their length, top / right maybe
+        only near their ends: fit parallel to the bottom / left
+        (a parallelogram, as XY3P scans)
+    ends: corner => how far the die was seen along the edge to it, or None
+        lr: x of the right end, ul: y of the top end
+    slack: (x, y) mm. A right / top edge fit this far short of the end is a
+        misclassified die end (ex: a die texture change): the end is used
+    Returns {corner: (stage (x, y), unit direction along the edge toward it,
+        "edges" or "extent")}. Corners without an estimate are left out
+    """
+    ll = np.asarray(ll, dtype=np.float64)
+    pts = {
+        side: np.asarray(points.get(side, ()),
+                         dtype=np.float64).reshape(-1, 2)
+        for side in ("bottom", "left", "top", "right")
+    }
+
+    def line(side, default):
+        default = np.asarray(default, dtype=np.float64)
+        default = default / np.linalg.norm(default)
+        fit = fit_line(pts[side], tol=tol, min_points=min_points)
+        if fit is not None and abs(np.dot(fit[1], default)) > 0.9:
+            return fit[0], _orient(fit[1], default)
+        return ll, default
+
+    bottom = line("bottom", xdir)
+    left = line("left", ydir)
+    ret = {}
+    for corner, (p, d), other, side, axis in (("lr", bottom, left, "right",
+                                               0), ("ul", left, bottom,
+                                                    "top", 1)):
+        c = None
+        fit = fit_offset(pts[side], other[1], tol)
+        if fit is not None and len(fit[2]) >= min_points:
+            c = intersect_lines(p, d, *fit[:2])
+            source = "edges"
+        end = ends.get(corner)
+        if end is not None and (c is None or c[axis] < end - slack[axis]):
+            c = p + d * (end - p[axis]) / d[axis]
+            source = "extent"
+        if c is not None:
+            ret[corner] = (c, d, source)
+    return ret
+
+
+def _measure_corner(observe, obs, corner, view_wh, recenter, log, retry):
+    """
+    corner in obs or None
+    retry: if not found, look again centered on the die extent
+        (ex: corner too close to the frame edge)
+    Measured again centered on the corner if further than recenter (fraction
+    of the view) from the view center
+    """
+    c = obs.corner(corner)
+    if c is None and retry:
+        guess = obs.die_bbox_corner(corner)
+        if guess is not None and 0.0 < obs.die_fraction() < 0.95:
+            log and log("  %s corner not found, retrying near %0.4f, %0.4f" %
+                        (corner, guess[0], guess[1]))
+            c = observe(guess).corner(corner)
+    if c is None:
+        return None
+    if np.linalg.norm(c - obs.view.center) > recenter * min(view_wh):
+        refined = observe(c).corner(corner)
+        if refined is None:
+            log and log("  WARNING: lost %s corner while centering" % corner)
+        else:
+            c = refined
+    return c
+
+
 def refine_corner(observe, rough, corner, view_wh, recenter=0.2, log=None):
     """
     Measure a corner from a view centered on its rough position
-    rough: stage (x, y) estimate (ex: rough_corners())
+    rough: stage (x, y) estimate (ex: predict_corners())
     recenter: measure again centered on the corner if it's further than
         this fraction of the view from the rough position
     Returns the corner stage position
@@ -931,28 +1016,72 @@ def refine_corner(observe, rough, corner, view_wh, recenter=0.2, log=None):
     """
     rough = np.asarray(rough, dtype=np.float64)
     obs = observe(rough)
-    c = obs.corner(corner)
-    if c is None:
-        # Too close to the frame edge? Center on the die extent and retry
-        guess = obs.die_bbox_corner(corner)
-        if guess is not None and 0.0 < obs.die_fraction() < 0.95:
-            log and log("  %s corner not found, retrying near %0.4f, %0.4f" %
-                        (corner, guess[0], guess[1]))
-            c = observe(guess).corner(corner)
+    c = _measure_corner(observe, obs, corner, view_wh, recenter, log, True)
     if c is None:
         raise DieFindError(
             "%s corner not found near %0.4f, %0.4f (die fraction %0.2f)" %
             (corner, rough[0], rough[1], obs.die_fraction()))
-    off = np.linalg.norm(c - rough)
     log and log("  %s corner %0.4f mm from the rough position" %
-                (corner, off))
-    if off > recenter * min(view_wh):
-        refined = observe(c).corner(corner)
-        if refined is None:
-            log and log("  WARNING: lost %s corner while centering" % corner)
-        else:
-            c = refined
+                (corner, np.linalg.norm(c - rough)))
     return c
+
+
+# Edge leading from ll to a corner, axis along it
+CORNER_WALK = {"lr": ("bottom", 0), "ul": ("left", 1)}
+
+
+def search_corner(observe,
+                  rough,
+                  corner,
+                  direction,
+                  view_wh,
+                  step_frac=0.6,
+                  max_views=8,
+                  recenter=0.2,
+                  log=None):
+    """
+    Measure the lr / ul corner near a rough estimate (ex: predict_corners())
+    The first view is refine_corner(). Without the corner in view, step along
+    the edge leading to it: forward if the die runs past the view, back if
+    there is no die, half the step after each reversal
+    direction: along the edge toward the corner (ex: bottom edge for lr)
+    Returns the corner stage position
+    Raises DieFindError if it isn't found within max_views
+    """
+    side, axis = CORNER_WALK[corner]
+    rough = np.asarray(rough, dtype=np.float64)
+    d = np.asarray(direction, dtype=np.float64)
+    d = d / np.linalg.norm(d)
+    pos = rough
+    step = step_frac * view_wh[axis]
+    last = None
+    for _ in range(max_views):
+        obs = observe(pos)
+        extent = obs.die_x_range() if axis == 0 else obs.die_y_range()
+        block = obs.bim.px_per_block * obs.view.mm_per_px
+        ends = (extent is not None
+                and extent[1] < pos[axis] + view_wh[axis] / 2 - 2 * block)
+        c = _measure_corner(observe, obs, corner, view_wh, recenter, log,
+                            ends)
+        if c is not None:
+            log and log("  %s corner %0.4f mm from the rough position" %
+                        (corner, np.linalg.norm(c - rough)))
+            return c
+        move = -1 if extent is None else 1
+        if last is not None and move != last:
+            step /= 2
+        last = move
+        edge = obs.edge(side)
+        if edge is not None:
+            on_edge = edge[0] + np.dot(pos - edge[0], d) * d
+            # Keep on the edge unless it's something else (ex: debris)
+            if np.linalg.norm(on_edge - pos) < min(view_wh) / 4:
+                pos = on_edge
+        pos = pos + move * step * d
+        log and log("  %s corner not in view, %s along the %s edge" %
+                    (corner, "on" if move > 0 else "back", side))
+    raise DieFindError("%s corner not found near %0.4f, %0.4f" %
+                       (corner, rough[0], rough[1]))
 
 
 def die_summary(corners):
