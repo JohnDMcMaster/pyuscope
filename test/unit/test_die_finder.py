@@ -353,7 +353,7 @@ class TestMosaic(unittest.TestCase):
         self.assertEqual(len(inliers), 20)
         self.assertAlmostEqual(abs(p[0]), 5.0, delta=0.002)
 
-    def test_rough_corners(self):
+    def test_predict_corners_outliers(self):
         """
         Bottom / left sampled along their length, top / right only near the
         ends (bottom row, top rows) with outliers: still close
@@ -372,12 +372,24 @@ class TestMosaic(unittest.TestCase):
                 (1.0, 0.0),
             )),
         }
-        got = die_finder.rough_corners(points, tol=0.02)
-        for k in ("ll", "lr", "ul", "ur"):
-            np.testing.assert_allclose(got[k], die.corners()[k], atol=0.01)
+        c = die.corners()
+        xdir, ydir = (1.0, 0.0), (0.0, 1.0)
+        got = die_finder.predict_corners(c["ll"],
+                                         xdir,
+                                         ydir,
+                                         points, {},
+                                         tol=0.02,
+                                         slack=(0.5, 0.5))
+        for k in ("lr", "ul"):
+            np.testing.assert_allclose(got[k][0], c[k], atol=0.01)
         points["top"] = points["top"][:3]
-        with self.assertRaises(DieFindError):
-            die_finder.rough_corners(points, tol=0.02)
+        got = die_finder.predict_corners(c["ll"],
+                                         xdir,
+                                         ydir,
+                                         points, {},
+                                         tol=0.02,
+                                         slack=(0.5, 0.5))
+        self.assertEqual(sorted(got), ["lr"])
 
     def test_predict_corners(self):
         rng = np.random.default_rng(2)

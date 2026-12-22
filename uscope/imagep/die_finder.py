@@ -892,40 +892,6 @@ def fit_offset(pts, direction, tol):
     return float(offs[keep].mean()) * n, d, pts[keep]
 
 
-def rough_corners(points, tol, min_points=8):
-    """
-    Die corners (ll, lr, ul, ur) from edge sample points: edge line intersections
-    points: side => stage (N, 2) points (ex: Observation.edge_points() of
-        mosaic areas where that side was imaged)
-        The bottom and left edges should be sampled along most of their length
-    tol: line fit inlier distance (mm)
-    The top / right edges are fit parallel to the bottom / left edges
-    (a parallelogram, as XY3P scans): they may only be sampled near their ends
-    Returns dict of corner name => stage (x, y) numpy array
-    Raises DieFindError if an edge isn't found
-    """
-    edges = {}
-    for side, parallel in (("bottom", None), ("left", None),
-                           ("top", "bottom"), ("right", "left")):
-        pts = np.asarray(points.get(side, ()),
-                         dtype=np.float64).reshape(-1, 2)
-        if parallel:
-            fit = fit_offset(pts, edges[parallel][1], tol)
-        else:
-            fit = fit_line(pts, tol=tol, min_points=min_points)
-        if fit is None or len(fit[2]) < min_points:
-            raise DieFindError("Die %s edge not found in the mosaic (%u points)"
-                               % (side, len(pts)))
-        edges[side] = fit[:2]
-    ret = {}
-    for corner, (s1, s2) in CORNER_SIDES.items():
-        p = intersect_lines(*edges[s1], *edges[s2])
-        if p is None:
-            raise DieFindError("Die %s / %s edges don't intersect" % (s1, s2))
-        ret[corner] = p
-    return ret
-
-
 def predict_corners(ll, xdir, ydir, points, ends, tol, slack, min_points=8):
     """
     Rough lr / ul corners from what a (partial) mosaic found

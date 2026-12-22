@@ -30,8 +30,8 @@ from uscope.scripting import (HeadlessScriptHost, ScriptRunner,
                               input_defaults)
 from uscope.session import HeadlessSession
 from uscope.script.die_setup import (METER_TARGET, SEARCH_MOSAIC, SEARCH_WALK,
-                                     Runout, bottom_row, highlight_level,
-                                     left_row, top_row)
+                                     Runout, bottom_row, edge_inset,
+                                     highlight_level, left_row, top_row)
 from uscope import pushbroom
 from uscope.minimap import row_axis, row_pos
 
@@ -417,9 +417,12 @@ class FakeSweeper:
     pushbroom.Sweeper pasting the test's die rendered at mosaic resolution
     at the commanded positions (the mock stage doesn't move in real time)
     Frames every 1 / 8 view, each passed to on_frame
+    bottom_blobs: SyntheticDie blobs in the bottom row only (ex: a die end
+        that looks like substrate there)
     """
     die = None
     rows = []
+    bottom_blobs = ()
 
     def __init__(self, session, args, log=None):
         self.args = args
@@ -443,6 +446,7 @@ class FakeSweeper:
             a, b = row["start"], row["end"]
             n = max(1, int(np.ceil(abs(b - a) / (fov / 8)))) + 1
             pastes = []
+            die.blobs = self.bottom_blobs if row["kind"] == "bottom" else ()
             for j, along in enumerate(np.linspace(a, b, n)):
                 pos = row_pos(row, float(along))
                 small = die.render((pos["x"], pos["y"]))
@@ -494,6 +498,9 @@ class TestDieSetupMosaic(unittest.TestCase):
                             self.logs)))
         return plugin
 
+    def tearDown(self):
+        FakeSweeper.bottom_blobs = ()
+
     def test_mosaic(self):
         self.session.xy3p.clear()
         die = self.setup_die(ll=(20.0, 30.0),
@@ -520,6 +527,8 @@ class TestDieSetupMosaic(unittest.TestCase):
                            c["lr"][0] + c["ul"][0] - c["ll"][0])
         self.assertLess(rows[2]["end"], c["ul"][0])
         self.assertAlmostEqual(plugin.summary["rotation"], 1.5, delta=0.2)
+        # Rough corners were in view: no searching
+        self.assertFalse(any("not in view" in l for l in self.logs), self.logs)
         files = os.listdir(plugin.debug_dir)
         for fn in ("mosaic.png", "mosaic.json", "mosaic_bottom_mask.png",
                    "mosaic_left_mask.png", "mosaic_top_mask.png"):
@@ -534,9 +543,31 @@ class TestDieSetupMosaic(unittest.TestCase):
         self.run_mosaic(die, {"exposure": "Keep current"})
         self.check_corners(die)
 
+    def test_mosaic_end_missed(self):
+        """
+        The bottom row's die end looks like substrate (ex: die texture
+        change): the mosaic's lr is 1.5 views short. Found from still views
+        nearby, no edge walk
+        """
+        self.session.xy3p.clear()
+        die = self.setup_die(ll=(20.0, 30.0),
+                             width=4.0,
+                             height=3.0,
+                             rotation=-0.8)
+        vw, vh = die.view_wh()
+        lr = die.corners()["lr"]
+        r = 3.0
+        FakeSweeper.bottom_blobs = (((lr[0] - 1.5 * vw + r, lr[1]), r), )
+        plugin = self.run_mosaic(die, {"exposure": "Keep current"})
+        self.check_corners(die)
+        self.assertTrue(any("lr corner not in view" in l for l in self.logs),
+                        self.logs)
+        # From ll the walk would take 4 / 0.6 views or more
+        self.assertLess(plugin.views, 12, self.logs)
+
     def test_mosaic_fallback(self):
         """
-        Mosaic shows no die: walk the edges
+        Mosaic shows no die: no estimates, walk the edges
         """
         self.session.xy3p.clear()
         die = self.setup_die(ll=(20.0, 30.0), width=2.0, height=1.5)
@@ -549,7 +580,11 @@ class TestDieSetupMosaic(unittest.TestCase):
             })
         self.assertTrue(plugin.succeeded(), "\n".join(self.logs))
         self.assertTrue(
-            any("mosaic failed, walking the edges" in l for l in self.logs),
+            any("no lr corner estimate from the mosaic, walking the edge" in l
+                for l in self.logs), self.logs)
+        self.assertTrue(
+            any("no ul corner estimate from the mosaic, walking the edge" in l
+                for l in self.logs),
             self.logs)
         self.check_corners(die)
 
@@ -584,7 +619,8 @@ class TestMosaicPlan(unittest.TestCase):
         ll = (10.0, 20.0)
         row = bottom_row(ll, self.VIEW, 30.0, {})
         self.assertEqual(row["axis"], "x")
-        self.assertEqual((row["y"], row["start"]), (20.0, 10.0))
+        # A quarter view inside the bottom edge
+        self.assertEqual((row["y"], row["start"]), (20.125, 10.0))
         self.assertEqual(row["end"], 41.0)
         # Clamped to the soft limits
         row = bottom_row(ll, self.VIEW, 30.0, {"maxs": {"x": 25.0}})
@@ -615,8 +651,21 @@ class TestMosaicPlan(unittest.TestCase):
         # -X, half a view past each top corner
         self.assertAlmostEqual(row["start"], ur[0] + 0.5)
         self.assertAlmostEqual(row["end"], ul[0] - 0.5)
-        # On the top edge halfway across
-        self.assertAlmostEqual(row["y"], (ul[1] + ur[1]) / 2)
+        # Inside the top edge halfway across, less than a quarter view: the
+        # edge rises 0.1 mm to ur
+        drift = (ur[1] - ul[1]) / 2
+        inset = (ul[1] + ur[1]) / 2 - row["y"]
+        self.assertAlmostEqual(inset, edge_inset(0.5, drift))
+        self.assertLess(inset, 0.125)
+        # Edge in the frame at both ends, MOSAIC_EDGE_MARGIN from its side
+        self.assertAlmostEqual(ur[1] - row["y"], 0.25 - 0.15 * 0.5)
+        self.assertLess(row["y"] - 0.25, ul[1])
+
+    def test_edge_inset(self):
+        self.assertEqual(edge_inset(1.0, 0.0), 0.25)
+        self.assertAlmostEqual(edge_inset(1.0, 0.2), 0.15)
+        # Rotated too much to stay inside: on the edge
+        self.assertEqual(edge_inset(1.0, 0.5), 0.0)
 
 
 class TestDieSetupCore(unittest.TestCase):
