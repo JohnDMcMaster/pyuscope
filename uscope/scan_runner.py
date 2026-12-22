@@ -152,6 +152,8 @@ class ScanRunner:
             raise RuntimeError("Planner is already running")
         jog_disabled = False
         try:
+            if not dry:
+                self.check_capture_resolution()
             if self.session.imager_properties.auto_exposure_enabled():
                 self.log(
                     "WARNING: auto-exposure is enabled. This may result in an unevently exposed panorama"
@@ -179,6 +181,21 @@ class ScanRunner:
                 "exception": e
             })
             raise
+
+    def check_capture_resolution(self):
+        """
+        Captures must be at the user's resolution, not a temporary setup one
+        (ex: autofocus that didn't switch back)
+        """
+        get = getattr(self.session, "resolution_selector", None)
+        selector = get() if get else None
+        if selector is None or not getattr(selector, "temporary", False):
+            return
+        w, h = selector.selected_wh()
+        uw, uh = selector.user_wh()
+        raise RuntimeError(
+            "camera is temporarily at %ux%u, not the selected %ux%u" %
+            (w, h, uw, uh))
 
     def join(self, timeout=None):
         thread = self.thread

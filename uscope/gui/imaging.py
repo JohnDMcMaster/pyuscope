@@ -428,7 +428,12 @@ class CameraResolutionWidget(AWidget):
         except Exception as e:
             info = None
             self.ac.log(f"WARNING: calibrated resolution unknown: {e}")
-        raw_wh = tuple(self.ac.usc.imager.raw_wh())
+        selector = self.ac.resolution_selector()
+        # Captures go back to the user's selection after a temporary switch
+        if selector is not None and getattr(selector, "temporary", False):
+            raw_wh = tuple(selector.user_wh())
+        else:
+            raw_wh = tuple(self.ac.usc.imager.raw_wh())
         style = ("QLabel { background-color: %s; color: white; "
                  "font-weight: bold; padding: 2px 6px; }")
         if info is None:
@@ -464,12 +469,15 @@ class CameraResolutionWidget(AWidget):
     def refresh(self):
         selector = self.ac.resolution_selector()
         usc_imager = self.ac.usc.imager
+        temporary = None
         self.resolution_cb.blockSignals(True)
         try:
             self.resolution_cb.clear()
             if selector is not None and selector.can_select():
                 self.selectable = True
-                active = selector.selected_wh()
+                active = selector.user_wh()
+                if selector.temporary:
+                    temporary = selector.selected_wh()
                 for r in selector.resolutions:
                     wh = (r["width"], r["height"])
                     self.resolution_cb.addItem(selector.label(r), wh)
@@ -493,7 +501,9 @@ class CameraResolutionWidget(AWidget):
 
         crop_w, crop_h = usc_imager.cropped_wh()
         final_w, final_h = usc_imager.final_wh()
-        if (crop_w, crop_h) == (final_w, final_h):
+        if temporary:
+            self.size_l.setText("Temporarily %u x %u (setup)" % temporary)
+        elif (crop_w, crop_h) == (final_w, final_h):
             self.size_l.setText("Image %u x %u" % (final_w, final_h))
         else:
             self.size_l.setText("Cropped %u x %u, final %u x %u" %

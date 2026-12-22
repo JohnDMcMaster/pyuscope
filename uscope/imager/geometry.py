@@ -43,7 +43,8 @@ class SessionGeometry:
         """
         wh: (w, h) or None for the default (microscope.j5 or camera max)
         Applied immediately
-        persist: False for a temporary change (ex: calibrating every resolution)
+        persist: False for a temporary change (ex: calibrating every resolution,
+            autofocus): the user's selection (captures, saved setting) stays
         allow_busy: activities that may be running (see geometry_busy()), ex:
             ("autofocus", ) for autofocus switching its own resolution
         """
@@ -56,7 +57,8 @@ class SessionGeometry:
         selector.set_override(
             wh,
             apply=lambda r: self.reconfigure_geometry(resolution=r,
-                                                      allow_busy=allow_busy))
+                                                      allow_busy=allow_busy),
+            temporary=not persist)
         if persist:
             self.camera_resolution_saved()
 

@@ -311,6 +311,53 @@ class TestSelector(unittest.TestCase):
         sel.cache_sn_save(cachej_sn)
         self.assertNotIn("resolution", cachej_sn["imager"])
 
+    def test_temporary(self):
+        # Ex: autofocus at a lower resolution: the user's selection stays
+        sel = self.selector({})
+        sel.set_override((5440, 3648))
+        seen = []
+
+        def apply(r):
+            # Listeners (ex: GUI) read the state back during apply
+            seen.append((sel.selected_wh(), sel.user_wh(), sel.temporary))
+
+        sel.set_override((1824, 1216), apply=apply, temporary=True)
+        self.assertEqual(seen, [((1824, 1216), (5440, 3648), True)])
+        self.assertEqual(sel.override, (5440, 3648))
+        self.assertEqual(sel.selected_wh(), (1824, 1216))
+        self.assertEqual(sel.user_wh(), (5440, 3648))
+        cachej_sn = {}
+        sel.cache_sn_save(cachej_sn)
+        self.assertEqual(cachej_sn["imager"]["resolution"]["width"], 5440)
+        # Restored
+        sel.set_override(sel.override, apply=apply, temporary=True)
+        self.assertEqual(seen[-1], ((5440, 3648), (5440, 3648), False))
+        self.assertFalse(sel.temporary)
+        self.assertEqual(sel.override, (5440, 3648))
+
+    def test_temporary_default(self):
+        # No user selection: the default is what captures use
+        sel = self.selector({})
+        sel.set_override((2736, 1824), temporary=True)
+        self.assertTrue(sel.temporary)
+        self.assertIsNone(sel.override)
+        self.assertEqual(sel.user_wh(), (5440, 3648))
+        # A user selection while temporary ends it
+        sel.set_override((2736, 1824))
+        self.assertFalse(sel.temporary)
+        self.assertEqual(sel.override, (2736, 1824))
+
+    def test_temporary_apply_fails(self):
+        sel = self.selector({})
+
+        def apply(r):
+            raise RuntimeError("camera didn't come back")
+
+        with self.assertRaises(RuntimeError):
+            sel.set_override((1824, 1216), apply=apply, temporary=True)
+        self.assertEqual(sel.active, R0)
+        self.assertFalse(sel.temporary)
+
     def test_no_camera(self):
         j = {"width": 5440, "height": 3648, "source_properties": {"esize": 0}}
         sel = self.selector(j, probe_info=None)

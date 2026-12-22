@@ -305,6 +305,8 @@ class ResolutionSelector:
         self.how = None
         # User selection (wh)
         self.override = None
+        # active differs from the user's selection for now (ex: autofocus)
+        self.temporary = False
         # microscope.j5 values (imager j is updated with the selection)
         self.config_wh = None
         self.config_esize = None
@@ -375,29 +377,56 @@ class ResolutionSelector:
     def apply(self, imagerj, r):
         apply_to_imagerj(imagerj, r, max_r=self.camera_max)
 
-    def set_override(self, wh, apply=None):
+    def resolve(self, wh):
+        """(resolution, how) for an override wh (None: the default)"""
+        if wh is None:
+            return select(self.resolutions,
+                          config_wh=self.config_wh,
+                          config_esize=self.config_esize)
+        r = find_wh(self.resolutions, wh)
+        if not r:
+            raise ValueError("Resolution %ux%u not supported by camera" %
+                             tuple(wh))
+        return r, "user"
+
+    def user_wh(self):
+        """
+        Resolution the user selected (w, h): what captures use, even while
+        temporarily running at another one
+        """
+        if not self.temporary:
+            return self.selected_wh()
+        r, _how = self.resolve(self.override)
+        return r["width"], r["height"]
+
+    def set_override(self, wh, apply=None, temporary=False):
         """
         wh: (w, h) or None to restore the default (microscope.j5 or camera max)
         apply(r): switch the running camera to resolution r
             (ex: GstImagerPipeline.reconfigure_geometry). Raises on failure
+        temporary: switch the camera but keep the user's selection
+            (ex: lower resolution for autofocus)
         Persisted by cache_sn_save()
         """
-        if wh is None:
-            r, how = select(self.resolutions,
-                            config_wh=self.config_wh,
-                            config_esize=self.config_esize)
-        else:
-            r = find_wh(self.resolutions, wh)
-            if not r:
-                raise ValueError("Resolution %ux%u not supported by camera" %
-                                 tuple(wh))
+        r, how = self.resolve(wh)
+        if wh is not None:
             wh = (int(wh[0]), int(wh[1]))
-            how = "user"
-        if apply is not None and r != self.active:
-            apply(r)
+        prev = (self.active, self.how, self.temporary)
+        # apply() notifies listeners (ex: the GUI) that read the state back
         self.active = r
         self.how = how
-        self.override = wh
+        if temporary:
+            self.temporary = r != self.resolve(self.override)[0]
+        else:
+            self.temporary = False
+        if apply is not None and r != prev[0]:
+            try:
+                apply(r)
+            except BaseException:
+                self.active, self.how, self.temporary = prev
+                raise
+        if not temporary:
+            self.override = wh
 
     def cache_sn_save(self, cachej_sn):
         # Camera wasn't queried: keep whatever was saved before

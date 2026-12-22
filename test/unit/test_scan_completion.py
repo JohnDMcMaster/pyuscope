@@ -218,6 +218,20 @@ class ScanRunnerTestCase(unittest.TestCase):
         self.wait_queue()
         self.assertEqual(self.calls[-1], ("c", "ok", False))
 
+    def test_temporary_resolution_refused(self):
+        # Ex: autofocus didn't put the camera back: don't capture at its mode
+        selector = types.SimpleNamespace(temporary=True,
+                                         selected_wh=lambda: (1920, 1080),
+                                         user_wh=lambda: (3840, 2160))
+        self.session.resolution_selector = lambda: selector
+        with self.assertRaisesRegex(RuntimeError, "3840x2160"):
+            self.runner.run([self.hconfig("a")])
+        self.assertEqual(self.calls, [("a", "init_failure", False)])
+        selector.temporary = False
+        self.runner.run([self.hconfig("b")])
+        self.wait_queue()
+        self.assertEqual(self.calls[-1], ("b", "ok", False))
+
     def test_scan_log_unwritable(self):
         with mock.patch.object(scan_runner_mod,
                                "open",
