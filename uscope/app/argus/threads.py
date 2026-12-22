@@ -46,10 +46,12 @@ class StitcherThread(CommandThreadBase, ArgusThread):
     # stitcherDone = pyqtSignal()
     log_msg = pyqtSignal(str)
 
-    def __init__(self, ac, parent=None):
+    def __init__(self, ac, parent=None, local_stitch_queue=None):
         ArgusThread.__init__(self, parent)
         super().__init__(ac)
 
+        # Run by ac.local_stitch_thread so later scans don't wait for them
+        self.local_stitch_queue = local_stitch_queue
         self.command_map = {
             "cloud_stitch": self._cloud_stitch,
             "imagep": self._imagep,
@@ -150,7 +152,10 @@ class StitcherThread(CommandThreadBase, ArgusThread):
         # Plausible stitching configured?
         cs_info = j.get("cs_info")
         # Make snapshots quieter since there will be a lot of them
-        ipp = j.get("ipp", {})
+        ipp = dict(j.get("ipp", {}))
+        # The custom CLI may use (or move) the stitched scan: stitch before it
+        if self.local_stitch_queue and not simple_cli:
+            ipp["local_stitch_queue"] = self.local_stitch_queue
         snapshot = ipp.get("snapshot", False)
         quiet = ipp.get("quiet", snapshot)
 

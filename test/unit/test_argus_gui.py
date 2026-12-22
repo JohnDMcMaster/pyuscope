@@ -151,6 +151,31 @@ class TestArgusGui(unittest.TestCase):
             stitch_gb.setChecked(was_checked)
         self.assertEqual(calls, [("/tmp/scan", {"fiji_stitch": True})])
 
+    def test_local_stitch_status(self):
+        ac = self.mw.ac
+        self.assertTrue(ac.local_stitch_thread.is_alive())
+        self.assertEqual(ac.stitcher_thread.local_stitch_queue,
+                         os.path.join(_TMP, "local_stitch"))
+        label = self.mw.panoramaTab.scan_widget.local_stitch_l
+        self.assertTrue(label.isHidden())
+        ac.localStitchChanged.emit("Stitching a (Fiji), 0 min")
+        self.assertFalse(label.isHidden())
+        self.assertIn("a (Fiji)", label.text())
+        ac.localStitchChanged.emit("")
+        self.assertTrue(label.isHidden())
+
+    def test_stitch_add_outstanding(self):
+        from unittest.mock import patch
+        ac = self.mw.ac
+        with patch.object(ac.stitcher_thread, "imagep_add") as add:
+            with patch.object(ac.local_stitch_thread,
+                              "outstanding",
+                              return_value=True):
+                ac.stitch_add(_TMP, {"cloud_stitch": False})
+            add.assert_not_called()
+            ac.stitch_add(_TMP, {"cloud_stitch": False})
+            add.assert_called_once()
+
     def test_xystitch_option(self):
         scan_widget = self.mw.panoramaTab.scan_widget
         self.assertIsNone(scan_widget.ippj()["xystitch"])

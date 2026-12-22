@@ -1206,7 +1206,18 @@ class PanoramaScanWidget(AWidget):
         self.eta_l.setToolTip("From the average time per image so far")
         progress_layout.addWidget(self.eta_l)
         layout.addLayout(progress_layout)
+        self.local_stitch_l = QLabel("")
+        self.local_stitch_l.setWordWrap(True)
+        self.local_stitch_l.setToolTip(
+            "Local stitches (Fiji, xystitch) run in the background")
+        self.local_stitch_l.hide()
+        self.ac.localStitchChanged.connect(self.local_stitch_changed)
+        layout.addWidget(self.local_stitch_l)
         self.setLayout(layout)
+
+    def local_stitch_changed(self, text):
+        self.local_stitch_l.setText(text)
+        self.local_stitch_l.setVisible(bool(text))
 
     def options_gb(self):
         layout = QVBoxLayout()

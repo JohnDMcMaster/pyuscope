@@ -18,6 +18,7 @@ from uscope.motion.grbl import LimitSwitchActive, Estop
 from uscope.imager.camera_check import CameraNotFound
 from uscope.imager.geometry import SessionGeometry
 from uscope.subsystem import Subsystem
+from uscope import local_stitch
 from uscope import util
 
 from PyQt5.QtGui import *
@@ -270,6 +271,8 @@ class ArgusCommon(QObject, SessionGeometry):
     setCropEnabled = pyqtSignal(bool, object)
     # (wh, persist, (result list, threading.Event, allow_busy)), see set_camera_resolution()
     setCameraResolution = pyqtSignal(object, bool, object)
+    # Running / queued local stitches in one line, "" when idle
+    localStitchChanged = pyqtSignal(str)
     # list of scan hconfigs, see ScriptingPlugin.run_planner_hconfig()
     runPlannerHConfigs = pyqtSignal(object, object)
     # dict, see ScriptingPlugin.planner_set_xy3p_corners()
@@ -310,6 +313,8 @@ class ArgusCommon(QObject, SessionGeometry):
         self.scan_runner = None
         # Scan post-processing and composite snapshots
         self.stitcher_thread = None
+        # Local (Fiji, xystitch) stitches of processed scans
+        self.local_stitch_thread = None
         # Returns CSInfo for CloudStitch, set by the CloudStitch tab
         self.cs_info_getter = None
 
@@ -497,7 +502,15 @@ class ArgusCommon(QObject, SessionGeometry):
 
         self.task_thread.start()
         self.imager_control_thread.start()
-        self.stitcher_thread = StitcherThread(ac=self, parent=self)
+        self.local_stitch_thread = local_stitch.LocalStitchThread(
+            local_stitch.default_queue_dir(),
+            log=self.emit_log,
+            status_changed=self.localStitchChanged.emit)
+        self.local_stitch_thread.start()
+        self.stitcher_thread = StitcherThread(
+            ac=self,
+            parent=self,
+            local_stitch_queue=self.local_stitch_thread.queue_dir)
         self.stitcher_thread.log_msg.connect(self.log)
         self.stitcher_thread.start()
 
@@ -562,6 +575,13 @@ class ArgusCommon(QObject, SessionGeometry):
         self.log(f"Stitch: requested {directory}")
         if not os.path.exists(directory):
             self.log(f"Aborting stitch: directory does not exist: {directory}")
+            return
+        # Processing may move or remove the images being stitched
+        if self.local_stitch_thread and self.local_stitch_thread.outstanding(
+                directory):
+            self.log(
+                "Aborting stitch: a local stitch of it is running or queued, try again when it is done"
+            )
             return
         # Offload uploads etc to thread since they might take a while
         cs_info = None
@@ -657,6 +677,10 @@ class ArgusCommon(QObject, SessionGeometry):
             self.imager_control_thread.shutdown_request(phase)
         if self.stitcher_thread and phase == ShutdownPhase.FINAL:
             self.stitcher_thread.shutdown_request(phase=phase)
+        if self.local_stitch_thread and phase == ShutdownPhase.FINAL:
+            self.local_stitch_thread.shutdown_request(phase)
+            for line in self.local_stitch_thread.shutdown_summary():
+                self.log(line)
 
     def shutdown_join(self):
         if self.motion_thread:
@@ -677,6 +701,8 @@ class ArgusCommon(QObject, SessionGeometry):
             self.imager_control_thread.shutdown_join()
         if self.stitcher_thread:
             self.stitcher_thread.shutdown_join()
+        if self.local_stitch_thread:
+            self.local_stitch_thread.shutdown_join()
 
     def check_thread_safety(self):
         if self.check_threads:
