@@ -57,6 +57,8 @@ class GrblAlarm(GrblException, MotionAlarm):
 
 
 ESTOP_MSG = "Emergency stop is activated. Check estop button and/or power supply and then re-home"
+# Multi line responses ($$, $#): the default serial timeout leaves little margin
+LONG_TIMEOUT = 1.0
 LIMIT_SWITCH_MSG = "Limit switch tripped. Manually move away from limit switches and then re-home"
 # Moves without a requested velocity (mm / min, machine units)
 GRBL_DEFAULT_FEED = 1000
@@ -861,7 +863,10 @@ class GRBLSer:
         $131=200.000
         $132=200.000
         """
-        return self.txrxs("$$", trim_data=False)
+        # ~1.1 KB: 0.11 s at 115200 baud alone
+        return self.txrxs("$$",
+                          trim_data=False,
+                          timeout=max(self.ser_timeout, LONG_TIMEOUT))
 
     def hash(self):
         """
@@ -878,7 +883,7 @@ class GRBLSer:
         [PRB:0.000,0.000,0.000:0]
         ok
         """
-        return self.txrxs("$#")
+        return self.txrxs("$#", timeout=max(self.ser_timeout, LONG_TIMEOUT))
 
     def question(self):
         """
