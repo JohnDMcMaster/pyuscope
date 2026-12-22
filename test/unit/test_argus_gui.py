@@ -402,6 +402,72 @@ class TestArgusGui(unittest.TestCase):
                          ["hdr", "stabilization", "stacker"])
         self.assertIsNone(ac.capture_modifier_pconfig("hdr"))
 
+    def test_snapshot_pipeline(self):
+        from unittest.mock import patch
+        from PyQt5.QtCore import QEvent, QPoint, Qt
+        from PyQt5.QtGui import QMouseEvent
+        from PyQt5.QtTest import QTest
+        mw = self.mw
+        self.assertIn(mw.snapshotPipeline, mw.videoMenu.actions())
+        widget = mw.snapshot_widget
+        bar = widget.add_scalebar_cb
+        original = bar.isChecked()
+        self.addCleanup(bar.setChecked, original)
+        bar.setChecked(False)
+        with patch.object(widget, "snapshot_fn", side_effect=AssertionError), \
+                patch.object(mw.ac.imager, "get_by_mode",
+                             side_effect=AssertionError):
+            mw.snapshotPipeline.trigger()
+            d = mw.snapshotPipelineWindow
+            self.addCleanup(d.close)
+            app.processEvents()
+            self.assertTrue(d.isVisible())
+            self.assertFalse(d.isModal())
+            self.assertIsNotNone(d.plan, d.heading.text())
+            self.assertNotIn("request:annotate-scalebar", d.strip.buttons)
+            before = d.output.text()
+            bar.setChecked(True)
+            mw._poll_misc()
+            self.assertNotEqual(d.output.text(), before)
+            d.inactive.setChecked(True)
+            d.resize(480, d.height())
+            app.processEvents()
+            b = d.strip.buttons["crop"]
+            b.click()
+            self.assertEqual(d.selected, "crop")
+            QTest.keyClick(b, Qt.Key_End)
+            self.assertEqual(d.selected, "save")
+            scroll = d.strip.horizontalScrollBar()
+            self.assertGreater(scroll.value(), 0)
+            # Dragging a stage pans without selecting it.
+            last = d.strip.buttons["save"]
+            x = scroll.value()
+            start = last.rect().center()
+            end = start + QPoint(30, 0)
+            QTest.mousePress(last, Qt.LeftButton, pos=start)
+            app.sendEvent(last, QMouseEvent(QEvent.MouseMove, end,
+                                            last.mapToGlobal(end),
+                                            Qt.NoButton, Qt.LeftButton,
+                                            Qt.NoModifier))
+            QTest.mouseRelease(last, Qt.LeftButton, pos=end)
+            self.assertLess(scroll.value(), x)
+            mw._poll_misc()
+            self.assertIs(b, d.strip.buttons["crop"])
+            d.close()
+            with patch.object(d, "refresh") as refresh:
+                mw._poll_misc()
+                refresh.assert_not_called()
+            mw.snapshotPipeline.trigger()
+            self.assertIs(mw.snapshotPipelineWindow, d)
+            self.assertTrue(d.isVisible())
+            with patch.object(widget, "snapshot_options", side_effect=ValueError("bad settings")):
+                mw._poll_misc()
+                self.assertIsNone(d.plan)
+                self.assertTrue(d.strip.isHidden())
+            mw._poll_misc()
+            self.assertIsNotNone(d.plan)
+            self.assertTrue(d.strip.isVisible())
+
     def test_busy_sources(self):
         ac = self.mw.ac
         self.assertTrue(ac.is_idle())
@@ -998,7 +1064,10 @@ class TestArgusGui(unittest.TestCase):
         self.assertFalse(status["taking_snapshot"])
 
     def test_take_snapshot(self):
+        from PIL import Image
+        from uscope.gui.snapshot_plan import build_plan, dimensions
         ac = self.mw.ac
+        expected = build_plan(ac)
         captured = []
         ac.snapshotCaptured.connect(captured.append)
         try:
@@ -1015,6 +1084,8 @@ class TestArgusGui(unittest.TestCase):
         self.assertEqual(len(captured), 1)
         fn = captured[0]["captured_image"].meta["save_filename"]
         self.assertTrue(os.path.exists(fn), fn)
+        with Image.open(fn) as im:
+            self.assertIn(dimensions(im.size), expected.output)
 
     def test_planner_role(self):
         ac = self.mw.ac

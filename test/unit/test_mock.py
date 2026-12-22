@@ -756,6 +756,26 @@ class DirCSIPTestCase(TestCommon):
             # Scalebar band added => taller than the 48 px source
             self.assertGreater(im.height, 48)
 
+    def test_composite_keeps_temporary_directory(self):
+        microscope = self.make_microscope("mock-grbl")
+        ip = self.make_csip(microscope)
+        d = os.path.join(self.out_dir, "composite")
+        os.mkdir(d)
+        for i in range(3):
+            Image.new("RGB", (64, 48), "gray").save(
+                os.path.join(d, "is%02u.jpg" % i))
+        with mock.patch.dict(uconfig.bc.j, qr_regex=".*"), \
+             mock.patch.object(ipstreams, "find_qr_code_match",
+                               return_value="ABC123") as decode:
+            self.run_dir(ip, d, {
+                "snapshot": True,
+                "cloud_stitch": False,
+                "write_html_viewer": False,
+                "keep_intermediates": False,
+            })
+        decode.assert_not_called()
+        self.assertTrue(os.path.isfile(os.path.join(d, "image.jpg")))
+
     def test_qr_renames_scan_dir(self):
         """
         With a processing stage the QR rename must apply to the scan

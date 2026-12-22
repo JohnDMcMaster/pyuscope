@@ -419,13 +419,8 @@ class USCImager:
             pass
         return scope
 
-    def illumination_tables(self):
-        """
-        Dark + gain + mask, or None. Store first, then legacy TIFF.
-        Flat field and dark frame calibrations can each be turned off. The
-        flat field tables include the dark frame they were applied with
-        """
-        from uscope.cal.analysis.illumination import IlluminationTables
+    def illumination_source(self):
+        """Resolve (file, calibration key, omit dark) without loading pixels."""
         from uscope.cal.store import _cal_store
         store = _cal_store(self.microscope)
         if store:
@@ -433,16 +428,27 @@ class USCImager:
             for entry in (ff, dark):
                 path = store.illumination_abspath(entry)
                 if path and os.path.exists(path):
-                    tables = IlluminationTables.get(path)
-                    if dark_off:
-                        tables = tables.without_dark()
-                    return tables
+                    return path, entry.key, dark_off
             if ff_off:
                 return None
         fn = self.ff_cal_fn()
         if os.path.exists(fn):
-            return IlluminationTables.get(fn)
+            return fn, "Legacy TIFF", False
         return None
+
+    def illumination_tables(self):
+        """
+        Dark + gain + mask, or None. Store first, then legacy TIFF.
+        Flat field and dark frame calibrations can each be turned off. The
+        flat field tables include the dark frame they were applied with
+        """
+        from uscope.cal.analysis.illumination import IlluminationTables
+        source = self.illumination_source()
+        if source is None:
+            return None
+        path, _key, dark_off = source
+        tables = IlluminationTables.get(path)
+        return tables.without_dark() if dark_off else tables
 
     def response_entry(self):
         """Active imager.response calibration entry or None"""

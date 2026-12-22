@@ -1678,6 +1678,13 @@ class ImagingTaskWidget(AWidget):
         layoutW.addWidget(gb)
         self.setLayout(layoutW)
 
+    def snapshot_options(self, save_filename):
+        return snapshot_processing_options(
+            self.ac.usc,
+            save_filename=save_filename,
+            add_scalebar=self.imaging_config.get("add_scalebar", False),
+            qr_regex=config.bc.qr_regex())
+
     def take_snapshot(self):
         # joystick can stack up events
         if not self.snapshot_pb.isEnabled():
@@ -1692,11 +1699,7 @@ class ImagingTaskWidget(AWidget):
         self.snapshot_pb.setEnabled(False)
         self.taking_snapshot = True
 
-        options = snapshot_processing_options(
-            self.ac.usc,
-            save_filename=self.snapshot_fn(),
-            add_scalebar=self.imaging_config.get("add_scalebar", False),
-            qr_regex=config.bc.qr_regex())
+        options = self.snapshot_options(self.snapshot_fn())
 
         def offload(ac):
             try:
