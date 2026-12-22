@@ -408,6 +408,32 @@ class TestArgusGui(unittest.TestCase):
             panorama.planner_widget_tabs.setCurrentWidget(
                 panorama.planner_widget_xy3p)
 
+    def test_scan_eta(self):
+        """ETA label right of the scan progress bar"""
+        from uscope.gui import imaging as imaging_mod
+        now = time.mktime((2026, 12, 21, 13, 0, 0, 0, 0, -1))
+        self.assertEqual(imaging_mod.format_eta(5025.4, now=now),
+                         "ETA 14:23 (1:23:45 left)")
+        self.assertEqual(imaging_mod.format_eta(None), "ETA: estimating")
+        scan_widget = self.mw.panoramaTab.scan_widget
+        ac = self.mw.ac
+        progress = {"remaining_time": 90.0}
+        orig = ac.scan_runner.progress_ts
+        ac.scan_runner.progress_ts = lambda: progress
+        try:
+            scan_widget.scan_progress({
+                "type": "begin",
+                "images_to_capture": 10
+            })
+            self.assertEqual(scan_widget.eta_l.text(), "ETA: estimating")
+            scan_widget.scan_progress({"type": "image", "images_captured": 1})
+            self.assertIn("(0:01:30 left)", scan_widget.eta_l.text())
+            scan_widget.scan_running_changed(False)
+            self.assertEqual(scan_widget.eta_l.text(), "")
+        finally:
+            ac.scan_runner.progress_ts = orig
+            scan_widget.progress_bar.setValue(0)
+
     def test_cache_roundtrip(self):
         """Snapshot and scan widgets share cachej["imaging"]"""
         imaging = self.mw.snapshot_widget

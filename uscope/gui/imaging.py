@@ -21,6 +21,20 @@ import os.path
 from uscope.util import format_when
 from uscope.imager.imager_util import hdr_exposure_sequence, format_exposure_csv
 import threading
+import time
+
+
+def format_eta(remaining, now=None):
+    """'ETA 14:05 (1:23:45 left)' from seconds remaining (None: unknown)"""
+    if remaining is None:
+        return "ETA: estimating"
+    if now is None:
+        now = time.time()
+    remaining = int(round(remaining))
+    left = "%u:%02u:%02u" % (remaining // 3600, remaining // 60 % 60,
+                             remaining % 60)
+    return "ETA %s (%s left)" % (time.strftime(
+        "%H:%M", time.localtime(now + remaining)), left)
 
 
 """
@@ -1186,7 +1200,12 @@ class PanoramaScanWidget(AWidget):
         layout.addLayout(name_layout)
         layout.addWidget(self.options_gb())
         layout.addWidget(self.go_pause_pb)
-        layout.addWidget(self.progress_bar)
+        progress_layout = QHBoxLayout()
+        progress_layout.addWidget(self.progress_bar, 1)
+        self.eta_l = QLabel("")
+        self.eta_l.setToolTip("From the average time per image so far")
+        progress_layout.addWidget(self.eta_l)
+        layout.addLayout(progress_layout)
         self.setLayout(layout)
 
     def options_gb(self):
@@ -1314,11 +1333,16 @@ class PanoramaScanWidget(AWidget):
             self.progress_bar.setMinimum(0)
             self.progress_bar.setMaximum(state["images_to_capture"])
             self.progress_bar.setValue(0)
+            self.eta_l.setText("ETA: estimating")
         elif state["type"] == "image":
             self.progress_bar.setValue(state["images_captured"])
+            progress = self.ac.scan_runner.progress_ts() or {}
+            self.eta_l.setText(format_eta(progress.get("remaining_time")))
 
     def scan_running_changed(self, running):
         self.go_pause_pb.setText("Pause" if running else "Scan")
+        if not running:
+            self.eta_l.setText("")
 
     def afgo(self, planner_widget):
         # Corner autofocus is part of the scan: reserve until the scan starts
