@@ -323,6 +323,15 @@ class TestStitchDir(unittest.TestCase):
                                     run=self.fake_run())
         self.assertEqual(len(self.calls), 1)
 
+        # Interrupted while writing stitched.tif: not done
+        os.remove(os.path.join(out_dir, "fiji_stitch.json"))
+        fiji_stitch.stitch_scan_dir(self.scan,
+                                    fiji=self.exe,
+                                    lazy=True,
+                                    log=lambda s: None,
+                                    run=self.fake_run())
+        self.assertEqual(len(self.calls), 2)
+
     def test_no_output_is_failure(self):
         with self.assertRaises(Exception):
             fiji_stitch.stitch_scan_dir(self.scan,

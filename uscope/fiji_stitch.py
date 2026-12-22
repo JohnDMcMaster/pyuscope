@@ -360,7 +360,9 @@ def stitch_dir(image_dir,
     if out_dir is None:
         out_dir = os.path.join(image_dir, OUT_DIR)
     output_fn = os.path.join(out_dir, OUT_IMAGE)
-    if lazy and os.path.exists(output_fn):
+    # Written last: without it stitched.tif may be incomplete (interrupted)
+    done_fn = os.path.join(out_dir, "fiji_stitch.json")
+    if lazy and os.path.exists(output_fn) and os.path.exists(done_fn):
         log(f"Fiji stitch: lazy skip, already have {output_fn}")
         return output_fn
 
@@ -393,8 +395,9 @@ def stitch_dir(image_dir,
         return output_fn
 
     # Don't confuse a stale result with a new one
-    if os.path.exists(output_fn):
-        os.remove(output_fn)
+    for fn in (done_fn, output_fn):
+        if os.path.exists(fn):
+            os.remove(fn)
     time_start = utcnow().isoformat()
     rc = run(args,
              log=log,
@@ -405,7 +408,7 @@ def stitch_dir(image_dir,
         raise Exception(
             f"Fiji stitch failed (exit code {rc}). See {out_dir}/fiji.log")
     writej(
-        os.path.join(out_dir, "fiji_stitch.json"), {
+        done_fn, {
             "type": "fiji_stitch",
             "time_start": time_start,
             "time_end": utcnow().isoformat(),
