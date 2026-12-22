@@ -20,9 +20,7 @@ from uscope import xystitch
 from uscope.threads import ShutdownPhase, SimpleThread
 from uscope.util import utcnow
 import contextlib
-import datetime
 import os
-import shutil
 import subprocess
 import sys
 import threading
@@ -30,9 +28,6 @@ import time
 import traceback
 
 QUEUE_DIR = "stitch"
-# Until 2026-12, next to QUEUE_DIR. Finished jobs were kept in its done/
-OLD_QUEUE_DIR = "local_stitch"
-OLD_KINDS = {"fiji": "fiji", "xystitch": "xystitch-local"}
 # Below scan processing (10), which is below capture and the GUI (0)
 NICE = 15
 RERUN_CLI = "utils/stitch.py queue --run"
@@ -176,61 +171,6 @@ def run_queued(fn, log=print):
         return ret
 
 
-def migrate_queue(queue_dir, log=print):
-    """
-    Take over the queue and results of OLD_QUEUE_DIR, then remove it
-    Returns False if it has to wait: a stitch started from there is running
-    """
-    old_dir = os.path.join(os.path.dirname(os.path.abspath(queue_dir)),
-                           OLD_QUEUE_DIR)
-    if not os.path.isdir(old_dir):
-        return True
-    try:
-        import fcntl
-    except ImportError:
-        fcntl = None
-    with open(os.path.join(old_dir, "lock"), "w") as f:
-        if fcntl:
-            try:
-                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return False
-        for directory in (os.path.join(old_dir, "done"), old_dir):
-            if not os.path.isdir(directory):
-                continue
-            for name in sorted(os.listdir(directory)):
-                old = xystitch.read_json(os.path.join(directory, name))
-                if not old or old.get("kind") not in OLD_KINDS:
-                    continue
-                if directory == old_dir:
-                    job = make_job(OLD_KINDS[old["kind"]],
-                                   old["scan_dir"],
-                                   image_dir=old["image_dir"],
-                                   name=old["name"],
-                                   lazy=old["lazy"])
-                    queue_add(queue_dir, job, os.path.join(queue_dir, name))
-                    log(f"Local stitch: {describe(job)} moved to {queue_dir}")
-                elif old.get("state") in ("done", "failed"):
-                    migrate_result(old)
-        shutil.rmtree(old_dir)
-    return True
-
-
-def migrate_result(old):
-
-    def isoformat(t):
-        return datetime.datetime.fromtimestamp(
-            t, datetime.timezone.utc).isoformat()
-
-    stitch.record(old["scan_dir"],
-                  OLD_KINDS[old["kind"]],
-                  old["state"],
-                  started=isoformat(old["started"]),
-                  ended=isoformat(old["started"] + old["elapsed"]),
-                  output=old.get("output"),
-                  error=old.get("error"))
-
-
 def last_line(fn):
     try:
         with open(fn, "rb") as f:
@@ -323,9 +263,6 @@ class LocalStitchThread(SimpleThread):
         while not self.stopping:
             jobs = []
             try:
-                if first and not migrate_queue(self.queue_dir, log=self.log):
-                    time.sleep(self.POLL)
-                    continue
                 jobs = self.poll_queue(resumed=first)
                 first = False
                 if jobs:

@@ -27,9 +27,8 @@ import socket
 
 # Relative to the scan directory
 STITCH_FN = "stitch.json"
-# Output of the background stitches (local_stitch.log: before stitch.json)
+# Output of the background stitches
 LOG_FN = "stitch.log"
-LOG_FNS = (LOG_FN, "local_stitch.log")
 """
 Engine states
 requested: marked for stitching, but not stitched (or no longer queued)
@@ -580,7 +579,7 @@ def active(scan_dir):
 
 def find_log(scan_dir, name):
     """Log to show for a stitch, None if there is none"""
-    fns = [os.path.join(scan_dir, fn) for fn in LOG_FNS]
+    fns = [os.path.join(scan_dir, LOG_FN)]
     fns.append(ENGINES[name].log_fn(scan_dir))
     if name not in read_record(scan_dir):
         # Stitched by hand: the engine's is more specific

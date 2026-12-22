@@ -129,10 +129,6 @@ def cmd_run(args):
 
 def cmd_queue(args):
     queue_dir = stitch_queue.default_queue_dir()
-    if not stitch_queue.migrate_queue(queue_dir):
-        print("A stitch started by an older Argus is still running")
-        if args.run:
-            return stitch_queue.EXIT_FAILED
     jobs = stitch_queue.queue_jobs(queue_dir)
     if not jobs:
         print("Nothing queued")

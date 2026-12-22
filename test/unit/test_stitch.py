@@ -625,62 +625,6 @@ class TestEngines(LocalStitchTestCase):
         self.assertIn("is gone", stitch.check(d, ["fiji"])[1][0][1])
 
 
-class TestMigrate(LocalStitchTestCase):
-
-    def old_job(self, name, kind="xystitch", **kwargs):
-        d = self.make_scan(name)
-        return dict(
-            {
-                "type": "local_stitch",
-                "kind": kind,
-                "image_dir": d,
-                "scan_dir": d,
-                "name": name,
-                "lazy": True,
-                "queued": "2026-12-21T06:00:00",
-            }, **kwargs)
-
-    def test_migrate(self):
-        old_dir = os.path.join(self.tmp, "local_stitch")
-        self.write(old_dir, "2.json", self.old_job("a"))
-        self.write(old_dir, "3.json", self.old_job("b"))
-        self.write(
-            old_dir, "done", "1.json",
-            self.old_job("c",
-                         kind="fiji",
-                         state="failed",
-                         started=1000.0,
-                         elapsed=5.0,
-                         output=None,
-                         error="boom"))
-        self.write(
-            old_dir, "done", "0.json",
-            self.old_job("d",
-                         state="removed",
-                         started=None,
-                         elapsed=None,
-                         output=None,
-                         error=None))
-        self.go("a", "b")
-
-        # One started from there is still running
-        with stitch_queue.queue_lock(old_dir):
-            self.assertFalse(stitch_queue.migrate_queue(self.queue_dir))
-            self.start()
-            time.sleep(0.2)
-            self.assertEqual(self.events(), [])
-        self.wait(lambda: self.events().count("end b") == 1, "b")
-        self.wait_empty()
-        self.assertEqual(self.events(),
-                         ["start a", "end a", "start b", "end b"])
-        self.assertFalse(os.path.exists(old_dir))
-        c = stitch.get_engine("fiji").status(os.path.join(self.tmp, "c"))
-        self.assertEqual((c["state"], c["started"], c["elapsed"], c["error"]),
-                         ("failed", 1000.0, 5.0, "boom"))
-        self.assertIsNone(self.state("d"))
-        self.assertTrue(stitch_queue.migrate_queue(self.queue_dir))
-
-
 class TestCli(LocalStitchTestCase):
 
     def main(self, *args):
