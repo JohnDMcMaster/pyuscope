@@ -27,7 +27,8 @@ examples/gui_plugins/probe_station for a complete external package
 Groups: main tabs with the same group= are sub-tabs of one top level tab
 labeled with the group name. GROUPS has the built in ones, any other name
 makes a new group where its first tab would be. A group is hidden while all
-of its tabs are
+of its tabs are. A grouped tab can have several pages, each with a label in
+the group's tab bar next to the other tabs: see ArgusTab.group_pages()
 
 Layouts: which main tabs exist and in what order (LAYOUTS, plus LAYOUTS
 dicts in plugin packages). A layout lists the tabs, not their groups: a group
@@ -80,7 +81,8 @@ _cache_save(j) / _cache_load(j) (argus.j5 GUI state), _cache_sn_save /
 _cache_sn_load (per microscope serial), _poll_misc() (200 ms),
 _update_pconfig(pconfig) (scan settings)
 ArgusTab hooks: create_menus(mw) (add to mw.fileMenu / videoMenu /
-motionMenu), set_expert_view(expert)
+motionMenu), set_expert_view(expert), group_pages() and the rest of the
+page interface (see Groups)
 This is a documented facade, not a sandbox
 """
 
@@ -228,7 +230,6 @@ BUILTIN_TABS = [
               required=True),
     GuiPlugin("Panorama",
               tab="uscope.gui.imaging:PanoramaTab",
-              title="Scan",
               group=GROUP_PANORAMA,
               order=GuiPlugin.ORDER_PANORAMA,
               required=True),

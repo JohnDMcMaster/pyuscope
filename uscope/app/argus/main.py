@@ -29,7 +29,7 @@ import threading
 
 from uscope.gui.common import ArgusCommon, error
 
-from uscope.gui.widgets import TopWidget
+from uscope.gui.widgets import TabGroup, TopWidget
 from uscope.gui.imaging import ImagingTaskWidget
 from uscope.gui.scripting import ScriptingTab
 from uscope.gui import plugins as gui_plugins
@@ -299,7 +299,7 @@ class MainWindow(AMainWindow):
                 top.append((group, self.group_widgets[group]))
             members[group].append((title, tab))
         for group, widget in self.group_widgets.items():
-            self.sync_tab_widget(widget, members.get(group, []))
+            widget.set_tabs(members.get(group, []))
             if group not in members:
                 widget.hide()
         self.sync_tab_widget(self.tab_widget, top)
@@ -319,7 +319,7 @@ class MainWindow(AMainWindow):
                 tab_widget.insertTab(index, widget, title)
 
     def tab_container(self, tab):
-        """QTabWidget a main tab goes in: its group's or the top level one"""
+        """Its TabGroup, else the top level QTabWidget"""
         return self.group_widgets.get(self.tab_groups.get(tab),
                                       self.tab_widget)
 
@@ -390,7 +390,7 @@ class MainWindow(AMainWindow):
         # Every tab and Advanced options page (uscope/gui/plugins.py)
         self.plugin_tabs = []
         self.expert_tabs = set()
-        # Grouped tab => group name, group name => QTabWidget
+        # Grouped tab => group name, group name => TabGroup
         self.tab_groups = {}
         self.group_widgets = {}
         layout = self.layout_arg
@@ -409,7 +409,7 @@ class MainWindow(AMainWindow):
                 if plugin.group:
                     self.tab_groups[tab] = plugin.group
                     if plugin.group not in self.group_widgets:
-                        self.group_widgets[plugin.group] = QTabWidget(self)
+                        self.group_widgets[plugin.group] = TabGroup(self)
 
         # Shell features (menus, ...) operating on built in tabs
         # None if the layout doesn't have them

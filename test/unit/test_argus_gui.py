@@ -20,7 +20,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 
-from PyQt5.QtWidgets import QApplication
+from PyQt5.QtWidgets import QApplication, QMessageBox, QSizePolicy
 
 from uscope.gui import video_sink
 
@@ -42,7 +42,8 @@ MAIN_TABS = [
     "Panorama",
     "Imager",
 ]
-PANORAMA_TABS = ["Scan", "Stitching"]
+PLANNER_TABS = ["XY3P", "XY2P", "Die"]
+PANORAMA_TABS = PLANNER_TABS + ["Stitching"]
 PANORAMA_EXPERT_TABS = ["Batch", "CloudStitch"]
 ADVANCED_TABS = ["GRBL", "Objective eval", "Scripting", "Calibrate"]
 
@@ -68,7 +69,7 @@ class TestArgusGui(unittest.TestCase):
 
     def test_tab_order(self):
         self.assertEqual(
-            list(self.mw.ac.tabs), MAIN_TABS[:4] + PANORAMA_TABS +
+            list(self.mw.ac.tabs), MAIN_TABS[:5] + ["Stitching"] +
             PANORAMA_EXPERT_TABS + ["Imager"] + ADVANCED_TABS)
 
     def test_expert_view(self):
@@ -94,6 +95,69 @@ class TestArgusGui(unittest.TestCase):
             self.assertIs(mw.tab_widget.currentWidget(),
                           mw.group_widgets["Panorama"])
             self.assertTrue(mw.get_tab("Stitching").isVisible())
+
+    def test_planner_pages(self):
+        """XY3P, XY2P, Die: one tab, a label each in the Panorama group"""
+        mw = self.mw
+        panorama = mw.panoramaTab
+        group = mw.group_widgets["Panorama"]
+        scan_widget = panorama.scan_widget
+
+        def label():
+            return group.tabText(group.bar.currentIndex())
+
+        try:
+            mw.show_tab("Panorama")
+            for index, (page, widget) in enumerate(
+                    panorama.planner_pages.items()):
+                group.bar.setCurrentIndex(index)
+                self.assertEqual(label(), page)
+                self.assertTrue(widget.isVisible())
+                self.assertTrue(scan_widget.scan_name_le.isVisible())
+                self.assertEqual(scan_widget.controls_w.isVisible(),
+                                 page != "Die")
+                self.assertEqual(panorama.die_mode(), page == "Die")
+            # Scan button above the fold: only as tall as the shown page
+            for widget in panorama.planner_pages.values():
+                self.assertEqual(
+                    widget.sizePolicy().verticalPolicy() ==
+                    QSizePolicy.Ignored, widget
+                    is not panorama.die_setup_widget)
+
+            corners = {
+                "ll": {"x": 1.0, "y": 2.0, "z": 0.0},
+                "ul": {"x": 1.0, "y": 3.0, "z": 0.0},
+                "lr": {"x": 2.0, "y": 2.0, "z": 0.0},
+            }
+            panorama.set_xy3p_corners(corners)
+            self.assertEqual(label(), "XY3P")
+            panorama.set_xy2p_corners({
+                "ll": {"x": 1.0, "y": 2.0},
+                "ur": {"x": 2.0, "y": 3.0}
+            })
+            self.assertEqual(label(), "XY2P")
+
+            # Doesn't take the user away from another tab
+            mw.show_tab("Stitching")
+            self.assertFalse(scan_widget.isVisible())
+            panorama.set_xy3p_corners(corners)
+            self.assertEqual(label(), "Stitching")
+            self.assertIs(panorama.active_planner_widget(),
+                          panorama.planner_widget_xy3p)
+            mw.show_tab("Panorama")
+            self.assertEqual(label(), "XY3P")
+
+            cachej = {}
+            panorama.show_group_page("Die")
+            panorama._cache_save(cachej)
+            panorama.show_group_page("XY3P")
+            panorama._cache_load(cachej)
+            self.assertEqual(label(), "Die")
+            for expert in (False, True):
+                self.set_expert(expert)
+                self.assertEqual(label(), "Die")
+        finally:
+            panorama.show_group_page("XY3P")
 
     def test_show_tab(self):
         mw = self.mw
@@ -196,6 +260,34 @@ class TestArgusGui(unittest.TestCase):
                 f.write("line 2\n")
             tab.refresh()
             self.assertIn("line 2", tab.log_te.toPlainText())
+            # Several at once, the ones it doesn't apply to are skipped
+            tab.table.selectAll()
+            self.assertFalse(buttons["Show log"].isEnabled())
+            with patch.object(ac.local_stitch_thread, "run_again",
+                              return_value=[(e, "busy")]) as again, \
+                 patch.object(QMessageBox, "question") as question, \
+                 patch.object(QMessageBox, "warning") as warning:
+                buttons["Run again"].click()
+                question.assert_not_called()
+                again.assert_called_once_with([c, e])
+                self.assertIn("e (Fiji): busy", warning.call_args[0][2])
+                again.reset_mock()
+                again.return_value = []
+                # Would replace a result
+                fn = local_stitch.output_path(c)
+                open(fn, "w").close()
+                question.return_value = QMessageBox.Cancel
+                buttons["Run again"].click()
+                self.assertIn(fn, question.call_args[0][2])
+                again.assert_not_called()
+                question.return_value = QMessageBox.Yes
+                buttons["Run again"].click()
+                again.assert_called_once()
+            jobs.return_value = [e, a, b, c]
+            tab.refresh()
+            self.assertEqual(len(tab.selected_jobs()), 4)
+            tab.table.selectRow(1)
+            self.assertFalse(buttons["Run again"].isEnabled())
         tab.refresh()
         self.assertEqual(tab.table.rowCount(), 0)
         ac.localStitchChanged.emit("")

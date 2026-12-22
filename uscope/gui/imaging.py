@@ -1858,7 +1858,8 @@ class PanoramaTab(ArgusTab):
                                               aname="scan",
                                               parent=self)
 
-        self.planner_widget_tabs = QTabWidget()
+        # Labels: in the group's tab bar, see group_pages()
+        self.planner_widget_tabs = QStackedWidget()
         self.planner_widget_xy2p = XYPlanner2PWidget(
             ac=self.ac,
             scan_widget=self.scan_widget,
@@ -1875,6 +1876,16 @@ class PanoramaTab(ArgusTab):
             scan_widget=self.scan_widget,
             aname="die_setup",
             parent=self)
+        # Make XY3P default since its more widely used
+        self.planner_pages = {
+            "XY3P": self.planner_widget_xy3p,
+            "XY2P": self.planner_widget_xy2p,
+            "Die": self.die_setup_widget,
+        }
+        for widget in self.planner_pages.values():
+            self.planner_widget_tabs.addWidget(widget)
+        self.planner_widget_tabs.currentChanged.connect(
+            lambda _index: self.groupPageChanged.emit(self.current_group_page()))
 
         self.go_current_pconfig_signal.connect(self.go_current_pconfig_slot)
         self.ac.scan.planner = self
@@ -1883,10 +1894,6 @@ class PanoramaTab(ArgusTab):
 
     def _initUI(self):
         layout = QVBoxLayout()
-        # Make this default since its more widely used
-        self.planner_widget_tabs.addTab(self.planner_widget_xy3p, "XY3P")
-        self.planner_widget_tabs.addTab(self.planner_widget_xy2p, "XY2P")
-        self.planner_widget_tabs.addTab(self.die_setup_widget, "Die")
         layout.addWidget(self.planner_widget_tabs)
         layout.addWidget(self.scan_widget)
         layout.addStretch()
@@ -1902,6 +1909,18 @@ class PanoramaTab(ArgusTab):
         top.setContentsMargins(0, 0, 0, 0)
         top.addWidget(scroll)
         self.setLayout(top)
+
+    def group_pages(self):
+        return list(self.planner_pages)
+
+    def current_group_page(self):
+        current = self.planner_widget_tabs.currentWidget()
+        for page, widget in self.planner_pages.items():
+            if widget is current:
+                return page
+
+    def show_group_page(self, page):
+        self.planner_widget_tabs.setCurrentWidget(self.planner_pages[page])
 
     def _post_ui_init(self):
         self.planner_widget_tabs.currentChanged.connect(
@@ -1964,7 +1983,7 @@ class PanoramaTab(ArgusTab):
     def planner_tab_changed(self, _index=None):
         # Die mode scans with the settings from the XY3P tab
         self.scan_widget.controls_w.setVisible(not self.die_mode())
-        # QTabWidget is as tall as its tallest page otherwise (Die: log)
+        # QStackedWidget is as tall as its tallest page otherwise (Die: log)
         current = self.planner_widget_tabs.currentWidget()
         for i in range(self.planner_widget_tabs.count()):
             page = self.planner_widget_tabs.widget(i)

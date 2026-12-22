@@ -99,7 +99,8 @@ class TestResolveLayout(unittest.TestCase):
                         return_value=True):
             plugins = gui_plugins.load_plugins(log=lambda _msg: None)
         self.assertEqual([p.title for p in plugins if p.group == "Panorama"],
-                         ["Scan", "Stitching", "xystitch", "Batch", "CloudStitch"])
+                         ["Panorama", "Stitching", "xystitch", "Batch",
+                          "CloudStitch"])
 
 
 class LayoutTest(unittest.TestCase):
@@ -254,6 +255,18 @@ class TestProbeStationLayout(LayoutTest):
 
         texts = [a.text() for a in mw.motionMenu.actions()]
         self.assertIn("Save probe site", texts)
+
+
+class TestPanoramaLayout(LayoutTest):
+    """Planner pages without the rest of the group"""
+    LAYOUT = ["Panorama", "Main"]
+
+    def test_tabs(self):
+        self.assertEqual(self.shown_tabs(), ["Panorama", "Main"])
+        self.assertEqual(self.group_tabs("Panorama"), ["XY3P", "XY2P", "Die"])
+
+    def test_common(self):
+        self.check_common()
 
 
 class TestMinimalLayout(LayoutTest):

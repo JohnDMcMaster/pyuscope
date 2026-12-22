@@ -365,7 +365,24 @@ class AWidget(QWidget):
 class ArgusTab(AWidget):
     """
     A main window tab or Advanced options page (see uscope/gui/plugins.py)
+
+    A grouped tab may have several pages, each with its own label in the
+    group's tab bar (ex: Panorama's XY3P, XY2P, Die). The tab stays one
+    widget showing one of them, so it can have parts common to all
     """
+    # Page label, emitted whenever (and however) the page changes
+    groupPageChanged = pyqtSignal(str)
+
+    def group_pages(self):
+        """Page labels, fixed after __init__(). Empty: one, the tab's title"""
+        return []
+
+    def current_group_page(self):
+        return None
+
+    def show_group_page(self, page):
+        pass
+
     def create_menus(self, mw):
         """
         Add actions to the main window menus: mw.fileMenu, mw.videoMenu,
@@ -376,6 +393,96 @@ class ArgusTab(AWidget):
     def set_expert_view(self, expert):
         """File => Expert view toggled (also called once at startup)"""
         pass
+
+
+class TabGroup(QWidget):
+    """
+    Top level tab made of several ArgusTabs: like a QTabWidget, except that
+    a tab with group_pages() has a label for each of them
+    """
+    def __init__(self, parent=None):
+        super().__init__(parent=parent)
+        # Per label: (title, tab, page or None)
+        self.entries = []
+        self.connected = set()
+        self.bar = QTabBar()
+        self.bar.setExpanding(False)
+        self.bar.setDrawBase(False)
+        self.stack = QStackedWidget()
+        self.stack.setFrameStyle(QFrame.StyledPanel | QFrame.Plain)
+        layout = QVBoxLayout()
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(self.bar)
+        layout.addWidget(self.stack, 1)
+        self.setLayout(layout)
+        self.bar.currentChanged.connect(self.bar_changed)
+
+    def set_tabs(self, tabs):
+        """tabs: [(title, tab)]. The selected one stays selected"""
+        old = self.bar.currentIndex()
+        selected = self.entries[old][1:] if old >= 0 else None
+        entries = []
+        for title, tab in tabs:
+            if tab not in self.connected:
+                self.connected.add(tab)
+                tab.groupPageChanged.connect(
+                    lambda _page, tab=tab: self.page_changed(tab))
+            if self.stack.indexOf(tab) < 0:
+                self.stack.addWidget(tab)
+            pages = tab.group_pages()
+            entries += [(page, tab, page)
+                        for page in pages] or [(title, tab, None)]
+        shown = [tab for _title, tab in tabs]
+        for index in reversed(range(self.stack.count())):
+            if self.stack.widget(index) not in shown:
+                self.stack.removeWidget(self.stack.widget(index))
+
+        self.bar.blockSignals(True)
+        while self.bar.count():
+            self.bar.removeTab(self.bar.count() - 1)
+        self.entries = entries
+        for title, _tab, _page in entries:
+            self.bar.addTab(title)
+        index = min(max(old, 0), len(entries) - 1)
+        for i, entry in enumerate(entries):
+            if entry[1:] == selected:
+                index = i
+        self.bar.setCurrentIndex(index)
+        self.bar.blockSignals(False)
+        self.bar_changed(index)
+
+    def bar_changed(self, index):
+        if index < 0:
+            return
+        _title, tab, page = self.entries[index]
+        if page is not None:
+            tab.show_group_page(page)
+        self.stack.setCurrentWidget(tab)
+
+    def page_changed(self, tab):
+        # Otherwise its page is selected when the tab is next shown
+        if self.currentWidget() is tab:
+            self.setCurrentWidget(tab)
+
+    def setCurrentWidget(self, tab):
+        """Show tab, on the page it is at"""
+        page = tab.current_group_page()
+        for index, entry in enumerate(self.entries):
+            if entry[1] is tab and entry[2] == page:
+                self.bar.setCurrentIndex(index)
+
+    def currentWidget(self):
+        return self.stack.currentWidget()
+
+    def indexOf(self, tab):
+        return self.stack.indexOf(tab)
+
+    def count(self):
+        return self.bar.count()
+
+    def tabText(self, index):
+        return self.bar.tabText(index)
 
 
 '''
