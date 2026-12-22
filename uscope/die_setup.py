@@ -7,6 +7,8 @@ Front ends only differ in how inputs are entered and results are shown
 Everything else (inputs, admission, progress, result, shutdown) is here
 """
 
+from uscope.planner.xy3p import planner_corners
+from uscope.scan_runner import ScanRunnerListener
 from uscope.script.die_setup import SCAN_KEYS
 from uscope.scripting import (HeadlessScriptHost, ScriptHost, ScriptRunner,
                               input_convert, input_defaults, status_is_idle)
@@ -56,14 +58,21 @@ def corners_changed(last, xy3p_corners):
     return False
 
 
+def is_result(last, objective, xy3p_corners):
+    """
+    The XY3P corners are the ok Find die result last
+    """
+    return (last is not None and last["result"] == "ok"
+            and last["objective"] == objective
+            and not corners_changed(last, xy3p_corners))
+
+
 def exposure_lock(last, objective, xy3p_corners):
     """
     Exposure for a scan of the XY3P corners (pconfig imager lock_exposure)
     while they are the Find die result last, else None
     """
-    if (last is None or last["result"] != "ok"
-            or last["objective"] != objective
-            or corners_changed(last, xy3p_corners)):
+    if not is_result(last, objective, xy3p_corners):
         return None
     return last["exposure"]
 
@@ -132,7 +141,7 @@ class _Host(ScriptHost):
         self.frontend.done(plugin)
 
 
-class DieSetup:
+class DieSetup(ScanRunnerListener):
     """
     Thread safe
     Reserves the whole microscope (uscope.operations) from start() until the
@@ -184,6 +193,30 @@ class DieSetup:
         # Set when not running (done reported or start failed)
         self.finished = threading.Event()
         self.finished.set()
+        self.session.scan_runner.add_listener(self)
+
+    def scan_started(self, hconfig):
+        """
+        Scan thread: the first scan of the found corners gets Find die's debug
+        images, whatever started it (Find + Scan, XY3P tab, web API)
+        """
+        last = self.status()["last"]
+        pconfig = hconfig["pconfig"]
+        corners = pconfig.get("points-xy3p", {}).get("corners")
+        if (hconfig.get("dry") or not corners or last is None
+                or not last["corners"] or not last["debug_dir"]):
+            return
+        # The planner's corners are half a view out from the view centers
+        found = planner_corners(self.session.usc, last["corners"],
+                                pconfig["imager"]["x_view"])
+        scanned = {name: (pos["x"], pos["y"]) for name, pos in corners.items()}
+        if not is_result(dict(last, corners=found),
+                         self.session.get_active_objective(), scanned):
+            return
+        plugin = self.runner.plugin
+        plugin.move_debug(hconfig["out_dir"])
+        with self.lock:
+            self.last["debug_dir"] = plugin.debug_dir
 
     def log(self, msg):
         # Thread safe (ArgusCommon.log isn't)
@@ -196,6 +229,8 @@ class DieSetup:
         Returns False if the script thread is still alive
         """
         with self.lock:
+            if not self.closed:
+                self.session.scan_runner.remove_listener(self)
             self.closed = True
             running = self.running
         if running:

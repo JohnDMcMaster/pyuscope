@@ -15,6 +15,8 @@ import threading
 # Keep test data out of the working tree
 # Must be set before uscope.config is imported
 _TMP_ROOT = tempfile.mkdtemp(prefix="pyuscope-test-die-setup-")
+# Debug images too
+tempfile.tempdir = _TMP_ROOT
 os.environ["PYUSCOPE_DATA_DIR"] = os.path.join(_TMP_ROOT, "data")
 os.environ["PYUSCOPE_MICROSCOPE"] = "mock-grbl"
 
@@ -246,6 +248,7 @@ class TestDieSetup(unittest.TestCase):
         plugin = self.run_script({
             "after": "Set corners only",
             "exposure": "Keep current",
+            "save_debug": "Yes",
         })
         self.assertTrue(plugin.succeeded(),
                         "%s\n%s" % (plugin.error, "\n".join(self.logs)))
@@ -436,6 +439,7 @@ class TestDieSetup(unittest.TestCase):
         plugin = self.run_script({
             "exposure": "Keep current",
             "name": basename,
+            "save_debug": "Yes",
         })
         self.assertTrue(plugin.succeeded(), "\n".join(self.logs))
         self.check_corners(die)
@@ -449,6 +453,19 @@ class TestDieSetup(unittest.TestCase):
         self.assertGreater(len(images), 4)
         with open(os.path.join(out_dir, "uscan.log")) as f:
             log = f.read()
+        # Debug images moved into the scan, the log goes on there
+        debug_dir = os.path.join(out_dir, "die_setup")
+        self.assertEqual(plugin.debug_dir, debug_dir)
+        for fn in ("start.jpg", "corners.json"):
+            self.assertIn(fn, os.listdir(debug_dir))
+        with open(os.path.join(debug_dir, "log.txt")) as f:
+            debug_log = f.read()
+        self.assertIn("debug images moved to " + debug_dir, debug_log)
+        self.assertIn("Scan result: ok", debug_log)
+        self.assertFalse(
+            os.path.exists(
+                os.path.join(self.session.usc.bc.get_data_dir(),
+                             "die_setup")))
         # Focus stacking on by default
         self.assertIn("XY3P", log)
         with open(os.path.join(out_dir, "uscan.json")) as f:
@@ -590,7 +607,10 @@ class TestDieSetupMosaic(unittest.TestCase):
                              height=5.0,
                              rotation=1.5,
                              skew=0.5)
-        plugin = self.run_mosaic(die, {"exposure": "Keep current"})
+        plugin = self.run_mosaic(die, {
+            "exposure": "Keep current",
+            "save_debug": "Yes",
+        })
         self.check_corners(die)
         rows = FakeSweeper.rows
         self.assertEqual([row["kind"] for row in rows],
@@ -831,6 +851,62 @@ class TestDieSetupCore(unittest.TestCase):
             log = f.read()
         self.assertIn("Die: found\n", log)
         self.assertIn("  detail\n", log)
+
+    def test_no_debug(self):
+        """Debug images are off by default"""
+        self.assertEqual(self.die_setup.make_input({})["save_debug"], "No")
+
+    def scan(self, name):
+        """XY3P scan of the session's corners, returns its directory"""
+        done = threading.Event()
+        self.session.xy3p.go(user_basename=name,
+                             callback_done=lambda result: done.set())
+        self.assertTrue(done.wait(60))
+        scan_dir = self.session.scan_dir()
+        found = [d for d in os.listdir(scan_dir) if d.endswith("_" + name)]
+        self.assertEqual(len(found), 1)
+        return os.path.join(scan_dir, found[0])
+
+    def test_debug_moved(self):
+        """
+        Find die alone: debug images stay in a temp dir until a scan of its
+        corners, not another one, takes them
+        """
+        run_test = self.plugin.run_test
+
+        def run_debug():
+            self.plugin.start_debug()
+            run_test()
+
+        self.plugin.run_test = run_debug
+        self.release.set()
+        self.die_setup.start({"save_debug": "Yes"})
+        last = self.wait_idle()["last"]
+        self.assertEqual(last["result"], "ok")
+        tmp = last["debug_dir"]
+        self.addCleanup(shutil.rmtree, os.path.dirname(tmp), True)
+        self.assertEqual(os.listdir(tmp), ["log.txt"])
+        data_dir = os.path.realpath(self.session.usc.bc.get_data_dir())
+        self.assertFalse(os.path.realpath(tmp).startswith(data_dir))
+
+        corners = self.session.xy3p.get_corners()
+        self.session.xy3p.set_corner("lr", dict(corners["lr"], x=2.0))
+        out_dir = self.scan("othercorners")
+        self.assertFalse(os.path.exists(os.path.join(out_dir, "die_setup")))
+        self.assertTrue(os.path.exists(tmp))
+
+        self.session.xy3p.set_corners(corners)
+        out_dir = self.scan("found")
+        debug_dir = os.path.join(out_dir, "die_setup")
+        self.assertEqual(self.die_setup.status()["last"]["debug_dir"],
+                         debug_dir)
+        self.assertEqual(os.listdir(debug_dir), ["log.txt"])
+        self.assertFalse(os.path.exists(os.path.dirname(tmp)))
+
+        # Once
+        out_dir = self.scan("again")
+        self.assertFalse(os.path.exists(os.path.join(out_dir, "die_setup")))
+        self.assertTrue(os.path.exists(debug_dir))
 
     def test_busy(self):
         self.busy = "Taking a snapshot"

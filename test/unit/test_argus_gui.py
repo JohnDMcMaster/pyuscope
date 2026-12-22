@@ -816,26 +816,34 @@ class TestArgusGui(unittest.TestCase):
             scan_widget.scan_name_le.setText(orig_name)
             tabs.setCurrentWidget(orig)
 
-    def test_die_setup_cache_exposure(self):
-        """Die setup always starts sampling exposure"""
+    def test_die_setup_cache(self):
+        """Die setup always starts sampling exposure, without debug images"""
         widget = self.mw.panoramaTab.die_setup_widget
         exposure = widget.input.iws["Exposure"].widget
+        debug = widget.input.iws["Save debug images"].widget
         step = widget.input.iws["Edge step (fraction of view)"].widget
         orig_step = step.text()
         try:
+            self.assertEqual(debug.currentText(), "No")
             exposure.setCurrentText("Keep current")
+            debug.setCurrentText("Yes")
             step.setText("0.5")
             cachej = {}
             widget._cache_save(cachej)
             self.assertNotIn("exposure", cachej["die_setup"])
+            self.assertNotIn("save_debug", cachej["die_setup"])
             cachej["die_setup"]["exposure"] = "Keep current"
+            cachej["die_setup"]["save_debug"] = "Yes"
             exposure.setCurrentText("Sample")
+            debug.setCurrentText("No")
             step.setText(orig_step)
             widget._cache_load(cachej)
             self.assertEqual(exposure.currentText(), "Sample")
+            self.assertEqual(debug.currentText(), "No")
             self.assertEqual(step.text(), "0.5")
         finally:
             exposure.setCurrentText("Sample")
+            debug.setCurrentText("No")
             step.setText(orig_step)
 
     def test_scan_settings_summary(self):

@@ -30,6 +30,9 @@ FRESHNESS_STYLE = {
     "warn": "background-color: #fff08a; color: black",
     "bad": "background-color: #f8a0a0; color: black",
 }
+# One offs, start at the script default every session: skipping the exposure
+# sample, debug images
+NOT_CACHED = ("exposure", "save_debug")
 # Refresh the result age this often (ms)
 FRESHNESS_PERIOD = 5000
 
@@ -273,14 +276,15 @@ class DieSetupWidget(AWidget):
             values = self.input.getValues()
         except ValueError:
             return
-        # Skipping the exposure sample is a one off: always start sampling
-        values.pop("exposure", None)
+        for key in NOT_CACHED:
+            values.pop(key, None)
         cachej["die_setup"] = values
 
     def _cache_load(self, cachej):
         try:
             values = dict(cachej.get("die_setup", {}))
-            values.pop("exposure", None)
+            for key in NOT_CACHED:
+                values.pop(key, None)
             self.input.setValues(values)
         except Exception as e:
             self.ac.log(f"Die setup: failed to load settings: {e}")

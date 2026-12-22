@@ -20,7 +20,8 @@ The script then:
 
 The die may be slightly rotated / skewed: XY3P scans a parallelogram
 
-Every view and its die mask are saved to <data dir>/die_setup/<date> by default
+"Save debug images": every view and its die mask are saved to a temp dir, moved
+to <scan>/die_setup once a scan of the found corners starts
 
 All moves are absolute: the motion layer applies the same backlash
 compensation the planner does, so the corners are measured the way they will
@@ -49,15 +50,18 @@ from uscope.imager.camera_hold import camera_hold
 from uscope.microscope import MicroscopeStop, StopEvent
 from uscope.minimap import Minimap
 from uscope.planner.planner_util import microscope_to_planner_config
+from uscope.scan_runner import ScanRunnerListener
 from uscope import pushbroom
 
 from PIL import Image
-import datetime
 import json
 import math
 import numpy as np
 import os
+import shutil
 import statistics
+import tempfile
+import threading
 import time
 
 # label => (distance multiplier, step multiplier) as the Imager tab Stacking modes
@@ -122,6 +126,20 @@ AFTER_ASK = "Set corners, ask to start scan"
 # Front ends with their own scan controls (Argus Panorama tab, web API) leave
 # these out: the script then only sets the XY3P corners
 SCAN_KEYS = ("after", "stacking", "drift", "name")
+# Debug images: directory name in the scan
+DEBUG_DIR = "die_setup"
+
+
+class DebugMover(ScanRunnerListener):
+    """
+    Moves plugin's debug images into the scan it starts
+    """
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    def scan_started(self, hconfig):
+        if not hconfig.get("dry"):
+            self.plugin.move_debug(hconfig["out_dir"])
 
 
 class Plugin(ScriptingPlugin):
@@ -211,7 +229,7 @@ class Plugin(ScriptingPlugin):
                 "widget": "QComboBox",
                 "key": "save_debug",
                 "values": ["Yes", "No"],
-                "default": "Yes",
+                "default": "No",
             },
         }
 
@@ -223,7 +241,11 @@ class Plugin(ScriptingPlugin):
         # XY3P corners set (view centers) and the objective they're for
         self.corners = None
         self.objective = None
+        # Debug images, None if not saved. debug_tmp: temp dir they're in until
+        # moved into a scan. Lock: the scan thread moves them
         self.debug_dir = None
+        self.debug_tmp = None
+        self.debug_lock = threading.Lock()
         self.views = 0
         # Imaging state to put back on failure / STOP, see restore_exposure()
         self.exposure_restore = None
@@ -243,20 +265,51 @@ class Plugin(ScriptingPlugin):
 
     def log(self, s):
         super().log(s)
-        if self.debug_dir:
-            with open(os.path.join(self.debug_dir, "log.txt"), "a") as f:
-                f.write(str(s) + "\n")
+        with self.debug_lock:
+            if self.debug_dir:
+                with open(os.path.join(self.debug_dir, "log.txt"), "a") as f:
+                    f.write(str(s) + "\n")
+
+    def start_debug(self):
+        # Not removed at exit: may be wanted to look into a failure
+        self.debug_tmp = tempfile.mkdtemp(prefix="pyuscope-die_setup-")
+        debug_dir = os.path.join(self.debug_tmp, DEBUG_DIR)
+        os.mkdir(debug_dir)
+        self.debug_dir = debug_dir
+        self.log("Die setup: saving debug images to %s"
+                 " (moved into the scan once these corners are scanned)" %
+                 self.debug_dir)
+
+    def move_debug(self, scan_dir):
+        """
+        Move the debug images from the temp dir to <scan_dir>/die_setup
+        Only once: nop if there are none (left). Failing isn't fatal
+        """
+        dst = os.path.join(scan_dir, DEBUG_DIR)
+        with self.debug_lock:
+            if self.debug_tmp is None:
+                return
+            try:
+                # Would move into it
+                if os.path.exists(dst):
+                    raise FileExistsError(f"{dst} already exists")
+                shutil.move(self.debug_dir, dst)
+            except OSError as e:
+                msg = "WARNING: debug images left in %s: %s" % (self.debug_dir,
+                                                                e)
+            else:
+                self.debug_dir = dst
+                shutil.rmtree(self.debug_tmp, ignore_errors=True)
+                self.debug_tmp = None
+                msg = "Die setup: debug images moved to %s" % dst
+        self.log(msg)
 
     def run_test(self):
         vals = self.get_input()
         self.has_z = self.session.microscope.has_z()
         self.refocus_views = vals["refocus_views"] if self.has_z else 0
-        if vals.get("save_debug", "Yes") == "Yes":
-            self.debug_dir = os.path.join(
-                self.session.microscope.usc.bc.get_data_dir(), "die_setup",
-                datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S"))
-            os.makedirs(self.debug_dir, exist_ok=True)
-            self.log("Die setup: saving debug images to %s" % self.debug_dir)
+        if vals.get("save_debug") == "Yes":
+            self.start_debug()
         objective = self.get_objective_config()
         x_view = objective["x_view"]
         self.log("Die setup: objective %s, view %0.3f mm" %
@@ -888,13 +941,18 @@ class Plugin(ScriptingPlugin):
             if drift:
                 pconfig["stacker-drift"] = {}
         self.log("Starting scan")
-        ret = self.run_planner_hconfig({
-            "pconfig": pconfig,
-            "out_dir_config": {
-                "dt_prefix": True,
-                "user_basename": vals["name"] or "die",
-            },
-        })
+        mover = DebugMover(self)
+        self.session.scan_runner.add_listener(mover)
+        try:
+            ret = self.run_planner_hconfig({
+                "pconfig": pconfig,
+                "out_dir_config": {
+                    "dt_prefix": True,
+                    "user_basename": vals["name"] or "die",
+                },
+            })
+        finally:
+            self.session.scan_runner.remove_listener(mover)
         self.log("Scan result: %s" % (ret.get("result"), ))
         if ret.get("result") != "ok":
             self.fail("Scan failed")
