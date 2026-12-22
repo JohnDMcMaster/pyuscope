@@ -18,7 +18,8 @@ from uscope.motion.grbl import LimitSwitchActive, Estop
 from uscope.imager.camera_check import CameraNotFound
 from uscope.imager.geometry import SessionGeometry
 from uscope.subsystem import Subsystem
-from uscope import local_stitch
+from uscope import stitch
+from uscope import stitch_queue
 from uscope import util
 
 from PyQt5.QtGui import *
@@ -502,15 +503,15 @@ class ArgusCommon(QObject, SessionGeometry):
 
         self.task_thread.start()
         self.imager_control_thread.start()
-        self.local_stitch_thread = local_stitch.LocalStitchThread(
-            local_stitch.default_queue_dir(),
+        self.local_stitch_thread = stitch_queue.LocalStitchThread(
+            stitch_queue.default_queue_dir(),
             log=self.emit_log,
             status_changed=self.localStitchChanged.emit)
         self.local_stitch_thread.start()
         self.stitcher_thread = StitcherThread(
             ac=self,
             parent=self,
-            local_stitch_queue=self.local_stitch_thread.queue_dir)
+            stitch_queue_dir=self.local_stitch_thread.queue_dir)
         self.stitcher_thread.log_msg.connect(self.log)
         self.stitcher_thread.start()
 
@@ -577,10 +578,9 @@ class ArgusCommon(QObject, SessionGeometry):
             self.log(f"Aborting stitch: directory does not exist: {directory}")
             return
         # Processing may move or remove the images being stitched
-        if self.local_stitch_thread and self.local_stitch_thread.outstanding(
-                directory):
+        if stitch.active(directory):
             self.log(
-                "Aborting stitch: a local stitch of it is running or queued, try again when it is done"
+                "Aborting stitch: a stitch of it is running or queued, try again when it is done"
             )
             return
         # Offload uploads etc to thread since they might take a while
@@ -592,11 +592,45 @@ class ArgusCommon(QObject, SessionGeometry):
                 self.log(
                     "ERROR: requested CloudStitch but don't have credentials")
                 return
+        # Also marks the scan, if it wasn't when it was taken
+        stitch.mark_pending(directory, stitch.requested_engines(ippj))
         self.stitcher_thread.imagep_add(
             directory=directory,
             cs_info=cs_info,
             ippj=ippj,
         )
+
+    def stitch_scan(self, directory, engines):
+        """
+        Launch stitch engines (uscope.stitch.ENGINES names) on a scan taken
+        earlier. Replaces their previous output
+        Returns the refused ones: [(engine, why)]
+        """
+        cs_info = self.cs_info_getter() if self.cs_info_getter else None
+        ok, refused = stitch.check(directory, engines, cs_info=cs_info)
+        for name, why in refused:
+            self.log(
+                f"Stitch: not launching {stitch.describe(directory, name)}: {why}"
+            )
+        later = ok
+        if not stitch.needs_processing(directory):
+            later = []
+            for name in ok:
+                if not stitch.get_engine(name).local:
+                    later.append(name)
+                    continue
+                stitch_queue.queue_add(
+                    self.local_stitch_thread.queue_dir,
+                    stitch_queue.make_job(name, directory, lazy=False))
+        if later:
+            stitch.mark_pending(directory, later)
+            self.stitcher_thread.stitch_scan_add(
+                directory,
+                later,
+                cs_info=cs_info if "cloudstitch" in later else None)
+        for name in ok:
+            self.log(f"Stitch: requested {stitch.describe(directory, name)}")
+        return refused
 
     def crop_maybe_changed(self, *_args):
         self.apply_crop()

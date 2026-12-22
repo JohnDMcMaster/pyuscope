@@ -1,19 +1,23 @@
 """
-Stitching tab: local (Fiji, xystitch) stitches: running, queued and recently
-finished ones (see uscope/local_stitch.py)
-Jobs on a stitch server are in the xystitch tab, CloudStitch uploads are
-emailed when done
+Stitching tab: recent scans that were marked for stitching and the state of
+each stitch engine, from the scan directories (see uscope/stitch.py)
+Launches stitches, also of scans taken earlier. Jobs on a stitch server are
+in the xystitch tab, CloudStitch results are emailed
 """
 
-from uscope import local_stitch
+from uscope import stitch
+from uscope import stitch_queue
 from uscope.gui.widgets import ArgusTab
+from uscope.threads import ShutdownPhase, SimpleThread
 
 from PyQt5.QtCore import *
 from PyQt5.QtGui import *
 from PyQt5.QtWidgets import *
 
 import os
+import threading
 import time
+import traceback
 
 
 def format_started(started):
@@ -24,17 +28,90 @@ def format_started(started):
     return time.strftime("%H:%M:%S" if today else "%Y-%m-%d %H:%M", t)
 
 
+class StitchListSignals(QObject):
+    # Rows, see StitchLister.rows()
+    changed = pyqtSignal(object)
+
+
+class StitchLister(SimpleThread):
+    """Reads the scan directories, can take a while"""
+    # Seconds, while the tab is shown
+    POLL = 5.0
+
+    def __init__(self, ac, signals):
+        super().__init__()
+        self.ac = ac
+        self.signals = signals
+        self.lister = stitch.ScanLister(ac.bc.get_scan_dir())
+        # Scans launched from elsewhere than the scan data directory
+        self.extra = []
+        self.stopping = False
+        self.shown = False
+        self.wake = threading.Event()
+
+    def shutdown_request(self, phase):
+        if phase == ShutdownPhase.FINAL:
+            self.stopping = True
+            self.wake.set()
+
+    def add_scan(self, scan_dir):
+        if scan_dir not in self.extra:
+            self.extra.append(scan_dir)
+
+    def rows(self):
+        """
+        Running, queued (next first), pending, then the others by scan
+        (latest first): stitch.make_status() dicts with
+        "scan_dir", "name", "aborted", "engine"
+        """
+        for _fn, job in stitch_queue.queue_jobs(
+                self.ac.local_stitch_thread.queue_dir):
+            self.add_scan(job["scan_dir"])
+        rows = []
+        for scan in self.lister.scans(extra=list(self.extra)):
+            for name, status in scan["engines"].items():
+                rows.append(
+                    dict(status,
+                         scan_dir=scan["scan_dir"],
+                         name=scan["name"],
+                         aborted=scan["aborted"],
+                         engine=name))
+        order = ("running", "queued", "pending")
+
+        def key(row):
+            if row["state"] not in order:
+                return (len(order), "")
+            # Queue file names sort by time
+            return (order.index(row["state"]), row.get("job") or "")
+
+        return sorted(rows, key=key)
+
+    def run(self):
+        while not self.stopping:
+            self.wake.wait(self.POLL if self.shown else None)
+            self.wake.clear()
+            if self.stopping:
+                return
+            try:
+                self.signals.changed.emit(self.rows())
+            except Exception:
+                traceback.print_exc()
+
+
 class LocalStitchTab(ArgusTab):
-    COLUMNS = ("Scan", "Kind", "State", "Started", "Elapsed", "Result")
+    COLUMNS = ("Scan", "Engine", "State", "Started", "Elapsed", "Result")
     STATES = {
-        "running": "Running",
+        "requested": "Not stitched",
+        "pending": "Processing",
         "queued": "Queued",
+        "running": "Running",
+        "submitted": "Submitted",
         "done": "Done",
         "failed": "Failed",
+        "skipped": "Skipped",
         "removed": "Removed",
     }
-    AGAIN_STATES = ("done", "failed", "removed")
-    # Seconds, while the tab is shown
+    # Seconds, while the tab is shown: elapsed time, log
     POLL = 1.0
     LOG_TAIL = 64 * 1024
 
@@ -45,6 +122,9 @@ class LocalStitchTab(ArgusTab):
         # Shown log: file name, (size, mtime)
         self.log_fn = None
         self.log_stat = None
+        self.signals = StitchListSignals()
+        self.signals.changed.connect(self.set_jobs)
+        self.lister = StitchLister(self.ac, self.signals)
 
     def _initUI(self):
         layout = QVBoxLayout()
@@ -72,9 +152,6 @@ class LocalStitchTab(ArgusTab):
             ("Open scan", self.open_scan_clicked, "Open the scan directory"),
             ("Open result", self.open_result_clicked,
              "Open the stitched image / directory"),
-            ("Run again", self.run_again_clicked,
-             "Queue finished or removed stitches again. Replaces their output"
-             ),
             ("Remove from queue", self.remove_clicked,
              "Don't run queued stitches. The scans aren't changed"),
         ):
@@ -83,6 +160,27 @@ class LocalStitchTab(ArgusTab):
             pb.clicked.connect(slot)
             row.addWidget(pb)
             self.job_buttons[label] = pb
+        row.addStretch()
+        layout.addLayout(row)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Stitch with"))
+        self.engine_cb = QComboBox()
+        self.engine_cb.addItem("Engine listed", None)
+        for engine in stitch.ENGINES.values():
+            self.engine_cb.addItem(engine.title, engine.name)
+        self.engine_cb.setToolTip(
+            "Engine listed: what the scan was marked for")
+        row.addWidget(self.engine_cb)
+        self.stitch_pb = QPushButton("Stitch selected")
+        self.stitch_pb.setToolTip(
+            "Stitch the selected scans, also again. Replaces previous output")
+        self.stitch_pb.clicked.connect(self.stitch_clicked)
+        row.addWidget(self.stitch_pb)
+        self.stitch_scan_pb = QPushButton("Stitch scan...")
+        self.stitch_scan_pb.setToolTip("Pick any scan directory")
+        self.stitch_scan_pb.clicked.connect(self.stitch_scan_clicked)
+        row.addWidget(self.stitch_scan_pb)
         row.addStretch()
         layout.addLayout(row)
 
@@ -97,46 +195,69 @@ class LocalStitchTab(ArgusTab):
 
     def _post_ui_init(self):
         self.ac.localStitchChanged.connect(self.status_changed)
-        self.refresh()
+        self.lister.start()
+
+    def _shutdown_request(self, phase):
+        self.lister.shutdown_request(phase)
+
+    def _shutdown_join(self):
+        if self.lister.is_alive():
+            self.lister.shutdown_join(timeout=1.0)
 
     def status_changed(self, _text):
-        self.refresh()
+        if self.isVisible():
+            self.refresh()
 
     def showEvent(self, event):
         super().showEvent(event)
+        self.lister.shown = True
         self.refresh()
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        self.lister.shown = False
 
     def _poll_misc(self):
         if (self.isVisible()
                 and time.monotonic() - self.last_refresh >= self.POLL):
-            self.refresh()
+            self.last_refresh = time.monotonic()
+            if any(job["state"] == "running" for job in self.jobs):
+                self.set_jobs(self.jobs)
+            if self.log_fn:
+                self.update_log()
 
     def refresh(self):
-        thread = self.ac.local_stitch_thread
-        if thread is None:
-            return
-        self.last_refresh = time.monotonic()
-        self.set_jobs(thread.jobs())
-        if self.log_fn:
-            self.update_log()
+        """set_jobs() is called once the scans were read"""
+        self.lister.wake.set()
 
     def row_text(self, job):
         elapsed = job.get("elapsed")
-        if job["state"] == "failed":
+        if job["state"] == "running" and job.get("started"):
+            elapsed = max(0, time.time() - job["started"])
+        if job.get("error") or job["state"] == "failed":
             # Can be a multi line exception
             result = " ".join((job.get("error") or "see log").split())
         else:
             result = job.get("output") or ""
             if result.startswith(job["scan_dir"] + os.sep):
                 result = os.path.relpath(result, job["scan_dir"])
-        return (job["name"], local_stitch.KINDS[job["kind"]],
-                self.STATES[job["state"]], format_started(job.get("started")),
-                "" if elapsed is None else
-                local_stitch.format_elapsed(elapsed), result)
+        name = job["name"]
+        if job.get("aborted"):
+            name += " (aborted scan)"
+        return (name,
+                stitch.ENGINES[job["engine"]].title, self.STATES[job["state"]],
+                format_started(job.get("started")), "" if elapsed is None else
+                stitch_queue.format_elapsed(elapsed), result)
+
+    @staticmethod
+    def job_key(job):
+        return job["scan_dir"], job["engine"]
 
     def set_jobs(self, jobs):
-        selected = {job["fn"] for job in self.selected_jobs()}
-        moved = [job["fn"] for job in jobs] != [job["fn"] for job in self.jobs]
+        """jobs: StitchLister.rows()"""
+        selected = {self.job_key(job) for job in self.selected_jobs()}
+        moved = [self.job_key(job)
+                 for job in jobs] != [self.job_key(job) for job in self.jobs]
         self.jobs = jobs
         self.table.setRowCount(len(jobs))
         for row, job in enumerate(jobs):
@@ -152,7 +273,7 @@ class LocalStitchTab(ArgusTab):
         if moved:
             selection = QItemSelection()
             for row, job in enumerate(jobs):
-                if job["fn"] in selected:
+                if self.job_key(job) in selected:
                     index = self.table.model().index(row, 0)
                     selection.select(index, index)
             self.table.selectionModel().select(
@@ -179,25 +300,24 @@ class LocalStitchTab(ArgusTab):
         return jobs[0] if len(jobs) == 1 else None
 
     def job_log_fn(self, job):
-        return os.path.join(job["scan_dir"], local_stitch.LOG_FN)
+        return stitch.find_log(job["scan_dir"], job["engine"])
 
     def selection_changed(self):
         job = self.selected_job()
         output = job.get("output") if job else None
         enabled = {
-            "Show log": job is not None
-            and os.path.exists(self.job_log_fn(job)),
+            "Show log": job is not None and self.job_log_fn(job) is not None,
             "Open scan": job is not None and os.path.isdir(job["scan_dir"]),
             "Open result": bool(output) and os.path.exists(output),
-            "Run again": bool(self.selected_jobs(*self.AGAIN_STATES)),
             "Remove from queue": bool(self.selected_jobs("queued")),
         }
         for label, pb in self.job_buttons.items():
             pb.setEnabled(enabled[label])
+        self.stitch_pb.setEnabled(bool(self.selected_jobs()))
 
     def show_log_clicked(self):
         job = self.selected_job()
-        if job:
+        if job and self.job_log_fn(job):
             self.log_fn = self.job_log_fn(job)
             self.log_stat = None
             self.update_log()
@@ -230,33 +350,60 @@ class LocalStitchTab(ArgusTab):
         if job and job.get("output"):
             QDesktopServices.openUrl(QUrl.fromLocalFile(job["output"]))
 
-    def run_again_clicked(self):
-        jobs = self.selected_jobs(*self.AGAIN_STATES)
-        if not jobs:
+    def stitch_clicked(self):
+        scans = {}
+        for job in self.selected_jobs():
+            names = scans.setdefault(job["scan_dir"], [])
+            name = self.engine_cb.currentData() or job["engine"]
+            if name not in names:
+                names.append(name)
+        self.stitch_scans(scans)
+
+    def stitch_scan_clicked(self):
+        scan_dir = QFileDialog.getExistingDirectory(
+            None, "Scan directory to stitch", self.ac.bc.get_scan_dir(),
+            QFileDialog.ShowDirsOnly)
+        if not scan_dir:
             return
-        outputs = sorted({
-            fn
-            for fn in map(local_stitch.output_path, jobs) if os.path.exists(fn)
-        })
+        name = self.engine_cb.currentData()
+        names = [name] if name else stitch.marked_engines(scan_dir)
+        if not names:
+            titles = [engine.title for engine in stitch.ENGINES.values()]
+            title, ok = QInputDialog.getItem(
+                self, "Stitch scan",
+                "%s wasn't marked for stitching. Stitch with" %
+                stitch.scan_name(scan_dir), titles, 0, False)
+            if not ok:
+                return
+            names = [list(stitch.ENGINES)[titles.index(title)]]
+        self.stitch_scans({scan_dir: names})
+
+    def stitch_scans(self, scans):
+        """scans: {scan directory: [engine name]}"""
+        outputs = []
+        for scan_dir, names in scans.items():
+            outputs += stitch.outputs(scan_dir, names)
         if outputs:
             ret = QMessageBox.question(
-                self, "Run again?",
+                self, "Stitch again?",
                 "This replaces the previous result:\n\n%s" %
                 "\n".join(outputs), QMessageBox.Yes | QMessageBox.Cancel,
                 QMessageBox.Cancel)
             if ret != QMessageBox.Yes:
                 return
-        refused = self.ac.local_stitch_thread.run_again(jobs)
+        lines = []
+        for scan_dir, names in scans.items():
+            self.lister.add_scan(scan_dir)
+            for name, why in self.ac.stitch_scan(scan_dir, names):
+                lines.append("%s: %s" % (stitch.describe(scan_dir, name), why))
         self.refresh()
-        if refused:
-            QMessageBox.warning(
-                self, "Not run again", "\n".join(
-                    "%s: %s" % (local_stitch.describe(job), why)
-                    for job, why in refused))
+        if lines:
+            QMessageBox.warning(self, "Not stitched", "\n".join(lines))
 
     def remove_clicked(self):
         for job in self.selected_jobs("queued"):
-            if not self.ac.local_stitch_thread.cancel(job["fn"]):
+            if not (job.get("job")
+                    and self.ac.local_stitch_thread.cancel(job["job"])):
                 self.ac.log("Local stitch: %s already started" %
-                            local_stitch.describe(job))
+                            stitch.describe(job["scan_dir"], job["engine"]))
         self.refresh()

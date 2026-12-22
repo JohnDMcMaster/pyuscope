@@ -101,11 +101,14 @@ class TestInputs(XystitchTestCase):
             xystitch.scan_inputs(os.path.join(self.tmp, "empty"))
 
     def test_ipp_mode(self):
-        self.assertIsNone(IPPConfigJ({}).xystitch())
-        self.assertEqual(IPPConfigJ({"xystitch": "remote"}).xystitch(),
-                         "remote")
+
+        def engines(ippj):
+            return IPPConfigJ(dict(ippj, cloud_stitch=False)).stitch_engines()
+
+        self.assertEqual(engines({}), [])
+        self.assertEqual(engines({"xystitch": "remote"}), ["xystitch-remote"])
         with self.assertRaises(ValueError):
-            IPPConfigJ({"xystitch": "elsewhere"}).xystitch()
+            engines({"xystitch": "elsewhere"})
 
 
 class TestLocal(XystitchTestCase):
@@ -393,6 +396,33 @@ class TestRemote(XystitchTestCase):
             self.server.finish(job2["id"])
             worker._cmd_refresh()
             self.assertTrue(xystitch.results_downloaded(scan, job2["id"]))
+
+    def test_engine_status(self):
+        """From the receipt, kept up to date by the xystitch tab"""
+        from uscope import stitch
+        from uscope.gui import xystitch_tab
+        engine = stitch.get_engine("xystitch-remote")
+        scan = os.path.join(self.tmp, "scan")
+        write_scan(scan)
+        self.assertIsNone(engine.status(scan))
+        job = self.submit(scan, scan)
+        self.assertEqual(engine.status(scan)["state"], "submitted")
+        self.assertFalse(stitch.active(scan))
+        worker = xystitch_tab.XystitchWorker(mock.Mock(), mock.Mock())
+        worker.update_receipt(
+            dict(job, local_dir=scan, state="failed", error="no memory"))
+        status = engine.status(scan)
+        self.assertEqual(status["state"], "failed")
+        self.assertIn("no memory", status["error"])
+        self.server.finish(job["id"])
+        xystitch.download_remote(self.client, self.client.job(job["id"]),
+                                 scan, log=self.log)
+        status = engine.status(scan)
+        self.assertEqual((status["state"], status["output"]),
+                         ("done", os.path.join(scan, "xystitch", "out")))
+        # Not taken for a local one
+        self.assertIsNone(
+            stitch.get_engine("xystitch-local").status(scan))
 
 
 if __name__ == "__main__":

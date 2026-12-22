@@ -1,6 +1,5 @@
-from uscope import cloud_stitch
-from uscope import local_stitch
-from uscope import xystitch
+from uscope import stitch
+from uscope import stitch_queue
 from uscope.scan_util import index_scan_images, bucket_group, is_tif_scan
 from uscope import config
 from uscope.imagep.util import TaskBarrier, EtherealImageR, remove_intermediate_directories, find_qr_code_match, check_valid_image_dir
@@ -153,32 +152,23 @@ class IPPConfigJ:
         # This takes up disk space => off by default
         return bool(self.j.get("write_quick_pano", False))
 
-    def fiji_stitch(self):
+    def stitch_engines(self):
         """
-        Stitch locally with Fiji into <scan>/fiji/stitched.tif
-        Slow and memory hungry on large scans => off by default
+        Names of the requested engines, see uscope/stitch.py
+        "fiji_stitch": bool. Slow and memory hungry on large scans => off by
+            default
+        "xystitch": None (default), "local" or "remote"
         """
-        return bool(self.j.get("fiji_stitch", False))
+        return stitch.requested_engines(
+            dict(self.j, cloud_stitch=self.cloud_stitch()))
 
-    def xystitch(self):
-        """
-        None (default): off
-        "local": stitch here with xy-job into <scan>/xystitch/
-        "remote": send to the xystitch job server (results downloaded by
-            Argus' xystitch tab)
-        """
-        ret = self.j.get("xystitch", None)
-        if ret not in (None, ) + xystitch.MODES:
-            raise ValueError(f"Bad xystitch mode {ret!r}")
-        return ret
-
-    def local_stitch_queue(self):
+    def stitch_queue(self):
         """
         Queue directory for local (Fiji, xystitch) stitches: something else
-        (Argus) runs them, see uscope/local_stitch.py
+        (Argus) runs them, see uscope/stitch_queue.py
         None: stitch as part of the processing
         """
-        return self.j.get("local_stitch_queue", None)
+        return self.j.get("stitch_queue", None)
 
     def keep_intermediates(self):
         # https://github.com/Labsmore/pyuscope/issues/410
@@ -301,26 +291,80 @@ class DirCSIP:
     def correct_ff1_run(self, **kwargs):
         self.run_1_to_1(task_name="correct-ff1", **kwargs)
 
-    def local_stitch(self, kind, image_dir, name):
-        job = local_stitch.make_job(kind,
-                                    image_dir,
-                                    scan_dir=self.directory,
-                                    name=name,
-                                    lazy=self.lazy)
-        queue_dir = self.ipp_config.local_stitch_queue()
+    def stitch(self, name, image_dir, **kwargs):
+        """Stitch, submit or queue the processed scan with one engine"""
+        engine = stitch.get_engine(name)
+        queue_dir = self.ipp_config.stitch_queue()
+        # After any QR rename so the job gets the meaningful name
+        scan_dir = self.directory
         try:
-            if queue_dir:
-                local_stitch.queue_add(queue_dir, job)
-                self.log(f"Local stitch: queued {local_stitch.describe(job)}")
+            if engine.local and queue_dir:
+                stitch_queue.queue_add(
+                    queue_dir,
+                    stitch_queue.make_job(name,
+                                          scan_dir,
+                                          image_dir=image_dir,
+                                          lazy=self.lazy))
+                self.log(
+                    f"Local stitch: queued {stitch.describe(scan_dir, name)}")
             else:
-                local_stitch.run_job(job, log=self.log)
+                stitch.run(engine,
+                           image_dir,
+                           scan_dir,
+                           lazy=self.lazy,
+                           log=self.log,
+                           **kwargs)
         except Exception as e:
             if not self.best_effort:
                 raise
-            # Don't hold up CloudStitch
+            # Don't hold up the other engines
             self.log(
-                f"WARNING: local stitch {local_stitch.describe(job)} failed: {e}"
+                f"WARNING: stitch {stitch.describe(scan_dir, name)} failed: {e}"
             )
+
+    def cloud_stitch_skip(self):
+        """Why a requested CloudStitch isn't possible, None if it is"""
+        if not self.upload:
+            return "requested by CLI"
+        if not self.cs_info and not config.get_bc(
+        ).labsmore_stitch_aws_access_key():
+            return "missing credidentials"
+        return None
+
+    def cloud_stitch(self, working_iindex):
+        delete_jpg_dir = None
+        main_dir = working_iindex["dir"]
+
+        check_valid_image_dir(working_iindex)
+
+        # CloudStitch currently only supports .jpg
+        if is_tif_scan(working_iindex["dir"]):
+            self.log("")
+            self.log("Converting to jpg")
+            next_dir = os.path.join(working_iindex["dir"], "jpg_tmp")
+            delete_jpg_dir = next_dir
+            # runs inline, not parallelized
+            self.csip.tif2jpg_dir(iindex_in=working_iindex,
+                                  dir_out=next_dir,
+                                  lazy=self.lazy)
+            working_iindex = index_scan_images(next_dir)
+
+            check_valid_image_dir(working_iindex)
+
+        try:
+            self.log("Ready to stitch " + working_iindex["dir"])
+            self.stitch("cloudstitch",
+                        working_iindex["dir"],
+                        cs_info=self.cs_info,
+                        verbose=self.verbose)
+            # Pop the log file up to main dir before deleting tmp dir
+            receipt = os.path.join(working_iindex["dir"], "cloud_stitch.json")
+            if delete_jpg_dir and os.path.exists(receipt):
+                shutil.move(receipt,
+                            os.path.join(main_dir, "cloud_stitch.json"))
+        finally:
+            if delete_jpg_dir:
+                shutil.rmtree(delete_jpg_dir, ignore_errors=True)
 
     def run(self):
         """
@@ -346,9 +390,8 @@ class DirCSIP:
         self.log("  Write quick pano: %s" % self.ipp_config.write_quick_pano())
         self.log("  Snapshot correction: %s" %
                  self.ipp_config.snapshot_correction())
-        self.log("  Cloud stitch: %s" % self.ipp_config.cloud_stitch())
-        self.log("  Fiji stitch: %s" % self.ipp_config.fiji_stitch())
-        self.log("  xystitch: %s" % self.ipp_config.xystitch())
+        self.log("  Stitch: %s" %
+                 (", ".join(self.ipp_config.stitch_engines()) or "no", ))
 
         self.log("")
 
@@ -476,10 +519,6 @@ class DirCSIP:
                         os.path.normpath(
                             os.path.join(new_directory, working_rel)))
                     break
-        # Name of the output stitch job
-        # After any QR rename so the job gets the meaningful name
-        dst_basename = os.path.basename(os.path.abspath(self.directory))
-
         # https://github.com/Labsmore/pyuscope/issues/416
         # In the future we might make this more error resistant instead of skipping it
         if healthy:
@@ -521,82 +560,25 @@ class DirCSIP:
                 )
                 working_iindex = index_scan_images(self.directory)
 
-        if not self.ipp_config.fiji_stitch():
-            pass
-        elif not healthy:
-            self.log("Fiji stitch: skip (incomplete data)")
-        elif len(working_iindex["images"]) == 1:
-            self.log("Fiji stitch: skip (only one image)")
-        else:
-            self.local_stitch("fiji", working_iindex["dir"], dst_basename)
-
-        xystitch_mode = self.ipp_config.xystitch()
-        if not xystitch_mode:
-            pass
-        elif not healthy:
-            self.log("xystitch: skip (incomplete data)")
-        elif len(working_iindex["images"]) == 1:
-            self.log("xystitch: skip (only one image)")
-        elif xystitch_mode == "local":
-            self.local_stitch("xystitch", working_iindex["dir"], dst_basename)
-        else:
-            try:
-                xystitch.submit_remote(working_iindex["dir"],
-                                       scan_dir=self.directory,
-                                       name=dst_basename,
-                                       lazy=self.lazy,
-                                       log=self.log)
-            except Exception as e:
-                if not self.best_effort:
-                    raise
-                self.log(f"WARNING: xystitch remote failed: {e}")
-
-        if not self.upload:
-            self.log("CloudStitch: skip (requested by CLI)")
-        elif not self.ipp_config.cloud_stitch():
-            self.log("CloudStitch: skip (requested by JSON policy)")
-        elif not healthy:
-            self.log("CloudStitch: skip (incomplete data)")
-        elif not self.cs_info and not config.get_bc(
-        ).labsmore_stitch_aws_access_key():
-            self.log("CloudStitch: skip (missing credidentials)")
-        elif len(working_iindex["images"]) == 1:
-            self.log("CloudStitch: skip (only one image)")
-        else:
-            delete_jpg_dir = None
-            main_dir = working_iindex["dir"]
-
-            check_valid_image_dir(working_iindex)
-
-            # CloudStitch currently only supports .jpg
-            if is_tif_scan(working_iindex["dir"]):
-                self.log("")
-                self.log("Converting to jpg")
-                next_dir = os.path.join(working_iindex["dir"], "jpg_tmp")
-                delete_jpg_dir = next_dir
-                # runs inline, not parallelized
-                self.csip.tif2jpg_dir(iindex_in=working_iindex,
-                                      dir_out=next_dir,
-                                      lazy=self.lazy)
-                working_iindex = index_scan_images(next_dir)
-
-                check_valid_image_dir(working_iindex)
-
-            try:
-                self.log("Ready to stitch " + working_iindex["dir"])
-                cloud_stitch.upload_dir(working_iindex["dir"],
-                                        cs_info=self.cs_info,
-                                        dst_basename=dst_basename,
-                                        verbose=self.verbose)
-                # Pop the log file up to main dir before deleting tmp dir
-                if delete_jpg_dir:
-                    shutil.move(
-                        os.path.join(working_iindex["dir"],
-                                     "cloud_stitch.json"),
-                        os.path.join(main_dir, "cloud_stitch.json"))
-            finally:
-                if delete_jpg_dir:
-                    shutil.rmtree(delete_jpg_dir, ignore_errors=True)
+        for name in self.ipp_config.stitch_engines():
+            title = stitch.get_engine(name).title
+            if name == "cloudstitch":
+                why = self.cloud_stitch_skip()
+                if why:
+                    self.log(f"{title}: skip ({why})")
+                    continue
+            why = None
+            if not healthy:
+                why = "incomplete data"
+            elif len(working_iindex["images"]) == 1:
+                why = "only one image"
+            if why:
+                self.log(f"{title}: skip ({why})")
+                stitch.record(self.directory, name, "skipped", error=why)
+            elif name == "cloudstitch":
+                self.cloud_stitch(working_iindex)
+            else:
+                self.stitch(name, working_iindex["dir"])
 
 
 def resize_nearest(data, wh):

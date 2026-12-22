@@ -15,7 +15,7 @@ from uscope.util import add_bool_arg
 from uscope.gui.widgets import AMainWindow
 from uscope import config
 from uscope import app_log
-from uscope import local_stitch
+from uscope import stitch_queue
 from uscope.gui.input_widget import InputWidget
 
 from PyQt5 import Qt
@@ -248,7 +248,7 @@ class MainWindow(AMainWindow):
             counts.append("%u local stitch%s queued" %
                           (len(queued), "" if len(queued) == 1 else "es"))
             notes.append("Queued stitches resume when Argus is started again "
-                         "(or run %s)." % local_stitch.RERUN_CLI)
+                         "(or run %s)." % stitch_queue.RERUN_CLI)
         ret = QMessageBox.question(
             self, "Quit?", "%s.\n\n%s\n\nQuit anyway?" %
             ("\n".join(counts), "\n".join(notes)),

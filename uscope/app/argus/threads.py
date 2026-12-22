@@ -1,4 +1,6 @@
 from uscope import cloud_stitch
+from uscope import stitch
+from uscope import stitch_queue
 from uscope.imagep.thread import ImageProcessingThreadBase
 from uscope.motion.thread import MotionThreadBase
 from uscope.joystick_thread import JoystickThreadBase
@@ -46,15 +48,16 @@ class StitcherThread(CommandThreadBase, ArgusThread):
     # stitcherDone = pyqtSignal()
     log_msg = pyqtSignal(str)
 
-    def __init__(self, ac, parent=None, local_stitch_queue=None):
+    def __init__(self, ac, parent=None, stitch_queue_dir=None):
         ArgusThread.__init__(self, parent)
         super().__init__(ac)
 
         # Run by ac.local_stitch_thread so later scans don't wait for them
-        self.local_stitch_queue = local_stitch_queue
+        self.stitch_queue_dir = stitch_queue_dir
         self.command_map = {
             "cloud_stitch": self._cloud_stitch,
             "imagep": self._imagep,
+            "stitch": self._stitch,
             "cli": self._cli,
         }
 
@@ -82,7 +85,39 @@ class StitcherThread(CommandThreadBase, ArgusThread):
                                 running=self.running)
 
     def _imagep(self, j):
-        self._imagep_run(j)
+        error = "post-processing failed"
+        try:
+            if self._imagep_run(j):
+                error = None
+        finally:
+            # What wasn't launched, see ArgusCommon.stitch_add()
+            stitch.clear_pending(j["directory"], error=error)
+
+    def stitch_scan_add(self, directory, engines, cs_info=None):
+        """Launch stitches, processing the scan first if it wasn't"""
+        self.command("stitch", {
+            "directory": directory,
+            "engines": engines,
+            "cs_info": cs_info,
+        })
+
+    def _stitch(self, j):
+        directory = j["directory"]
+        # Own process: uploads and processing can take a while
+        args = [sys.executable, "-m", "uscope.stitch_cli", "run", "--checked"]
+        for name in j["engines"]:
+            args += ["--engine", name]
+        args += ["--queue", directory]
+        env = stitch_queue.module_env()
+        if j["cs_info"]:
+            env.update(j["cs_info"].to_env())
+        error = "failed to launch"
+        try:
+            if self.process_run(args, "stitch", directory, env=env):
+                self.log(f"Stitch: launched {directory}")
+                error = None
+        finally:
+            stitch.clear_pending(directory, error=error)
 
     def cli_stitch_add(self, directory, command):
         j = {
@@ -154,8 +189,8 @@ class StitcherThread(CommandThreadBase, ArgusThread):
         # Make snapshots quieter since there will be a lot of them
         ipp = dict(j.get("ipp", {}))
         # The custom CLI may use (or move) the stitched scan: stitch before it
-        if self.local_stitch_queue and not simple_cli:
-            ipp["local_stitch_queue"] = self.local_stitch_queue
+        if self.stitch_queue_dir and not simple_cli:
+            ipp["stitch_queue"] = self.stitch_queue_dir
         snapshot = ipp.get("snapshot", False)
         quiet = ipp.get("quiet", snapshot)
 
@@ -208,6 +243,7 @@ class StitcherThread(CommandThreadBase, ArgusThread):
                     self.log(f"Process scan: completed {j['directory']}")
         else:
             self.log(f"Process scan: error on {j['directory']}")
+        return ok
 
 
 class QMotionThread(MotionThreadBase, ArgusThread):

@@ -404,7 +404,10 @@ class CSImageProcessor(threading.Thread):
 
     # was run_dir
     def process_dir(self, *args, **kwargs):
-        DirCSIP(self, *args, microscope=self.microscope, **kwargs).run()
+        """Returns the directory: it may have been renamed (QR code)"""
+        ip = DirCSIP(self, *args, microscope=self.microscope, **kwargs)
+        ip.run()
+        return ip.directory
 
     def run(self):
         if not self.running.is_set():
@@ -461,7 +464,7 @@ def process_dir(directory,
         ip = CSImageProcessor(nthreads=nthreads, microscope=microscope)
         ip.start()
         ip.ready.wait(1.0)
-        ip.process_dir(directory, *args, **kwargs)
+        return ip.process_dir(directory, *args, **kwargs)
     finally:
         if ip:
             ip.shutdown()

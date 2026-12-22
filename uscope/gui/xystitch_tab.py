@@ -9,6 +9,7 @@ with xystitch "Remote") are downloaded into their scan directory when done
 
 from uscope.gui.widgets import ArgusTab
 from uscope.threads import CommandThreadBase, ShutdownPhase, SimpleThread
+from uscope import stitch
 from uscope import xystitch
 
 from PyQt5.QtCore import *
@@ -96,6 +97,7 @@ class XystitchWorker(CommandThreadBase, SimpleThread):
             entry = registry.get(job["id"])
             if entry and entry.get("url") == client.url:
                 job["local_dir"] = entry["dir"]
+                self.update_receipt(job)
         ret["jobs"] = jobs
         self.active = any(job["state"] not in xystitch.FINAL_STATES
                           for job in jobs)
@@ -103,12 +105,34 @@ class XystitchWorker(CommandThreadBase, SimpleThread):
         if self.auto_download:
             self.download_finished(jobs)
 
+    def update_receipt(self, job):
+        """
+        The scan directory also tells what became of the job. Finished ones
+        are updated when downloaded
+        """
+        directory = job["local_dir"]
+        receipt = xystitch.receipt_read(directory)
+        if (receipt.get("job") != job["id"] or job["state"] == "uploading"
+                or receipt.get("state") == job["state"]
+                or receipt.get("results")):
+            return
+        try:
+            xystitch.receipt_update(directory,
+                                    state=job["state"],
+                                    error=job.get("error"),
+                                    reasons=job.get("reasons"),
+                                    time_end=job.get("finished"))
+        except OSError as e:
+            self.log(f"xystitch: job {job['id']}: {e}")
+
     def download_finished(self, jobs):
         for job in jobs:
             directory = job.get("local_dir")
             if (job["state"] not in ("done", "rejected") or not directory
                     or job["id"] in self.download_tried
-                    or not os.path.isdir(directory)):
+                    or not os.path.isdir(directory)
+                    # Ex: a local stitch writing to the same place
+                    or stitch.active(directory)):
                 continue
             receipt = xystitch.receipt_read(directory)
             # Sent again since: that job's results are the ones wanted

@@ -1,7 +1,9 @@
 #!/usr/bin/env -S uv run
 """Argus MainWindow constructed offscreen on mock-grbl: tab set and shutdown"""
 
+import json
 import os
+import shutil
 import tempfile
 import threading
 import time
@@ -20,7 +22,8 @@ import matplotlib
 
 matplotlib.use("Agg")
 
-from PyQt5.QtWidgets import QApplication, QMessageBox, QSizePolicy
+from PyQt5.QtWidgets import (QApplication, QFileDialog, QInputDialog,
+                             QMessageBox, QSizePolicy)
 
 from uscope.gui import video_sink
 
@@ -28,7 +31,8 @@ video_sink.setup_qt_platform()
 app = QApplication.instance() or QApplication([])
 
 from uscope import config as uconfig
-from uscope import local_stitch
+from uscope import stitch
+from uscope import stitch_queue
 from uscope.app.argus.main import MainWindow
 from uscope.planner import xy3p
 
@@ -202,96 +206,189 @@ class TestArgusGui(unittest.TestCase):
                              MAIN_TABS + (["Advanced"] if expert else []))
         self.assertIn("Stitching", mw.ac.tabs)
 
+    def make_scan(self, name, ippj, processed=True, root=None):
+        d = os.path.join(root or self.mw.ac.bc.get_scan_dir(), name)
+        os.makedirs(d)
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        with open(os.path.join(d, "uscan.json"), "w") as f:
+            json.dump({"status": "complete", "pconfig": {"ipp": ippj}}, f)
+        if processed:
+            open(os.path.join(d, "processing.json"), "w").close()
+        return d
+
+    def stitch_rows(self, check, timeout=20):
+        """Wait until the tab's {(scan, engine): state} fulfill check()"""
+        tab = self.mw.get_tab("Stitching")
+        tend = time.time() + timeout
+        while True:
+            app.processEvents()
+            rows = {(job["name"], job["engine"]): job["state"]
+                    for job in tab.jobs}
+            if check(rows):
+                return rows
+            self.assertLess(time.time(), tend, rows)
+            time.sleep(0.02)
+
+    def select_stitch(self, *keys):
+        tab = self.mw.get_tab("Stitching")
+        tab.table.clearSelection()
+        mode = tab.table.selectionMode()
+        tab.table.setSelectionMode(tab.table.MultiSelection)
+        for row, job in enumerate(tab.jobs):
+            if (job["name"], job["engine"]) in keys:
+                tab.table.selectRow(row)
+        tab.table.setSelectionMode(mode)
+        self.assertEqual(len(tab.selected_jobs()), len(keys))
+
     def test_stitching_tab(self):
         ac = self.mw.ac
+        a = self.make_scan("a", {"fiji_stitch": True, "xystitch": "local"})
+        b = self.make_scan("b", {"fiji_stitch": True})
+        self.make_scan("unmarked", {"cloud_stitch": False})
+        now = stitch.now()
+        output = os.path.join(a, "fiji", "stitched.tif")
+        os.makedirs(os.path.dirname(output))
+        open(output, "w").close()
+        stitch.record(a, "fiji", "done", started=now, ended=now,
+                      output=output)
+        stitch.record(b, "fiji", "failed", started=now, ended=now,
+                      error="out of\nmemory")
         tab = self.mw.show_tab("Stitching")
-        d = os.path.join(_TMP, "stitch_scan")
-        os.makedirs(d, exist_ok=True)
-
-        def job(name, state, **kwargs):
-            return dict(local_stitch.make_job("fiji", d, d, name=name),
-                        fn=name, state=state, **kwargs)
-
-        def text(row):
-            return [
+        self.assertEqual(
+            self.stitch_rows(lambda rows: len(rows) == 3), {
+                ("a", "fiji"): "done",
+                ("a", "xystitch-local"): "requested",
+                ("b", "fiji"): "failed",
+            })
+        text = {}
+        for row, job in enumerate(tab.jobs):
+            text[job["name"], job["engine"]] = [
                 tab.table.item(row, col).text()
                 for col in range(tab.table.columnCount())
             ]
+        self.assertEqual(text["a", "xystitch-local"],
+                         ["a", "xystitch local", "Not stitched", "", "", ""])
+        self.assertEqual(text["a", "fiji"][-1],
+                         os.path.join("fiji", "stitched.tif"))
+        self.assertEqual(text["b", "fiji"][2], "Failed")
+        self.assertEqual(text["b", "fiji"][-1], "out of memory")
 
-        now = time.time()
-        a = job("a", "running", started=now, elapsed=65)
-        b = job("b", "queued")
-        c = job("c", "done", started=now, elapsed=5,
-                output=os.path.join(d, "fiji"))
-        os.makedirs(c["output"], exist_ok=True)
-        e = job("e", "failed", started=0, elapsed=1, error="out of\nmemory")
-        with patch.object(ac.local_stitch_thread, "jobs") as jobs, \
-             patch.object(ac.local_stitch_thread, "cancel",
-                          return_value=True) as cancel:
-            jobs.return_value = [b]
-            tab.refresh()
-            self.assertEqual(text(0), ["b", "Fiji", "Queued", "", "", ""])
-            self.assertIn("0 running, 1 queued", tab.summary_label.text())
+        buttons = tab.job_buttons
+        with open(os.path.join(a, stitch.LOG_FN), "w") as f:
+            f.write("line 1\n")
+        self.select_stitch(("a", "fiji"))
+        self.assertTrue(buttons["Open result"].isEnabled())
+        self.assertFalse(buttons["Remove from queue"].isEnabled())
+        buttons["Show log"].click()
+        self.assertIn("line 1", tab.log_te.toPlainText())
+        with open(os.path.join(a, stitch.LOG_FN), "a") as f:
+            f.write("line 2\n")
+        tab.last_refresh = 0
+        tab._poll_misc()
+        self.assertIn("line 2", tab.log_te.toPlainText())
+        # Follows the job, not the row
+        tab.set_jobs(list(reversed(tab.jobs)))
+        self.assertEqual(tab.selected_job()["engine"], "fiji")
+        self.assertEqual(tab.selected_job()["name"], "a")
 
-            tab.table.selectRow(0)
-            jobs.return_value = [a, b, c, e]
-            ac.localStitchChanged.emit("Stitching a")
-            self.assertEqual(tab.table.rowCount(), 4)
-            self.assertEqual(text(0)[:3] + text(0)[4:],
-                             ["a", "Fiji", "Running", "1:05", ""])
-            self.assertEqual(text(2)[-1], "fiji")
-            self.assertEqual(text(3)[-1], "out of memory")
-            # Follows the job, not the row
-            self.assertEqual(tab.selected_job()["name"], "b")
-            buttons = tab.job_buttons
-            self.assertTrue(buttons["Remove from queue"].isEnabled())
-            self.assertFalse(buttons["Open result"].isEnabled())
-            self.assertFalse(buttons["Show log"].isEnabled())
-            buttons["Remove from queue"].click()
-            cancel.assert_called_once_with("b")
-
-            with open(os.path.join(d, local_stitch.LOG_FN), "w") as f:
-                f.write("line 1\n")
-            tab.table.selectRow(2)
-            self.assertFalse(buttons["Remove from queue"].isEnabled())
-            self.assertTrue(buttons["Open result"].isEnabled())
-            buttons["Show log"].click()
-            self.assertIn("line 1", tab.log_te.toPlainText())
-            with open(os.path.join(d, local_stitch.LOG_FN), "a") as f:
-                f.write("line 2\n")
-            tab.refresh()
-            self.assertIn("line 2", tab.log_te.toPlainText())
-            # Several at once, the ones it doesn't apply to are skipped
-            tab.table.selectAll()
-            self.assertFalse(buttons["Show log"].isEnabled())
-            with patch.object(ac.local_stitch_thread, "run_again",
-                              return_value=[(e, "busy")]) as again, \
-                 patch.object(QMessageBox, "question") as question, \
-                 patch.object(QMessageBox, "warning") as warning:
-                buttons["Run again"].click()
-                question.assert_not_called()
-                again.assert_called_once_with([c, e])
-                self.assertIn("e (Fiji): busy", warning.call_args[0][2])
-                again.reset_mock()
-                again.return_value = []
-                # Would replace a result
-                fn = local_stitch.output_path(c)
-                open(fn, "w").close()
-                question.return_value = QMessageBox.Cancel
-                buttons["Run again"].click()
-                self.assertIn(fn, question.call_args[0][2])
-                again.assert_not_called()
-                question.return_value = QMessageBox.Yes
-                buttons["Run again"].click()
-                again.assert_called_once()
-            jobs.return_value = [e, a, b, c]
-            tab.refresh()
-            self.assertEqual(len(tab.selected_jobs()), 4)
-            tab.table.selectRow(1)
-            self.assertFalse(buttons["Run again"].isEnabled())
+    def test_stitching_tab_launch(self):
+        """Local stitches of processed scans are queued right away"""
+        ac = self.mw.ac
+        tab = self.mw.show_tab("Stitching")
+        a = self.make_scan("a", {"fiji_stitch": True, "xystitch": "local"})
+        b = self.make_scan("b", {"fiji_stitch": True})
+        os.makedirs(os.path.join(b, "fiji"))
         tab.refresh()
-        self.assertEqual(tab.table.rowCount(), 0)
-        ac.localStitchChanged.emit("")
+        self.stitch_rows(lambda rows: len(rows) == 3)
+        engines = stitch.ENGINES
+        with patch.object(ac.local_stitch_thread, "run_one",
+                          side_effect=lambda *_args: time.sleep(0.05)), \
+             patch.object(engines["fiji"], "unavailable",
+                          return_value=None), \
+             patch.object(engines["xystitch-local"], "unavailable",
+                          return_value=None), \
+             patch.object(QMessageBox, "question") as question, \
+             patch.object(QMessageBox, "warning") as warning:
+            self.select_stitch(("a", "fiji"), ("a", "xystitch-local"))
+            tab.stitch_pb.click()
+            question.assert_not_called()
+            warning.assert_not_called()
+            self.stitch_rows(lambda rows: rows["a", "fiji"] == rows[
+                "a", "xystitch-local"] == "queued")
+            self.assertIn("2 queued", tab.summary_label.text())
+            # Already queued
+            self.select_stitch(("a", "fiji"))
+            tab.stitch_pb.click()
+            self.assertIn("a (Fiji): a stitch of this scan is",
+                          warning.call_args[0][2])
+            warning.reset_mock()
+
+            # Would replace a result
+            question.return_value = QMessageBox.Cancel
+            self.select_stitch(("b", "fiji"))
+            tab.stitch_pb.click()
+            self.assertIn(os.path.join(b, "fiji"), question.call_args[0][2])
+            self.assertFalse(stitch.active(b))
+            # With another engine than it was marked for
+            question.reset_mock()
+            tab.engine_cb.setCurrentIndex(
+                tab.engine_cb.findData("xystitch-local"))
+            tab.stitch_pb.click()
+            tab.engine_cb.setCurrentIndex(0)
+            question.assert_not_called()
+            self.stitch_rows(
+                lambda rows: rows.get(("b", "xystitch-local")) == "queued")
+
+            self.select_stitch(("a", "fiji"), ("a", "xystitch-local"),
+                               ("b", "xystitch-local"))
+            tab.job_buttons["Remove from queue"].click()
+            self.stitch_rows(lambda rows: "queued" not in rows.values())
+        self.assertEqual(
+            stitch_queue.queue_jobs(ac.local_stitch_thread.queue_dir), [])
+
+    def test_stitching_tab_other(self):
+        """Unprocessed, remote: not in the GUI. Any scan directory"""
+        ac = self.mw.ac
+        tab = self.mw.show_tab("Stitching")
+        c = self.make_scan("c", {"fiji_stitch": True}, processed=False)
+        elsewhere = self.make_scan("elsewhere", {}, root=_TMP)
+        with patch.object(ac.stitcher_thread, "stitch_scan_add") as add, \
+             patch.object(stitch.ENGINES["fiji"], "unavailable",
+                          return_value=None), \
+             patch.object(stitch.ENGINES["xystitch-remote"], "unavailable",
+                          return_value=None), \
+             patch.object(QFileDialog, "getExistingDirectory") as pick, \
+             patch.object(QInputDialog, "getItem") as item:
+            pick.return_value = c
+            tab.stitch_scan_pb.click()
+            item.assert_not_called()
+            add.assert_called_once_with(c, ["fiji"], cs_info=None)
+            self.stitch_rows(lambda rows: rows.get(("c", "fiji")) == "pending")
+
+            add.reset_mock()
+            pick.return_value = elsewhere
+            item.return_value = ("xystitch remote", False)
+            tab.stitch_scan_pb.click()
+            add.assert_not_called()
+            item.return_value = ("xystitch remote", True)
+            tab.stitch_scan_pb.click()
+            add.assert_called_once_with(elsewhere, ["xystitch-remote"],
+                                        cs_info=None)
+            self.stitch_rows(lambda rows: rows.get(
+                ("elsewhere", "xystitch-remote")) == "pending")
+
+    def test_scan_marked(self):
+        """Post-processing off: not marked for stitching"""
+        scan_widget = self.mw.panoramaTab.scan_widget
+        was_checked = scan_widget.stitch_gb.isChecked()
+        try:
+            for checked in (True, False):
+                scan_widget.stitch_gb.setChecked(checked)
+                pconfig = {}
+                scan_widget._update_pconfig(pconfig)
+                self.assertEqual(pconfig["ipp"]["post_process"], checked)
+        finally:
+            scan_widget.stitch_gb.setChecked(was_checked)
 
     def test_get_tab(self):
         for name in ("Main", "Panorama", "Calibrate", "ObjectiveEval",
@@ -373,8 +470,8 @@ class TestArgusGui(unittest.TestCase):
     def test_local_stitch_status(self):
         ac = self.mw.ac
         self.assertTrue(ac.local_stitch_thread.is_alive())
-        self.assertEqual(ac.stitcher_thread.local_stitch_queue,
-                         os.path.join(_TMP, "local_stitch"))
+        self.assertEqual(ac.stitcher_thread.stitch_queue_dir,
+                         os.path.join(_TMP, "stitch"))
         label = self.mw.panoramaTab.scan_widget.local_stitch_l
         self.assertTrue(label.isHidden())
         ac.localStitchChanged.emit("Stitching a (Fiji), 0 min")
@@ -387,13 +484,18 @@ class TestArgusGui(unittest.TestCase):
         from unittest.mock import patch
         ac = self.mw.ac
         with patch.object(ac.stitcher_thread, "imagep_add") as add:
-            with patch.object(ac.local_stitch_thread,
-                              "outstanding",
-                              return_value=True):
-                ac.stitch_add(_TMP, {"cloud_stitch": False})
-            add.assert_not_called()
-            ac.stitch_add(_TMP, {"cloud_stitch": False})
+            d = self.make_scan("outstanding", {})
+            ippj = {"cloud_stitch": False, "fiji_stitch": True}
+            ac.stitch_add(d, ippj)
             add.assert_called_once()
+            # Waiting for the processing
+            self.assertEqual(stitch.scan_status(d)["fiji"]["state"],
+                             "pending")
+            ac.stitch_add(d, ippj)
+            add.assert_called_once()
+            stitch.clear_pending(d)
+            ac.stitch_add(d, ippj)
+            self.assertEqual(add.call_count, 2)
 
     def try_close(self, unfinished, answer=None, window=None):
         """Returns (closed, shut down, dialog text or None)"""
@@ -424,7 +526,7 @@ class TestArgusGui(unittest.TestCase):
         self.assertIn("1 local stitch in progress (a)", text)
         self.assertIn("2 local stitches queued", text)
         self.assertIn("continues in the background", text)
-        self.assertIn("utils/local_stitch.py", text)
+        self.assertIn("utils/stitch.py queue --run", text)
 
         closed, shutdown, text = self.try_close((None, [b]), QMessageBox.Yes)
         self.assertTrue(closed)

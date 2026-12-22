@@ -170,6 +170,11 @@ def local_status(scan_dir):
     return read_json(os.path.join(scan_dir, OUT_DIR, STATUS_FN))
 
 
+def is_local_job(scan_dir):
+    """Is <scan>/xystitch/ from stitch_local(), not download_remote()?"""
+    return os.path.exists(os.path.join(scan_dir, OUT_DIR, "job.json"))
+
+
 def init_job(job_dir, inputs, name, options):
     """
     Same as xy-job init, but only with the files xystitch should see

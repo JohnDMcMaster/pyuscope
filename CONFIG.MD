@@ -48,6 +48,18 @@ Stitch options for both (see xystitch remote.md):
         }
     }
 
+## Stitching scans
+
+Post-processing stitches a scan with the engines selected when it was taken. To stitch it later, or again: Panorama => Stitching, or
+
+    utils/stitch.py list
+    utils/stitch.py run [--engine fiji|xystitch-local|xystitch-remote|cloudstitch] [--again] [--now|--queue] SCAN...
+    utils/stitch.py queue [--run]
+
+`list` shows recent scans marked for stitching and the state of each engine. `run` uses the engines the scan was marked for unless given, local ones are run right away or left to Argus (`--queue`). `queue --run` runs what Argus still had queued
+
+Results, log (`stitch.log`) and the state of each engine (`stitch.json`) are in the scan directory. `<data dir>/stitch/` is only the queue of local stitches: nothing else is lost if it is deleted
+
 ## Write local image viewer
 
     {

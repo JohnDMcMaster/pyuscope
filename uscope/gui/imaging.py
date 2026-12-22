@@ -1569,7 +1569,10 @@ class PanoramaScanWidget(AWidget):
 
     def _update_pconfig(self, pconfig):
         # Serialized into cs_auto.py CLI option
-        self.update_ippj(pconfig.setdefault("ipp", {}))
+        ippj = pconfig.setdefault("ipp", {})
+        self.update_ippj(ippj)
+        # Was the scan marked for stitching? See uscope/stitch.py
+        ippj["post_process"] = self.stitch_gb.isChecked()
 
     def _cache_save(self, cachej):
         # Shared with ImagingTaskWidget
