@@ -3,9 +3,7 @@
 import contextlib
 import time
 
-# Display names of the camera's own auto exposure on cameras where
-# get_auto_exposure() is the software one
-CAMERA_AUTO_EXPOSURE = ("Auto Exposure", "Auto Exposure (HW)")
+from uscope.imager.properties import CAMERA_AUTO_EXPOSURE
 
 
 class CalContext:

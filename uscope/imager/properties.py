@@ -31,6 +31,7 @@ Front ends observe changes with add_listener()
 
 from collections import OrderedDict
 import threading
+import time
 
 import piexif
 
@@ -62,6 +63,10 @@ enum  v4l2_exposure_auto_type {
 Cameras seen so far only do manual (1) and aperture priority (3)
 """
 V4L2_AUTO_EXPOSURE_VAL = 3
+
+# Display names of a camera's own auto exposure on cameras where
+# get_auto_exposure_disp_property() is the software one (ex: HY-800B)
+CAMERA_AUTO_EXPOSURE = ("Auto Exposure", "Auto Exposure (HW)")
 
 
 class V4L2AutoExposureConverter:
@@ -147,6 +152,9 @@ class ImagerProperties:
 
     groups: {group_name: [property config, ...]}
     """
+    # HY-800B: brightness wanders this long (s) after turning it off
+    AUTO_EXPOSURE_OFF_SETTLE = 3.0
+
     def __init__(self, session, plugin=None, groups=None):
         self.session = session
         self.microscope = session.microscope
@@ -532,9 +540,12 @@ class ImagerProperties:
         Restore properties after the device was re-opened
         Assumes that only disp properties are needed
         """
-        for disp_name, disp_val in prop_cache["disp"].items():
-            if disp_name in self.disp2prop:
-                self.disp_prop_write(disp_name, disp_val)
+        disp = prop_cache["disp"]
+        # First: exposure writes don't stick while the camera's is on
+        names = self.auto_exposure_disp_properties() + list(disp)
+        for name in dict.fromkeys(names):
+            if name in disp and name in self.disp2prop:
+                self.disp_prop_write(name, disp[name])
 
     def capture_format_changed(self, fmt):
         """
@@ -553,11 +564,60 @@ class ImagerProperties:
     def get_auto_exposure_disp_property(self):
         return None
 
+    def auto_exposure_disp_properties(self):
+        """
+        Every auto exposure of this camera: the camera's own and pyuscope's
+        """
+        names = (self.get_auto_exposure_disp_property(), *CAMERA_AUTO_EXPOSURE)
+        return [name for name in dict.fromkeys(names) if name in self.disp2prop]
+
+    def auto_exposure_state(self):
+        """
+        {disp_name: enabled} of every auto exposure, read from the camera
+        """
+        return {
+            name: bool(self.disp_prop_read(name))
+            for name in self.auto_exposure_disp_properties()
+        }
+
     def auto_exposure_enabled(self):
-        disp = self.get_auto_exposure_disp_property()
-        if disp is None or disp not in self.disp2prop:
-            return False
-        return bool(self.disp_prop_read(disp))
+        return any(self.auto_exposure_state().values())
+
+    def lock_exposure(self, exposure=None):
+        """
+        Every auto exposure off and a fixed exposure (None: the camera's
+        manual setting), clamped to the camera's range
+        Returns the exposure, None if the camera has no exposure control
+        Raises RuntimeError if the camera reads back anything else
+        """
+        was_on = self.auto_exposure_enabled()
+        self.set_disp_properties(
+            {name: False
+             for name in self.auto_exposure_disp_properties()})
+        disp = self.get_exposure_disp_property()
+        if disp in self.disp2prop:
+            if exposure is None:
+                exposure = self.disp_prop_read(disp)
+            prop = self.disp2prop[disp]
+            exposure = min(max(int(round(exposure)), prop["min"]), prop["max"])
+            # Written even if unchanged: until then the HY-800B stays at the
+            # exposure its auto exposure had, whatever the control reads
+            self.set_disp_properties({disp: exposure})
+            if was_on:
+                time.sleep(self.AUTO_EXPOSURE_OFF_SETTLE)
+                # A software auto exposure step may have been in progress
+                self.set_disp_properties({disp: exposure})
+            got = self.disp_prop_read(disp)
+            # Some cameras round to their own steps
+            if abs(got - exposure) > max(1, 0.02 * exposure):
+                raise RuntimeError(
+                    f"{disp} reads {got} after setting {exposure}")
+        else:
+            exposure = None
+        on = [k for k, v in self.auto_exposure_state().items() if v]
+        if on:
+            raise RuntimeError(f"Can't turn off {', '.join(on)}")
+        return exposure
 
     def auto_color_enabled(self):
         return False
