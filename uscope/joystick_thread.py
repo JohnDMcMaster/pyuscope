@@ -45,10 +45,3 @@ class JoystickThreadBase:
             except Exception as e:
                 self.log('WARNING: joystick thread crashed: %s' % str(e))
                 traceback.print_exc()
-
-
-class SimpleJoystickThread(JoystickThreadBase, threading.Thread):
-    def __init__(self, microscope):
-        threading.Thread.__init__(self)
-        self.daemon = True
-        JoystickThreadBase.__init__(self, microscope)

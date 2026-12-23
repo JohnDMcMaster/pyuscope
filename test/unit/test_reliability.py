@@ -41,7 +41,7 @@ from uscope.motion.hal import (AxisExceeded, MotionAlarm, MotionCritical,
 from uscope.motion.thread import SimpleMotionThread
 from uscope.threads import CommandThreadDead
 from uscope.planner.planner_util import microscope_to_planner_config, get_objective, get_planner
-from uscope.planner.plugins import PlannerStacker, PointGenerator3P
+from uscope.planner.plugins import PlannerStacker
 
 
 def quiet_log(msg="", *args, **kwargs):

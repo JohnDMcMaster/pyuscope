@@ -72,7 +72,6 @@ class HeadlessSession(SessionGeometry):
         self.bc = get_bc()
         self.microscope = Microscope(name=microscope_name,
                                      make_motion=False,
-                                     make_imager=False,
                                      configure=False,
                                      log=self.log)
         self.usc = self.microscope.usc

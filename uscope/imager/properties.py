@@ -750,21 +750,17 @@ class GstImagerProperties(ImagerProperties):
 
 class V4L2ImagerProperties(ImagerProperties):
     """
-    Acts on the v4l2src file descriptor directly via the v4l2 API
+    Acts on the camera directly via the v4l2 API
     """
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.control_rw = None
         self.all_controls = set()
 
-    def fd(self):
-        return self.session.vidpip.source.get_property("device-fd")
-
     def setup(self):
         from uscope import v4l2_util
-        self.control_rw = v4l2_util.get_control_rw(
-            self.fd(),
-            dev_name=self.session.vidpip.source.get_property("device"))
+        self.control_rw = v4l2_util.V4L2Controls(
+            self.session.vidpip.source.get_property("device"))
         self.all_controls = set(self.control_rw.ctrls())
         self.all_controls.update(set(self.virtual_properties.keys()))
         super().setup()

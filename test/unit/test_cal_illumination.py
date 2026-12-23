@@ -130,7 +130,6 @@ def make_plugin(imager, logs=None):
     if uconfig.usc is None:
         Microscope(name="mock-grbl",
                    log=lambda *a, **k: None,
-                   make_imager=False,
                    hardware=False)
     plugin = CorrectFF1Plugin(log=(logs.append if logs is not None else
                                    lambda s: None))
@@ -563,7 +562,6 @@ class TestTurnedOff(unittest.TestCase):
         uconfig.usc = None
         self.microscope = Microscope(name="mock-grbl",
                                      log=lambda *a, **k: None,
-                                     make_imager=False,
                                      hardware=False)
         self.imager = self.microscope.usc.imager
         store = self.store = self.microscope.cal_store
@@ -641,7 +639,6 @@ class TestScope(unittest.TestCase):
         uconfig.usc = None
         self.microscope = Microscope(name="mock-grbl",
                                      log=lambda *a, **k: None,
-                                     make_imager=False,
                                      hardware=False)
 
     def test_scope_has_format(self):

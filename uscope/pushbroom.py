@@ -19,7 +19,6 @@ import math
 import threading
 import time
 
-import numpy as np
 
 # Vibration from the move to the start of a row
 TSETTLE = 0.2

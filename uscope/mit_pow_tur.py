@@ -154,7 +154,7 @@ def main():
     parser = argparse.ArgumentParser(description="Mitutoyo power turret")
     parser.add_argument("--port")
     add_bool_arg(parser, "--verbose", default=False, help="Verbose output")
-    args = parser.parse_args()
+    parser.parse_args()
 
     mp = MitutoyoPower()
     print("Clearning error...")

@@ -2737,14 +2737,6 @@ def wcs_pad_str(s):
     return tobytes(s)
 
 
-def wcs_pad_bytes(s):
-    assert len(s) <= WCS_STR_LEN
-
-    if len(s) < WCS_STR_LEN:
-        s = s + (b" " * (WCS_STR_LEN - len(s)))
-    return s
-
-
 def grbl_delete_meta(gs):
     write_wcs_vals(gs, WCS_COMMENT, (0, 0, 0))
     write_wcs_vals(gs, WCS_SN, (0, 0, 0))

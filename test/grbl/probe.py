@@ -14,7 +14,7 @@ def main():
     add_bool_arg(parser, "--verbose", default=False, help="Verbose output")
     args = parser.parse_args()
 
-    grbl = GRBL(verbose=args.verbose)
+    GRBL(verbose=args.verbose)
     print("Open ok")
 
 

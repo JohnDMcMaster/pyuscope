@@ -44,7 +44,6 @@ class TestObjectivesGui(unittest.TestCase):
         uconfig.usc = None
         self.m = Microscope(name="mock-grbl",
                             log=lambda *a, **k: None,
-                            make_imager=False,
                             hardware=False)
         self.db = self.m.usc.bc.objective_db
         if os.path.exists(self.db.user_fn):

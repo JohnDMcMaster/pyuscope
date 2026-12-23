@@ -2,7 +2,6 @@ from uscope.config import get_bc, get_usc
 from uscope.motion.plugins import get_motion_hal, configure_motion_hal
 from uscope.kinematics import Kinematics
 from uscope.objective import MicroscopeObjectives, ObjectiveState
-from uscope.imager import gst
 from uscope.motion.grbl import grbl_mconfig
 from uscope.subsystem import NoSuchFunction
 from uscope import app_log
@@ -118,14 +117,12 @@ class Microscope:
         serial=None,
         mconfig=None,
         imager=None,
-        make_imager=True,
         kinematics=None,
         make_kinematics=True,
         motion=None,
         make_motion=True,
         joystick=None,
         make_joystick=True,
-        imager_cli=False,
         auto=True,
         virtual=False,
     ):
@@ -166,20 +163,10 @@ class Microscope:
 
         if not auto or virtual:
             make_motion = False
-            make_imager = False
             make_kinematics = False
 
         self.statistics = MicroscopeStatistics(self)
 
-        if imager is None and imager_cli and make_imager:
-            # 2024-03: GstCLIImager was disabled during the imager plugin
-            # refactor. Fail clearly rather than with an AttributeError
-            if not hasattr(gst, "get_cli_imager_by_config"):
-                raise NotImplementedError(
-                    "CLI (non-GUI) gstreamer imager is not currently supported. "
-                    "Pass imager= explicitly or use make_imager=False")
-            imager = gst.get_cli_imager_by_config(usc=self.usc,
-                                                  microscope=self)
         self.imager = imager
         if self.imager is not None:
             self.imager.microscope = self
@@ -530,10 +517,6 @@ class Microscope:
         return ret
 
 
-def get_cli_microscope(name=None):
-    return Microscope(imager_cli=True, name=name)
-
-
 def get_mconfig(name=None, serial=None, mconfig=None):
     if mconfig is None:
         mconfig = {}
@@ -557,11 +540,4 @@ def get_microscope_for_motion(name=None):
     """
     Create a microscope for given microscope configuration without the imager
     """
-    return Microscope(name=name, make_motion=True, make_imager=False)
-
-
-def get_microscope_for_imager(name=None):
-    """
-    Create a microscope for given microscope configuration without the motion
-    """
-    return Microscope(name=name, make_motion=False, make_imager=True)
+    return Microscope(name=name, make_motion=True)

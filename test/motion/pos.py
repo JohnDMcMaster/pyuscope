@@ -12,7 +12,6 @@ def main():
 
     # Motion only: no camera needed
     microscope = Microscope(name=args.microscope,
-                            make_imager=False,
                             make_kinematics=False)
     try:
         pos = microscope.motion.pos()

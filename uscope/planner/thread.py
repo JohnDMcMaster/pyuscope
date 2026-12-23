@@ -6,7 +6,6 @@ plannerj: planner configuration JSON. Written to disk
 """
 
 from uscope.planner.planner_util import get_planner
-from uscope.threads import SimpleThread
 
 
 class PlannerThreadBase:
@@ -45,11 +44,3 @@ class PlannerThreadBase:
         self.planner = get_planner(log=self.log, **self.planner_args)
         self.planner.register_progress_callback(self.progress_cb)
         self.planner.run()
-
-
-class SimplePlannerThread(PlannerThreadBase, SimpleThread):
-    def __init__(self, planner_args, progress_cb):
-        SimpleThread.__init__(self)
-        PlannerThreadBase.__init__(self,
-                                   planner_args=planner_args,
-                                   progress_cb=progress_cb)

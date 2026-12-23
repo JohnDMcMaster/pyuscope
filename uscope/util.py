@@ -91,26 +91,6 @@ def hexdump(data, label=None, indent='', address_width=8, f=sys.stdout):
         f.write((" " * (bytes_per_row - real_data)) + "|\n")
 
 
-def str2hex(buff, prefix='', terse=True):
-    if len(buff) == 0:
-        return '""'
-    buff = bytearray(buff)
-    ret = ''
-    if terse and len(buff) > 16:
-        ret += '\n'
-    for i in range(len(buff)):
-        if i % 16 == 0:
-            if i != 0:
-                ret += '" \\\n'
-            if len(buff) <= 16:
-                ret += '"'
-            if not terse or len(buff) > 16:
-                ret += '%s"' % prefix
-
-        ret += "\\x%02X" % (buff[i], )
-    return ret + '"'
-
-
 def where(pos=1):
     # 0 represents this line
     # 1 represents line at caller
@@ -118,93 +98,6 @@ def where(pos=1):
     frame = callerframerecord[0]
     info = inspect.getframeinfo(frame)
     print('%s.%s():%d' % (info.filename, info.function, info.lineno))
-
-
-# Print timestamps in front of all output messages
-class IOTimestamp(object):
-    def __init__(self, obj=sys, name='stdout'):
-        self.obj = obj
-        self.name = name
-
-        self.fd = obj.__dict__[name]
-        obj.__dict__[name] = self
-        self.nl = True
-
-    def __del__(self):
-        if self.obj:
-            self.obj.__dict__[self.name] = self.fd
-
-    def flush(self):
-        self.fd.flush()
-
-    def write(self, data):
-        parts = data.split('\n')
-        for i, part in enumerate(parts):
-            if i != 0:
-                self.fd.write('\n')
-            # If last bit of text is just an empty line don't append date until text is actually written
-            if i == len(parts) - 1 and len(part) == 0:
-                break
-            if self.nl:
-                self.fd.write('%s: ' % utcnow().isoformat())
-            self.fd.write(part)
-            # Newline results in n + 1 list elements
-            # The last element has no newline
-            self.nl = i != (len(parts) - 1)
-
-
-# Log file descriptor to file
-class IOLog(object):
-    def __init__(self,
-                 obj=sys,
-                 name='stdout',
-                 out_fn=None,
-                 out_fd=None,
-                 mode='a',
-                 shift=False,
-                 multi=False):
-        if not multi:
-            if out_fd:
-                self.out_fd = out_fd
-            else:
-                self.out_fd = open(out_fn, 'w')
-        else:
-            # instead of jamming logs together, shift last to log.txt.1, etc
-            if shift and os.path.exists(out_fn):
-                i = 0
-                while True:
-                    dst = out_fn + '.' + str(i)
-                    if os.path.exists(dst):
-                        i += 1
-                        continue
-                    shutil.move(out_fn, dst)
-                    break
-
-            hdr = mode == 'a' and os.path.exists(out_fn)
-            self.out_fd = open(out_fn, mode)
-            if hdr:
-                self.out_fd.write('*' * 80 + '\n')
-                self.out_fd.write('*' * 80 + '\n')
-                self.out_fd.write('*' * 80 + '\n')
-                self.out_fd.write('Log rolled over\n')
-
-        self.obj = obj
-        self.name = name
-
-        self.fd = obj.__dict__[name]
-        obj.__dict__[name] = self
-        self.nl = True
-
-    def __del__(self):
-        if self.obj:
-            self.obj.__dict__[self.name] = self.fd
-
-    def flush(self):
-        self.fd.flush()
-
-    def write(self, data):
-        self.fd.write(data)
-        self.out_fd.write(data)
 
 
 """
@@ -373,46 +266,6 @@ def mkdir_p(path):
             pass
         else:
             raise
-
-
-def drange(start, stop, step, inclusive=False):
-    """
-    range function with double argument
-    """
-    r = start
-    if inclusive:
-        while r <= stop:
-            yield r
-            r += step
-    else:
-        while r < stop:
-            yield r
-            r += step
-
-
-def drange_at_least(start, stop, step):
-    """Guarantee max is in the output"""
-    r = start
-    while True:
-        yield r
-        if r > stop:
-            break
-        r += step
-
-
-def drange_tol(start, stop, step, delta=None):
-    """
-    tolerance drange
-    in output if within a delta
-    """
-    if delta is None:
-        delta = step * 0.05
-    r = start
-    while True:
-        yield r
-        if r > stop:
-            break
-        r += step
 
 
 def time_str(delta):

@@ -133,7 +133,6 @@ def main():
         shutil.rmtree(args.out)
     os.mkdir(args.out)
 
-    scan_json_fn = args.scan_json
     if args.roi:
         x0, y0, x1, y1 = [float(x) for x in args.roi.split(",")]
         x1full = x1 + img_width_mm

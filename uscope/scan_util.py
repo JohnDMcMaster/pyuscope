@@ -36,26 +36,9 @@ def out_dir_config_to_dir(j, parent):
         return fn_full
 
 
-def iindex_filename_key(filename):
-    filename = os.path.basename(filename)
-    return filename.split(".")[0]
-
-
 def is_tif_scan(working_dir):
     fns = glob.glob(working_dir + "/*.tif")
     return bool(fns)
-
-
-def reduce_iindex_filename(filename, remove_key):
-    """
-    Given a list of shared filenames, return the next base filename
-    ex: 
-    filenames: c000_r002_z00.jpg, c000_r002_z01.jpg, c000_r002_z02.jpg
-    remove_key: stack
-    return: c000_r002
-    """
-    parsed = iindex_parse_fn(filename)
-    return unkey_fn_prefix(parsed, remove_key)
 
 
 def unkey_fn_prefix(filev, remove_key):

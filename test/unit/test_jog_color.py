@@ -8,7 +8,6 @@ Run with QT_QPA_PLATFORM=offscreen
 
 import unittest
 
-from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import QApplication, QHBoxLayout, QLineEdit, QStyleFactory, QWidget
 

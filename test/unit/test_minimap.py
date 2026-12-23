@@ -3,7 +3,6 @@
 Stage minimap canvas / coordinate logic (no Qt)
 """
 
-import math
 import unittest
 
 import numpy as np

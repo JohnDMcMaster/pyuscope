@@ -163,17 +163,3 @@ class ManagedTempDir(ManagedTempFile):
         # Ignore if it was never created
         except OSError:
             print('WARNING: failed to delete temp dir: %s' % self.file_name)
-
-
-class TempFileSet:
-    def __init__(self, prefix=None):
-        if not prefix:
-            prefix = TempFile.default_prefix()
-        self.prefix = prefix
-        self.files = []
-
-    def get_file(self):
-        pass
-
-    def get_dir(self):
-        pass

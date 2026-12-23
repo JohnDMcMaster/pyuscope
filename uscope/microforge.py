@@ -269,10 +269,6 @@ def default_params(name="my-microscope", source="gst-toupcamsrc"):
     return ret
 
 
-def _float(v):
-    return None if v is None else float(v)
-
-
 def build(params):
     """
     Return (usj, comments)

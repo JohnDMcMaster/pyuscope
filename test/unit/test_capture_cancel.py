@@ -11,7 +11,7 @@ from unittest import mock
 
 from uscope import gst_util
 from uscope.gst_util import CaptureSink, CaptureRequest
-from uscope.imager.gst import ImageTimeout
+from uscope.imager.imager import ImageTimeout
 from uscope.imager.gst_imager import GstImager
 
 W, H = 4, 2

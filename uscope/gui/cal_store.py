@@ -646,7 +646,6 @@ class CalibrationTab(ArgusTab):
     def _reload_files(self):
         store = self._store()
         store.load()
-        store.migrate_crop_pixels()
         store.notify([e.key for e in store.entries()])
 
     def _open_folder(self):

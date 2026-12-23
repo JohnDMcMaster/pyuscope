@@ -1818,10 +1818,6 @@ class PC:
         return float(self.j["imager"]["x_view"])
 
 
-def validate_pconfig(pj, strict=False):
-    pass
-
-
 class GUI:
     # Relative to the package, not CWD: argus may be launched from anywhere
     assets_dir = os.path.join(os.path.dirname(os.path.realpath(__file__)),

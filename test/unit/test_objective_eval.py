@@ -435,7 +435,7 @@ class TestJob(unittest.TestCase):
             self.assertIn("pos", rec)
             self.assertIn("focus_score_norm", rec)
         # Sweep frames are crops
-        w, h = m["imager"]["width"], m["imager"]["height"]
+        w, _h = m["imager"]["width"], m["imager"]["height"]
         arr = analysis.load_image(run.abspath(sweep[0]))
         self.assertEqual(arr.shape[1], sweep[0]["roi"][2])
         self.assertLess(arr.shape[1], w)

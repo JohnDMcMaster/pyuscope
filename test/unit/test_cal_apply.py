@@ -19,7 +19,6 @@ class TestCalApply(unittest.TestCase):
         uconfig.usc = None
         m = Microscope(name="mock-grbl",
                        log=lambda *a, **k: None,
-                       make_imager=False,
                        hardware=False)
         m.cal_store._user = []
         if m.cal_store.path and os.path.exists(m.cal_store.path):

@@ -6,7 +6,6 @@ import json
 def run(in_fn=None, show=True):
     if in_fn is None:
         in_fn = "data/profile.jl"
-    header = None
     ys_virtual_memory = []
     ys_rss = []
     x0 = None
@@ -14,7 +13,7 @@ def run(in_fn=None, show=True):
     for l in open(in_fn):
         j = json.loads(l)
         if j["type"] == "profile.header":
-            header = j
+            pass
         elif j["type"] == "profile.poll":
             if x0 is None:
                 x0 = j["time"]

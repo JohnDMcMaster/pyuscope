@@ -17,7 +17,7 @@ from PIL import Image
 
 from uscope.gst_util import CaptureSink
 from uscope.gui import imager as gui_imager
-from uscope.imager.gst import ImageTimeout
+from uscope.imager.imager import ImageTimeout
 from uscope.imager.gst_imager import GstImager
 from uscope.imager.thread import SimpleImagerControlThread
 from uscope.threads import (CommandThreadBase, CommandThreadDead,

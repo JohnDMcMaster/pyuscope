@@ -13,7 +13,7 @@ import numpy as np
 from PIL import Image
 
 from uscope.imager import camera_hold as camera_hold_mod
-from uscope.imager.camera_hold import CameraHold, binned_resolutions, camera_hold
+from uscope.imager.camera_hold import binned_resolutions, camera_hold
 
 # lip-vm2 HY-800B: 16:9 modes are binned, 4:3 modes and 2560x1440 are sensor crops
 LIP_VM2 = [(3840, 2160), (2592, 1944), (2560, 1440), (1920, 1080),

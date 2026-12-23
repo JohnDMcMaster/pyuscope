@@ -375,12 +375,11 @@ def pocket_lr(x, y, w, h, finishes=1, finish_only=False):
         xl_uf = xl + finish
         xr_uf = xr - finish
         yu_uf = yu + finish
-        yl_uf = yl - finish
+        yl - finish
     else:
         xl_uf = xl
         xr_uf = xr
         yu_uf = yu
-        yl_uf = yl
 
     line()
     comment("chain to lower right corner")

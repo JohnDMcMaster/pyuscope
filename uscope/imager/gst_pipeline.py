@@ -71,10 +71,6 @@ class GstImagerPipeline:
                                                  source_name=self.source_name)
         # Sizes below depend on the selected resolution
         self.imager_aplugin.configure_resolution(log=self.log)
-        # Pixel crops that couldn't be converted before the camera was probed
-        store = getattr(self.microscope, "cal_store", None)
-        if store is not None:
-            store.migrate_crop_pixels()
         self.incoming_w, self.incoming_h = self.usc.imager.cropped_wh()
         self.capture_sink = CaptureSink(session=session,
                                         width=self.incoming_w,

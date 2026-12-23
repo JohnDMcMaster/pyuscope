@@ -6,7 +6,6 @@ Pixel scale (um / pixel) following the camera resolution
 
 import contextlib
 import glob
-import json
 import os
 import shutil
 import tempfile
@@ -643,95 +642,11 @@ class TestUsableAreaCrop(unittest.TestCase):
         self.assertEqual(ds.manifest["params"]["from"], ff.path)
 
 
-class TestStoreMigration(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.mkdtemp()
-        self.fn = os.path.join(self.tmp, "calibration.j5")
-
-    def tearDown(self):
-        shutil.rmtree(self.tmp)
-
-    def test_migrate(self):
-        # Measured at a known resolution (dataset manifest)
-        ds_dir = os.path.join(self.tmp, "session", "usable_area")
-        os.makedirs(ds_dir)
-        with open(os.path.join(ds_dir, "manifest.json"), "w") as f:
-            json.dump({"imager": {"width": 2736, "height": 1824}}, f)
-        store = CalStore(self.fn)
-        store.set(
-            CalEntry(key="imager.crop_pixels",
-                     value={
-                         "top": 400,
-                         "bottom": 400,
-                         "left": 1296,
-                         "right": 1296
-                     }))
-        store.set(
-            CalEntry(key="imager.crop_pixels",
-                     value={
-                         "top": 0,
-                         "bottom": 0,
-                         "left": 684,
-                         "right": 684
-                     },
-                     scope={"objective": "10X"},
-                     source="session/usable_area"))
-
-        store = CalStore(self.fn)
-        store.load()
-        self.assertEqual(store.migrate_crop_pixels(default_wh=(5440, 3648)),
-                         2)
-        default = store.find_exact("imager.crop_fractions", {})
-        self.assertEqual(
-            crop.fractions_to_pixels(default.value, (5440, 3648)), {
-                "top": 400,
-                "bottom": 400,
-                "left": 1296,
-                "right": 1296
-            })
-        override = store.find_exact("imager.crop_fractions",
-                                    {"objective": "10X"})
-        self.assertEqual(override.value["left"], 0.25)
-        self.assertEqual(override.source, "session/usable_area")
-        # Old entries kept but disabled
-        for scope in ({}, {"objective": "10X"}):
-            old = store.find_exact("imager.crop_pixels", scope)
-            self.assertIsNotNone(old)
-            self.assertFalse(old.enabled)
-        self.assertIsNone(store.get("imager.crop_pixels", {"objective": "10X"}))
-
-        # Saved and idempotent
-        store = CalStore(self.fn)
-        store.load()
-        self.assertEqual(store.migrate_crop_pixels(default_wh=(5440, 3648)),
-                         0)
-        self.assertEqual(
-            len([
-                e for e in store.entries()
-                if e.key == "imager.crop_fractions"
-            ]), 2)
-        # Old entry re-enabled by hand: disabled again, new entry kept
-        store.set_enabled("imager.crop_pixels", {}, True)
-        self.assertEqual(store.migrate_crop_pixels(default_wh=(100, 100)), 1)
-        self.assertEqual(
-            store.find_exact("imager.crop_fractions", {}).value, default.value)
-        self.assertFalse(store.find_exact("imager.crop_pixels", {}).enabled)
-
-    def test_unknown_resolution(self):
-        store = CalStore(self.fn)
-        store.set(CalEntry(key="imager.crop_pixels", value={"left": 10}))
-        self.assertEqual(store.migrate_crop_pixels(), 0)
-        self.assertTrue(store.find_exact("imager.crop_pixels", {}).enabled)
-        self.assertEqual(store.migrate_crop_pixels(default_wh=(1000, 1000)),
-                         1)
-
-
 class TestPixelScale(unittest.TestCase):
     def setUp(self):
         uconfig.usc = None
         self.m = Microscope(name="mock-grbl",
                             log=lambda *a, **k: None,
-                            make_imager=False,
                             hardware=False)
         store = self.m.cal_store
         store._user = []

@@ -4,8 +4,6 @@ slide positions, sequence options, then the capture job in the background
 The captures and analysis are in uscope/objective_eval (Qt free)
 """
 
-import os
-import traceback
 
 from PyQt5.QtCore import pyqtSignal
 from PyQt5.QtWidgets import (

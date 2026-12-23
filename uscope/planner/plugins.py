@@ -169,33 +169,6 @@ Sample class showing the basics of a point generator plugin
 """
 
 
-class SamplePointGenerator(PlannerPlugin):
-
-    def __init__(self, planner):
-        super().__init__(planner=planner)
-        self.rows = 2
-        self.cols = 3
-        self.x_step = 1.0
-        self.y_step = 0.8
-
-    def images_expected(self):
-        return self.rows * self.cols
-
-    def iterate(self, state):
-        for row in range(self.rows):
-            for col in range(self.cols):
-                self.motion.move_absolute({
-                    'x': col * self.x_step,
-                    'y': row * self.y_step
-                })
-
-                modifiers = {
-                    "filename_part": f"r{row}_c{col}",
-                }
-                replace_keys = {}
-                yield modifiers, replace_keys
-
-
 def log_scan_xy_begin(self):
     # A true useful metric of efficieny loss is how many extra pictures we had to take
     # Maybe overhead is a better way of reporting it

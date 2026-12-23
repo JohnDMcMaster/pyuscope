@@ -24,7 +24,6 @@ class TestColorPipeline(unittest.TestCase):
         uconfig.usc = None
         self.m = Microscope(name="mock-grbl",
                             log=lambda *a, **k: None,
-                            make_imager=False,
                             hardware=False)
         self.store = self.m.cal_store
         self.store._user = []

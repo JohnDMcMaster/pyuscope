@@ -49,7 +49,6 @@ def write_ff_cal():
     uconfig.usc = None
     m = Microscope(name="mock-grbl",
                    log=lambda *a, **k: None,
-                   make_imager=False,
                    hardware=False)
     w, h = m.usc.imager.final_wh()
     yy, xx = np.mgrid[0:h, 0:w]
@@ -202,7 +201,7 @@ class TestFFOnce(unittest.TestCase):
             configj = dict(configj,
                            write_html_viewer=False,
                            keep_intermediates=False)
-            ip.process_dir(d, upload=False, configj=configj, verbose=False)
+            ip.process_dir(d, configj=configj, verbose=False)
         finally:
             ip.shutdown()
         fns = glob.glob(os.path.join(d, "c*_r*.jpg"))

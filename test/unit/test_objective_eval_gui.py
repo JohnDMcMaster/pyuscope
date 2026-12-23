@@ -59,7 +59,6 @@ class TestObjectiveEvalGui(unittest.TestCase):
         uconfig.usc = None
         self.m = Microscope(name="mock-grbl",
                             log=lambda *a, **k: None,
-                            make_imager=False,
                             hardware=False)
         self.m.cal_store._user = []
         self.m.cal_store._factory = []
