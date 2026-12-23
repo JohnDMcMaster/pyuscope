@@ -107,10 +107,9 @@ Your own engines: `<script dir>/stitch_engines/*.py`, see `examples/stitch_engin
 
 Stacks are merged with enfuse. [ShineStacker](https://github.com/lucalista/shinestacker) can be used instead, installed in its own environment (over 1 GB):
 
-    uv venv --python 3.12 ~/shinestacker
-    uv pip install --python ~/shinestacker/bin/python shinestacker
+    ./install_shinestacker.sh
 
-`~/shinestacker` is found automatically, elsewhere:
+This installs to `/opt/shinestacker`, which is found automatically. Installed elsewhere:
 
     {
         "shinestacker": {

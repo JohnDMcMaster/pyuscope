@@ -3,9 +3,8 @@ Focus stacking with ShineStacker instead of enfuse
 
 ShineStacker brings its own GUI toolkit (PySide6, > 1 GB) and OpenCV, so it
 isn't a pyuscope dependency. Install it in an environment of its own:
-    uv venv --python 3.12 ~/shinestacker
-    uv pip install --python ~/shinestacker/bin/python shinestacker
-~/shinestacker is found automatically, elsewhere: bc config
+    ./install_shinestacker.sh
+/opt/shinestacker is found automatically, elsewhere: bc config
     shinestacker: {python: "/path/to/bin/python"},
 or PYUSCOPE_SHINESTACKER_PYTHON
 
@@ -33,6 +32,8 @@ import sys
 
 ALGORITHMS = ("pyramid", "depth-map")
 TIMEOUT = 600
+# Where install_shinestacker.sh puts it
+DEFAULT_PYTHON = "/opt/shinestacker/bin/python"
 
 
 def find_python():
@@ -47,8 +48,7 @@ def find_python():
         if not os.path.exists(fn):
             raise ValueError(f"shinestacker python {fn} doesn't exist")
         return fn
-    fn = os.path.expanduser("~/shinestacker/bin/python")
-    return fn if os.path.exists(fn) else None
+    return DEFAULT_PYTHON if os.path.exists(DEFAULT_PYTHON) else None
 
 
 def unavailable():
@@ -60,8 +60,8 @@ def unavailable():
             return None
     except ValueError as e:
         return str(e)
-    return ("ShineStacker isn't installed. See Focus stacking in CONFIG.MD, "
-            "then restart")
+    return ("ShineStacker isn't installed. Run ./install_shinestacker.sh "
+            "(see Focus stacking in CONFIG.MD), then restart")
 
 
 class StackShineStackerPlugin(IPPlugin):
@@ -85,8 +85,8 @@ class StackShineStackerPlugin(IPPlugin):
         python = find_python()
         if not python:
             raise RuntimeError(
-                "stack-shinestacker: ShineStacker isn't installed. See Focus "
-                "stacking in CONFIG.MD, or stack with enfuse")
+                "stack-shinestacker: ShineStacker isn't installed. Run "
+                "./install_shinestacker.sh, or stack with enfuse")
         work = os.path.join(self.get_tmp_dir(), "work")
         os.mkdir(work)
         fns = []
