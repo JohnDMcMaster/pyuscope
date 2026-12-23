@@ -244,36 +244,47 @@ class TestArgusGui(unittest.TestCase):
         self.assertEqual(len(tab.selected_jobs()), len(keys))
 
     def test_stacker_choice(self):
+        from uscope.gui.widgets import StackingWidget
         from uscope.imagep import stackers
-        panorama = self.mw.get_tab("Panorama")
-        widget = panorama.scan_widget
         shine = "stack-shinestacker"
+        stacking = {"images_pm": "2", "distance_pm": "0.01", "mode_index": 1}
 
-        def rebuild(why):
+        def make(why):
             with patch.dict(stackers.STACKERS,
                             {shine: ("ShineStacker", lambda: why)}):
-                self.addCleanup(setattr, widget, "stacker_cb",
-                                widget.stacker_cb)
-                return widget.stacker_layout()
+                return StackingWidget(ac=self.mw.ac)
 
+        # Under Imager => Stacking, not Panorama
+        self.assertIsNotNone(self.mw.get_tab("Imager").stacking_widget)
+        self.assertFalse(
+            hasattr(self.mw.get_tab("Panorama").scan_widget, "stacker_cb"))
         # Not installed: can't be selected, the tooltip says why
-        keep = [rebuild("not installed, see x")]
-        widget._cache_load({"imaging": {"stack_plugin": shine}})
-        self.assertEqual(widget.ippj()["stack_plugin"], "stack-enfuse")
+        widget = make("not installed, see x")
+        widget._cache_load({"stacking": dict(stacking, plugin=shine)})
+        self.assertEqual(widget.stack_plugin(), "stack-enfuse")
         self.assertIn("not installed, see x", widget.stacker_cb.toolTip())
-        # Installed: selected, goes into the scan and is remembered
-        keep.append(rebuild(None))
-        self.assertEqual(widget.ippj()["stack_plugin"], "stack-enfuse")
-        widget._cache_load({"imaging": {"stack_plugin": shine}})
+        # Installed: selected, goes into snapshots / scans, is remembered
+        widget = make(None)
+        self.assertEqual(widget.stack_plugin(), "stack-enfuse")
+        widget._cache_load({"stacking": dict(stacking, plugin=shine)})
         pconfig = {}
         widget._update_pconfig(pconfig)
-        self.assertEqual(pconfig["ipp"]["stack_plugin"], shine)
+        self.assertEqual(pconfig["points-stacker"]["plugin"], shine)
+        self.assertEqual(widget.stacker_pconfig()["plugin"], shine)
+        self.assertEqual(stackers.scan_stacker({}, {"pconfig": pconfig}),
+                         shine)
         cachej = {}
         widget._cache_save(cachej)
-        self.assertEqual(cachej["imaging"]["stack_plugin"], shine)
-        # From before the option
-        widget._cache_load({"imaging": {}})
-        self.assertEqual(widget.ippj()["stack_plugin"], shine)
+        self.assertEqual(cachej["stacking"]["plugin"], shine)
+        # Chosen under Panorama before
+        widget = make(None)
+        widget._cache_load({
+            "stacking": stacking,
+            "imaging": {
+                "stack_plugin": shine
+            }
+        })
+        self.assertEqual(widget.stack_plugin(), shine)
 
     def test_stitching_tab(self):
         a = self.make_scan("a", {"fiji_stitch": True, "xystitch": "local"})

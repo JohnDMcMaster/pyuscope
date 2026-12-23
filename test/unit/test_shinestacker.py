@@ -86,12 +86,21 @@ class TestShineStacker(unittest.TestCase):
     def test_scan_stacker(self):
         """Asked for now, else chosen for the scan, else microscope default"""
         shine, enfuse = "stack-shinestacker", "stack-enfuse"
-        scanj = {"pconfig": {"ipp": {"stack_plugin": shine}}}
+        scanj = {"pconfig": {"points-stacker": {"number": 3, "plugin": shine}}}
         self.assertEqual(
             stackers.scan_stacker({"stack_plugin": enfuse}, scanj), enfuse)
         self.assertEqual(stackers.scan_stacker({}, scanj), shine)
+        # Chosen under Panorama
+        self.assertEqual(
+            stackers.scan_stacker(
+                {}, {"pconfig": {
+                    "ipp": {
+                        "stack_plugin": shine
+                    }
+                }}), shine)
         # Older scans
-        for old in (None, {}, {"pconfig": {}}, {"pconfig": {"ipp": None}}):
+        for old in (None, {}, {"pconfig": {}}, {"pconfig": {"ipp": None}},
+                    {"pconfig": {"points-stacker": {"number": 3}}}):
             self.assertEqual(stackers.scan_stacker({}, old), enfuse)
         self.usc.ipp.j["stack_plugin"] = shine
         self.assertEqual(stackers.scan_stacker({}), shine)

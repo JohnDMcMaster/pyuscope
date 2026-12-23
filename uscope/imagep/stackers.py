@@ -1,5 +1,6 @@
 """
-Focus stacking programs a scan can choose from: ippj["stack_plugin"]
+Focus stacking programs: Imager => Stacking => Stack with
+Saved with the snapshot / scan: pconfig["points-stacker"]["plugin"]
 """
 
 from uscope import config
@@ -34,8 +35,10 @@ def scan_stacker(ippj, scanj=None):
     """
     ret = ippj.get("stack_plugin")
     if not ret and scanj:
-        ret = ((scanj.get("pconfig") or {}).get("ipp")
-               or {}).get("stack_plugin")
+        pconfig = scanj.get("pconfig") or {}
+        ret = (pconfig.get("points-stacker") or {}).get("plugin")
+        # Scans from when it was chosen under Panorama
+        ret = ret or (pconfig.get("ipp") or {}).get("stack_plugin")
     if not ret:
         return config.get_usc().ipp.stack_plugin()
     if ret not in STACKERS:

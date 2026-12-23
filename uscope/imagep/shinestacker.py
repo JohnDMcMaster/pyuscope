@@ -8,7 +8,7 @@ isn't a pyuscope dependency. Install it in an environment of its own:
     shinestacker: {python: "/path/to/bin/python"},
 or PYUSCOPE_SHINESTACKER_PYTHON
 
-Then select it in Argus: Panorama => Post-processing => Stack with, or
+Then select it in Argus: Imager => Stacking => Stack with, or
     utils/process_scan.py --stacker shinestacker SCAN
 
 Options, and the default of a microscope (microscope.j5):

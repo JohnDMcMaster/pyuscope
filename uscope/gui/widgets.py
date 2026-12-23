@@ -2,6 +2,7 @@ from uscope import config
 from uscope.util import utcnow, readj, writej
 from collections import OrderedDict
 from uscope.imager.autofocus import AutoStacker
+from uscope.imagep import stackers
 from uscope.gui.common import ArgusShutdown
 from uscope.threads import ShutdownPhase
 from uscope.imager.imager_util import format_mm_3dec
@@ -826,8 +827,34 @@ class StackingWidget(AWidget):
         layout.addWidget(self.stacker_number_le, row, 1)
         row += 1
 
+        label = QLabel("Stack with")
+        layout.addWidget(label, row, 0)
+        self.stacker_cb = QComboBox()
+        tip = "Merges the images of each focus stack, snapshots and scans"
+        for i, plugin in enumerate(stackers.STACKERS):
+            self.stacker_cb.addItem(stackers.title(plugin), plugin)
+            why = stackers.unavailable(plugin)
+            if why:
+                self.stacker_cb.model().item(i).setEnabled(False)
+                self.stacker_cb.setItemData(i, why, Qt.ToolTipRole)
+                tip += f"\n{stackers.title(plugin)}: {why}"
+        label.setToolTip(tip)
+        self.stacker_cb.setToolTip(tip)
+        self.set_stack_plugin(self.ac.usc.ipp.stack_plugin())
+        layout.addWidget(self.stacker_cb, row, 1)
+        row += 1
+
         layout.setRowStretch(row, 1)
         self.setLayout(layout)
+
+    def stack_plugin(self):
+        return self.stacker_cb.currentData()
+
+    def set_stack_plugin(self, plugin):
+        index = self.stacker_cb.findData(plugin)
+        # Not available (anymore): keep the current one
+        if index >= 0 and self.stacker_cb.model().item(index).isEnabled():
+            self.stacker_cb.setCurrentIndex(index)
 
     def update_pconfig_stack(self, pconfig):
         images_pm = int(str(self.stacker_number_le.text()))
@@ -841,6 +868,8 @@ class StackingWidget(AWidget):
             #"relative": "center",
             "number": images_per_stack,
             "distance": 2 * distance_pm,
+            # Read back by post-processing from uscan.json, see stackers.py
+            "plugin": self.stack_plugin(),
         }
         pconfig["points-stacker"] = stacker_pconfig
         self._stacker_pconfig = stacker_pconfig
@@ -875,6 +904,7 @@ class StackingWidget(AWidget):
             "distance_pm": self.stacker_distance_le.text(),
             "mode_index": self.stack_cb.currentIndex(),
             "drift_correction": self.stack_drift_cb.isChecked(),
+            "plugin": self.stack_plugin(),
         }
 
     def _cache_load(self, cachej):
@@ -885,6 +915,10 @@ class StackingWidget(AWidget):
         self.stacker_distance_le.setText(stacking.get("distance_pm", "0.0"))
         self.stack_cb.setCurrentIndex(stacking.get("mode_index", 0))
         self.stack_drift_cb.setChecked(stacking.get("drift_correction", 0))
+        # Was Panorama => Post-processing => Stack with
+        self.set_stack_plugin(
+            stacking.get("plugin",
+                         cachej.get("imaging", {}).get("stack_plugin")))
 
     def update_stack_mode(self, *args):
         mode = self.stack_cb.currentIndex()

@@ -117,7 +117,7 @@ This installs to `/opt/shinestacker`, which is found automatically. Installed el
         }
     }
 
-Restart Argus and select it: Panorama => Post-processing => Stack with. The choice is saved with each scan. For a scan taken earlier:
+Restart Argus and select it: Imager => Stacking => Stack with. Snapshots and scans both use it, and it's saved with each scan. For a scan taken earlier:
 
     utils/process_scan.py --stacker shinestacker --no-lazy SCAN
 

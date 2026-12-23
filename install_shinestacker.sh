@@ -25,4 +25,4 @@ export UV_PYTHON_INSTALL_DIR="$PREFIX/python"
 
 echo ""
 echo "ShineStacker installed to $PREFIX"
-echo "Restart Argus, then select it: Panorama => Post-processing => Stack with"
+echo "Restart Argus, then select it: Imager => Stacking => Stack with"
