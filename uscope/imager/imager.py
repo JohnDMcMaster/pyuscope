@@ -8,6 +8,10 @@ B:129
 '''
 
 
+class ImageTimeout(Exception):
+    pass
+
+
 class Imager:
     def __init__(self, verbose=False):
         self.verbose = verbose

@@ -339,7 +339,7 @@ class StackEnfusePlugin(IPPlugin):
         enfuse --exposure-weight=0 --saturation-weight=0 --contrast-weight=1 --hard-mask --output=baseOpt1.tif OUT*.tif
         """
         """
-        tmp_dir = "/tmp/cs_auto"
+        tmp_dir = "/tmp/process_scan"
         if os.path.exists(tmp_dir):
             shutil.rmtree(tmp_dir)
         os.mkdir(tmp_dir)

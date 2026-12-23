@@ -7,7 +7,7 @@ This adds compositing (HDR, stacking, ...) configured from the GUI
 from uscope.imager.gst_imager import SessionImager, GstImager
 from uscope.planner.planner_util import get_planner, microscope_to_planner_config
 from uscope.imager.image_sequence import CapturedImage
-from uscope.imager.gst import ImageTimeout
+from uscope.imager.imager import ImageTimeout
 from uscope.imagep.util import TaskBarrier, snapshot_save_filename
 from uscope.imagep.snapshot import CaptureModifiers, COMPOSITE_EXTENSION
 
@@ -150,7 +150,6 @@ class CompositeImageGrabber:
 
             # Now process them with minimal settings
             ippj = {
-                "cloud_stitch": False,
                 "write_html_viewer": False,
                 "write_quick_pano": False,
                 "write_snapshot_grid": False,

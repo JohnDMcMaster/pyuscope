@@ -9,6 +9,7 @@ from uscope.motion import motion_util
 from uscope.operations import OperationBusy
 from uscope.scan_util import out_dir_config_to_dir
 from uscope import fiji_stitch
+from uscope import stitch
 from uscope import xystitch
 from uscope.planner import xy3p
 from uscope.snapshot import snapshot_fn, snapshot_processing_options, capture_snapshot
@@ -1251,17 +1252,6 @@ class PanoramaScanWidget(AWidget):
         def process_gb():
             layout = QVBoxLayout()
 
-            self.cloudstitch_cb = QCheckBox("CloudStitch")
-            if self.ac.has_cs_info():
-                self.ac.log("CloudStitch: available")
-                self.cloudstitch_cb.setChecked(True)
-            else:
-                # Currently don't officially support changing at runtime
-                self.cloudstitch_cb.setEnabled(False)
-                self.ac.log(
-                    "CloudStitch: not configured. Contact support@labsmore.com to enable"
-                )
-            layout.addWidget(self.cloudstitch_cb)
 
             self.fiji_stitch_cb = QCheckBox("Fiji stitch (local)")
             try:
@@ -1278,6 +1268,19 @@ class PanoramaScanWidget(AWidget):
             layout.addWidget(self.fiji_stitch_cb)
 
             layout.addLayout(self.xystitch_layout())
+
+            # Engine name => check box, see uscope/stitch.py
+            self.stitch_engine_cbs = {}
+            for name, engine in stitch.ENGINES.items():
+                if name in stitch.BUILTIN_ENGINES:
+                    continue
+                cb = QCheckBox(engine.title)
+                why = engine.unavailable()
+                if why:
+                    cb.setEnabled(False)
+                    cb.setToolTip(why)
+                self.stitch_engine_cbs[name] = cb
+                layout.addWidget(cb)
 
             self.keep_intermediate_cb = QCheckBox(
                 "Keep intermediate (unstitched) files")
@@ -1520,7 +1523,6 @@ class PanoramaScanWidget(AWidget):
             post_settings = "Post processing (stitching) settings:"
             ippj = {}
             self.update_ippj(ippj)
-            post_settings += "\nCloudStitch: %s" % (ippj["cloud_stitch"], )
             post_settings += "\nFiji stitch: %s" % (ippj["fiji_stitch"], )
             post_settings += "\nxystitch: %s" % (ippj["xystitch"] or "off", )
             post_settings += "\nKeeping intermediate files: %s" % (
@@ -1558,17 +1560,23 @@ class PanoramaScanWidget(AWidget):
         self.update_ippj(ret)
         return ret
 
+    def plugin_engines(self):
+        return [
+            name for name, cb in self.stitch_engine_cbs.items()
+            if cb.isChecked()
+        ]
+
     def update_ippj(self, ippj):
-        ippj["cloud_stitch"] = self.cloudstitch_cb.isChecked()
         ippj["fiji_stitch"] = self.fiji_stitch_cb.isChecked()
         ippj["xystitch"] = self.xystitch_mode()
+        ippj["stitch_engines"] = self.plugin_engines()
         ippj["write_html_viewer"] = self.html_cb.isChecked()
         ippj["write_quick_pano"] = self.quick_stitch_cb.isChecked()
         ippj["write_snapshot_grid"] = self.snapshot_grid_cb.isChecked()
         ippj["keep_intermediates"] = self.keep_intermediate_cb.isChecked()
 
     def _update_pconfig(self, pconfig):
-        # Serialized into cs_auto.py CLI option
+        # Serialized into process_scan.py CLI option
         ippj = pconfig.setdefault("ipp", {})
         self.update_ippj(ippj)
         # Was the scan marked for stitching? See uscope/stitch.py
@@ -1579,9 +1587,9 @@ class PanoramaScanWidget(AWidget):
         cachej.setdefault("imaging", {}).update({
             "scan_file_name": str(self.scan_name_le.text()),
             "stitch": self.stitch_gb.isChecked(),
-            "cloudstitch": self.cloudstitch_cb.isChecked(),
             "fiji_stitch": self.fiji_stitch_cb.isChecked(),
             "xystitch": self.xystitch_mode(),
+            "stitch_engines": self.plugin_engines(),
             "autofocus": self.autofocus_cb.isChecked(),
             "keep_intermediate": self.keep_intermediate_cb.isChecked(),
             "html": self.html_cb.isChecked(),
@@ -1595,12 +1603,12 @@ class PanoramaScanWidget(AWidget):
         self.scan_name_le.setText(
             j.get("scan_file_name", j.get("file_name", "unknown")))
         self.stitch_gb.setChecked(j.get("stitch", True))
-        # Without creds the checkbox is disabled and must stay unchecked
-        if self.cloudstitch_cb.isEnabled():
-            self.cloudstitch_cb.setChecked(j.get("cloudstitch", True))
         if self.fiji_stitch_cb.isEnabled():
             self.fiji_stitch_cb.setChecked(j.get("fiji_stitch", False))
         self.set_xystitch_mode(j.get("xystitch", None))
+        for name, cb in self.stitch_engine_cbs.items():
+            if cb.isEnabled():
+                cb.setChecked(name in j.get("stitch_engines", []))
         self.autofocus_cb.setChecked(
             j.get("autofocus", self.ac.microscope.has_z()))
         self.keep_intermediate_cb.setChecked(j.get("keep_intermediate", True))

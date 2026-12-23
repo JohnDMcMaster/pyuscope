@@ -1,7 +1,6 @@
 from uscope import config
 from uscope.util import utcnow, readj, writej
 from collections import OrderedDict
-from uscope.cloud_stitch import CSInfo
 from uscope.imager.autofocus import AutoStacker
 from uscope.gui.common import ArgusShutdown
 from uscope.threads import ShutdownPhase
@@ -1007,118 +1006,6 @@ class StabilizationWidget(AWidget):
             self._update_pconfig(tmp_pconfig)
         except ValueError:
             pass
-
-
-class StitchingTab(ArgusTab):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.last_cs_upload = None
-        self.ac.cs_info_getter = self.get_cs_info
-
-    def _initUI(self):
-        layout = QGridLayout()
-        row = 0
-
-        def stitch_gb():
-            layout = QGridLayout()
-            row = 0
-
-            self.key_widgets = []
-
-            def key_widget(widget):
-                self.key_widgets.append(widget)
-                return widget
-
-            layout.addWidget(key_widget(QLabel("AccessKey")), row, 0)
-            # Is there a reasonable default here?
-            self.stitch_accesskey = key_widget(
-                QLineEdit(self.ac.bc.labsmore_stitch_aws_access_key()))
-            layout.addWidget(self.stitch_accesskey, row, 1)
-            row += 1
-
-            layout.addWidget(key_widget(QLabel("SecretKey")), row, 0)
-            self.stitch_secretkey = key_widget(
-                QLineEdit(self.ac.bc.labsmore_stitch_aws_secret_key()))
-            self.stitch_secretkey.setEchoMode(QLineEdit.Password)
-            layout.addWidget(self.stitch_secretkey, row, 1)
-            row += 1
-
-            layout.addWidget(key_widget(QLabel("IDKey")), row, 0)
-            # Is there a reasonable default here?
-            self.stitch_idkey = key_widget(
-                QLineEdit(self.ac.bc.labsmore_stitch_aws_id_key()))
-            self.stitch_idkey.setEchoMode(QLineEdit.Password)
-            layout.addWidget(self.stitch_idkey, row, 1)
-            row += 1
-
-            for widget in self.key_widgets:
-                widget.setVisible(config.get_bc().dev_mode())
-
-            layout.addWidget(QLabel("Notification Email Address"), row, 0)
-            self.stitch_email = QLineEdit(
-                self.ac.bc.labsmore_stitch_notification_email())
-            reg_ex = QRegExp("\\b[A-z0-9._%+-]+@[A-z0-9.-]+\\.[A-z]{2,4}\\b")
-            input_validator = QRegExpValidator(reg_ex, self.stitch_email)
-            self.stitch_email.setValidator(input_validator)
-            layout.addWidget(self.stitch_email, row, 1)
-            row += 1
-
-            def manual_gb():
-                layout = QVBoxLayout()
-
-                self.stitch_browse_pb = QPushButton("Browse for directory")
-                self.stitch_browse_pb.clicked.connect(
-                    self.browse_for_stitch_dir)
-                layout.addWidget(self.stitch_browse_pb)
-
-                self.manual_stitch_dir = QLineEdit("")
-                layout.addWidget(self.manual_stitch_dir)
-
-                self.cs_pb = QPushButton("Run manual stitch")
-                self.cs_pb.clicked.connect(self.stitch_begin_manual_cs)
-                layout.addWidget(self.cs_pb)
-
-                gb = QGroupBox("Manual stitch")
-                gb.setLayout(layout)
-                return gb
-
-            layout.addWidget(manual_gb(), row, 0, 1, 2)
-            row += 1
-
-            gb = QGroupBox("Cloud Stitching")
-            gb.setLayout(layout)
-            return gb
-
-        layout.addWidget(stitch_gb(), row, 0)
-        row += 1
-
-        self.setLayout(layout)
-
-    def stitch_begin_manual_cs(self):
-        this_upload = str(self.manual_stitch_dir.text())
-        if this_upload == self.last_cs_upload:
-            self.ac.log(f"Ignoring duplicate upload: {this_upload}")
-            return
-        # Same post-processing options as a scan
-        if self.ac.scan.post_process_ippj is None:
-            self.ac.log("Stitch: no scan post-processing options loaded")
-            return
-        self.ac.stitch_add(this_upload, self.ac.scan.post_process_ippj())
-        self.last_cs_upload = this_upload
-
-    def get_cs_info(self):
-        return CSInfo(access_key=str(self.stitch_accesskey.text()),
-                      secret_key=str(self.stitch_secretkey.text()),
-                      id_key=str(self.stitch_idkey.text()),
-                      notification_email=str(self.stitch_email.text()))
-
-    def browse_for_stitch_dir(self):
-        filename = QFileDialog.getExistingDirectory(
-            None, "Select directory", self.ac.microscope.bc.get_scan_dir(),
-            QFileDialog.ShowDirsOnly)
-        if not filename:
-            return
-        self.manual_stitch_dir.setText(filename)
 
 
 class JoystickListener(QPushButton):

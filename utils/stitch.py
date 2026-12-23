@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run
 """
 Stitch scans with any of the stitch engines: Fiji, xystitch (local or
-remote), CloudStitch
+remote), plugins
 
 stitch.py list                        scans marked for stitching, their state
 stitch.py run SCAN...                 stitch with the engines it was marked for

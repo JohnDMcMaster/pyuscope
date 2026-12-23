@@ -1,6 +1,6 @@
 #!/usr/bin/env -S uv run
 """
-WARNING: this utility is transient and will soon be replaced with cs_auto algorithm
+WARNING: this utility is transient and will soon be replaced with process_scan algorithm
 """
 from PIL import Image
 import numpy as np

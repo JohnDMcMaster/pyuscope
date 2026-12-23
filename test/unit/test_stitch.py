@@ -59,8 +59,8 @@ event("end " + name)
 sys.exit(1 if fail else 0)
 """ % (sys.executable, )
 
-CS_AUTO = """#!/bin/sh
-exec "%s" "%s/utils/cs_auto.py" --threads 1 "$@"
+PROCESS_SCAN = """#!/bin/sh
+exec "%s" "%s/utils/process_scan.py" --threads 1 "$@"
 """ % (sys.executable, ROOT)
 
 
@@ -327,10 +327,9 @@ class TestQueue(LocalStitchTestCase):
 
 
 class TestProcessing(LocalStitchTestCase):
-    """Scans through Argus' post-processing thread and the real cs_auto"""
+    """Scans through Argus' post-processing thread and the real process_scan"""
 
     IPP = {
-        "cloud_stitch": False,
         "xystitch": "local",
         "write_html_viewer": False,
     }
@@ -338,7 +337,7 @@ class TestProcessing(LocalStitchTestCase):
     def make_stitcher(self, stitch_cli=None):
         bc = types.SimpleNamespace(
             stress_test=lambda: False,
-            argus_cs_auto_path=lambda: self.script("cs_auto", CS_AUTO),
+            argus_process_scan_path=lambda: self.script("process_scan", PROCESS_SCAN),
             argus_stitch_cli=lambda: stitch_cli)
         stitcher = StitcherThread(types.SimpleNamespace(bc=bc),
                                   stitch_queue_dir=self.queue_dir)
@@ -429,8 +428,7 @@ test -f "$1/xystitch/status.json" && touch "$1/stitched_before_cli"
             self.assertEqual(self.state("a"), "pending")
             stitcher._stitch({
                 "directory": a,
-                "engines": ["xystitch-local"],
-                "cs_info": None
+                "engines": ["xystitch-local"]
             })
         self.assertTrue(self.processed("a"))
         self.assertEqual(self.state("a"), "queued")
@@ -445,8 +443,7 @@ test -f "$1/xystitch/status.json" && touch "$1/stitched_before_cli"
         stitch.mark_pending(b, ["fiji"])
         stitcher._stitch({
             "directory": b,
-            "engines": ["fiji"],
-            "cs_info": None
+            "engines": ["fiji"]
         })
         self.assertEqual(self.state("b", "fiji"), "failed")
 
@@ -456,9 +453,9 @@ class TestEngines(LocalStitchTestCase):
     def test_registry(self):
         self.assertEqual(
             list(stitch.ENGINES),
-            ["fiji", "xystitch-local", "xystitch-remote", "cloudstitch"])
+            ["fiji", "xystitch-local", "xystitch-remote"])
         self.assertEqual([e.local for e in stitch.ENGINES.values()],
-                         [True, True, False, False])
+                         [True, True, False])
         with self.assertRaisesRegex(ValueError, "Unknown stitch engine"):
             stitch.get_engine("hugin")
         with self.assertRaises(AssertionError):
@@ -467,8 +464,21 @@ class TestEngines(LocalStitchTestCase):
             stitch.requested_engines({
                 "fiji_stitch": True,
                 "xystitch": "remote",
+                # Discontinued, in older scans
                 "cloud_stitch": True
-            }), ["fiji", "xystitch-remote", "cloudstitch"])
+            }), ["fiji", "xystitch-remote"])
+
+    def test_removed_engine(self):
+        """Scans stitched by an engine that is gone (ex: CloudStitch)"""
+        d = self.make_scan("a", {"cloud_stitch": True, "fiji_stitch": True})
+        self.write(d, "stitch.json", {
+            "cloudstitch": {
+                "state": "submitted"
+            }
+        })
+        self.assertEqual(list(stitch.scan_status(d)), ["fiji"])
+        self.assertEqual(stitch.marked_engines(d), ["fiji"])
+        self.assertFalse(stitch.active(d))
 
     def test_receipts(self):
         """Scans from before stitch.json"""
@@ -495,15 +505,13 @@ class TestEngines(LocalStitchTestCase):
                 "started": "2026-12-22T04:01:30+00:00",
                 "updated": "2026-12-22T04:02:30+00:00"
             })
-        self.write(d, "stack", "cloud_stitch.json", times)
         status = stitch.scan_status(d)
         self.assertEqual({
             k: v["state"]
             for k, v in status.items()
         }, {
             "fiji": "done",
-            "xystitch-local": "failed",
-            "cloudstitch": "submitted"
+            "xystitch-local": "failed"
         })
         self.assertEqual(status["fiji"]["output"], output)
         self.assertAlmostEqual(status["fiji"]["elapsed"], 10, 3)
@@ -577,7 +585,7 @@ class TestEngines(LocalStitchTestCase):
                 "xystitch": "local"
             }),
             ("plain", {
-                "cloud_stitch": False
+                "fiji_stitch": False
             }),
             ("new", {
                 "fiji_stitch": True
@@ -624,6 +632,37 @@ class TestEngines(LocalStitchTestCase):
         os.unlink(fn)
         shutil.rmtree(d)
         self.assertIn("is gone", stitch.check(d, ["fiji"])[1][0][1])
+
+
+class TestPluginEngines(unittest.TestCase):
+
+    def load(self, script_dir):
+        logs = []
+        with mock.patch.dict(stitch.ENGINES):
+            stitch.load_plugin_engines({"t": script_dir}, log=logs.append)
+            return dict(stitch.ENGINES), logs
+
+    def test_example(self):
+        root = os.path.dirname(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        engines, logs = self.load(os.path.join(root, "examples"))
+        self.assertEqual(logs, [])
+        engine = engines["quick-pano"]
+        self.assertTrue(engine.requested({"stitch_engines": ["quick-pano"]}))
+        self.assertFalse(engine.requested({}))
+
+    def test_broken(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.mkdir(os.path.join(d, "stitch_engines"))
+            for name, text in (("a", "1 / 0"), (
+                    "b", "from uscope.stitch import Engine\n"
+                    "class E(Engine):\n    name = 'fiji'\nENGINES = [E()]\n")):
+                with open(os.path.join(d, "stitch_engines", name + ".py"),
+                          "w") as f:
+                    f.write(text)
+            engines, logs = self.load(d)
+        self.assertEqual(list(engines), list(stitch.ENGINES))
+        self.assertEqual(len(logs), 2)
 
 
 class TestCli(LocalStitchTestCase):

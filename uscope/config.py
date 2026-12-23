@@ -1927,39 +1927,6 @@ class BaseConfig:
         """
         return self._script_data_dir
 
-    def labsmore_stitch_use_xyfstitch(self):
-        """
-        xyfstitch is the newer higher fidelity stitch engine
-        It does more aggressive analysis to eliminate stitch errors
-        and uses a very different algorithm to stitch vs stock
-        """
-        return bool(self.j.get("labsmore_stitch", {}).get("use_xyfstitch"))
-
-    def labsmore_stitch_save_cloudshare(self):
-        """
-        If this setting is true, then tell the sticher to copy
-        the generated zoomable files to the served cloudshare bucket.
-        """
-        return bool(self.j.get("labsmore_stitch", {}).get("cloudshare"))
-
-    def labsmore_stitch_aws_access_key(self):
-        return self.j.get("labsmore_stitch", {}).get("aws_access_key")
-
-    def labsmore_stitch_aws_secret_key(self):
-        return self.j.get("labsmore_stitch", {}).get("aws_secret_key")
-
-    def labsmore_stitch_aws_id_key(self):
-        return self.j.get("labsmore_stitch", {}).get("aws_id_key")
-
-    def labsmore_stitch_notification_email(self):
-        return self.j.get("labsmore_stitch", {}).get("notification_email")
-
-    def labsmore_stitch_plausible(self):
-        return self.labsmore_stitch_aws_access_key(
-        ) and self.labsmore_stitch_aws_secret_key(
-        ) and self.labsmore_stitch_aws_id_key(
-        ) and self.labsmore_stitch_notification_email()
-
     def fiji_path(self):
         """
         Fiji launcher (ex: ~/Fiji.app/ImageJ-linux64) or Fiji.app directory
@@ -1996,11 +1963,13 @@ class BaseConfig:
         """
         return self.j.get("argus_stitch_cli", None)
 
-    def argus_cs_auto_path(self):
+    def argus_process_scan_path(self):
         """
-        Override with a custom stitching program
+        Override with a custom post-processing program
+        argus_cs_auto: name before utils/cs_auto.py was renamed
         """
-        return self.j.get("argus_cs_auto", "./utils/cs_auto.py")
+        return self.j.get("argus_process_scan") or self.j.get(
+            "argus_cs_auto") or "./utils/process_scan.py"
 
     def dev_mode(self):
         """

@@ -128,8 +128,11 @@ class ScanService(QObject):
         if result["result"] != "ok" or hconfig["dry"]:
             return
         if self.post_process_enabled():
-            self.ac.stitch_add(hconfig["out_dir"],
-                               hconfig["pconfig"].get("ipp", {}))
+            # Only as the scan itself asks for, not because of the Panorama
+            # tab: scans from elsewhere (scripts) don't
+            ippj = hconfig["pconfig"].get("ipp")
+            if ippj:
+                self.ac.stitch_add(hconfig["out_dir"], ippj)
 
     def _queue_done(self, _results):
         self.runningChanged.emit(False)

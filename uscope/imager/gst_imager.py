@@ -9,7 +9,7 @@ Session interface used:
 """
 
 from uscope.imager.imager import Imager
-from uscope.imager.gst import ImageTimeout
+from uscope.imager.imager import ImageTimeout
 from uscope.imager import pixel_format
 from uscope.microscope import MicroscopeStop
 from uscope.util import LogTimer

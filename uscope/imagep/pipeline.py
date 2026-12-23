@@ -22,8 +22,6 @@ from uscope.microscope import get_virtual_microscope
 from uscope.threads import ShutdownPhase
 
 import os
-import glob
-import subprocess
 import shutil
 from collections import OrderedDict
 import traceback
@@ -43,12 +41,6 @@ def get_open_set(working_iindex):
         # Singletons (ex: image.jpg from a composite snapshot) have no col / row
         open_set.discard((filev.get("col", 0), filev.get("row", 0)))
     return open_set
-
-
-def already_uploaded(directory):
-    # upload metadata file cloud_stitch.json => uploaded
-    return len(glob.glob(f'{directory}/**/cloud_stitch.json',
-                         recursive=True)) > 0
 
 
 class CSImageProcessorThread(threading.Thread):
@@ -358,27 +350,6 @@ class CSImageProcessor(threading.Thread):
             dst_fn = os.path.join(dir_out, basename)
             self.log(f"cp {src_fn} {dst_fn}")
             shutil.copyfile(src_fn, dst_fn)
-
-    def tif2jpg_dir(self, iindex_in, dir_out, lazy=True):
-        if not os.path.exists(dir_out):
-            os.mkdir(dir_out)
-
-        self.log(f"Converting tif => jpg {iindex_in['dir']} => {dir_out}")
-        for fn_base in iindex_in["images"].keys():
-            assert ".tif" in fn_base
-            fn_in = os.path.join(iindex_in["dir"], fn_base)
-            fn_out = fn_base.replace(".tif", ".jpg")
-            assert fn_out != fn_base, (fn_out, fn_base)
-            fn_out = os.path.join(dir_out, fn_out)
-            if lazy and os.path.exists(fn_out):
-                self.log(f"lazy: skip {fn_out}")
-            else:
-                args = [
-                    "convert", "-quality",
-                    str(config.get_usc().imager.save_quality()), fn_in, fn_out
-                ]
-                self.log(" ".join(args))
-                subprocess.check_call(args)
 
     def inspect_final_dir(self, working_iindex):
         healthy = True

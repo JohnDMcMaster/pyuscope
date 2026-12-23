@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run
 """
 Stitch completed scan(s) with a local Fiji (ImageJ) install
-Run cs_auto.py first if the scan needs HDR / stacking / etc processing
+Run process_scan.py first if the scan needs HDR / stacking / etc processing
 
 Output: <scan>/fiji/stitched.tif
 Fiji: --fiji, PYUSCOPE_FIJI, bc config fiji_path or auto-detected

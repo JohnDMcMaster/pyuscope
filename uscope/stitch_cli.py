@@ -47,6 +47,18 @@ def cmd_list(args):
     return 0
 
 
+def cmd_engines(_args):
+    for info in stitch.engine_info():
+        kind = "this computer" if info["local"] else "remote"
+        if info["uploads"]:
+            kind += ", uploads the images"
+        print("%-16s %-20s %s: %s" %
+              (info["name"], info["title"], kind,
+               "not available, " +
+               info["unavailable"] if info["unavailable"] else "ok"))
+    return 0
+
+
 def run_scan(scan_dir, args, queue_dir):
     """Returns False if something failed"""
     names = args.engine or stitch.marked_engines(scan_dir)
@@ -167,6 +179,10 @@ def main(argv=None):
                    nargs="*",
                    help="Scan directories (default: the scan data directory)")
     p.set_defaults(func=cmd_list)
+
+    p = subparsers.add_parser(
+        "engines", help="Stitch engines and whether they can be used here")
+    p.set_defaults(func=cmd_engines)
 
     p = subparsers.add_parser(
         "run",

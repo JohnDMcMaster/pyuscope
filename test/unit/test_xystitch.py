@@ -110,7 +110,7 @@ class TestInputs(XystitchTestCase):
     def test_ipp_mode(self):
 
         def engines(ippj):
-            return IPPConfigJ(dict(ippj, cloud_stitch=False)).stitch_engines()
+            return IPPConfigJ(ippj).stitch_engines()
 
         self.assertEqual(engines({}), [])
         self.assertEqual(engines({"xystitch": "remote"}), ["xystitch-remote"])

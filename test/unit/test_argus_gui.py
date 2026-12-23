@@ -51,7 +51,7 @@ MAIN_TABS = [
 ]
 PLANNER_TABS = ["XY3P", "XY2P", "Die"]
 PANORAMA_TABS = PLANNER_TABS + ["Stitching"]
-PANORAMA_EXPERT_TABS = ["Batch", "CloudStitch"]
+PANORAMA_EXPERT_TABS = ["Batch"]
 ADVANCED_TABS = ["GRBL", "Objective eval", "Scripting", "Calibrate"]
 
 
@@ -244,10 +244,9 @@ class TestArgusGui(unittest.TestCase):
         self.assertEqual(len(tab.selected_jobs()), len(keys))
 
     def test_stitching_tab(self):
-        ac = self.mw.ac
         a = self.make_scan("a", {"fiji_stitch": True, "xystitch": "local"})
         b = self.make_scan("b", {"fiji_stitch": True})
-        self.make_scan("unmarked", {"cloud_stitch": False})
+        self.make_scan("unmarked", {"fiji_stitch": False})
         now = stitch.now()
         output = os.path.join(a, "fiji", "stitched.tif")
         os.makedirs(os.path.dirname(output))
@@ -298,7 +297,7 @@ class TestArgusGui(unittest.TestCase):
         """Local stitches of processed scans are queued right away"""
         ac = self.mw.ac
         tab = self.mw.show_tab("Stitching")
-        a = self.make_scan("a", {"fiji_stitch": True, "xystitch": "local"})
+        self.make_scan("a", {"fiji_stitch": True, "xystitch": "local"})
         b = self.make_scan("b", {"fiji_stitch": True})
         os.makedirs(os.path.join(b, "fiji"))
         tab.refresh()
@@ -365,7 +364,7 @@ class TestArgusGui(unittest.TestCase):
             pick.return_value = c
             tab.stitch_scan_pb.click()
             item.assert_not_called()
-            add.assert_called_once_with(c, ["fiji"], cs_info=None)
+            add.assert_called_once_with(c, ["fiji"])
             self.stitch_rows(lambda rows: rows.get(("c", "fiji")) == "pending")
 
             add.reset_mock()
@@ -375,8 +374,7 @@ class TestArgusGui(unittest.TestCase):
             add.assert_not_called()
             item.return_value = ("xystitch remote", True)
             tab.stitch_scan_pb.click()
-            add.assert_called_once_with(elsewhere, ["xystitch-remote"],
-                                        cs_info=None)
+            add.assert_called_once_with(elsewhere, ["xystitch-remote"])
             self.stitch_rows(lambda rows: rows.get(
                 ("elsewhere", "xystitch-remote")) == "pending")
 
@@ -554,7 +552,7 @@ class TestArgusGui(unittest.TestCase):
         ac = self.mw.ac
         with patch.object(ac.stitcher_thread, "imagep_add") as add:
             d = self.make_scan("outstanding", {})
-            ippj = {"cloud_stitch": False, "fiji_stitch": True}
+            ippj = {"fiji_stitch": True}
             ac.stitch_add(d, ippj)
             add.assert_called_once()
             # Waiting for the processing
@@ -1023,7 +1021,7 @@ class TestArgusGui(unittest.TestCase):
                       ac.scan.settings_summaries)
         self.assertEqual(self.mw.imagerTab.scan_settings_summary(), [])
         ippj = ac.scan.post_process_ippj()
-        self.assertIn("cloud_stitch", ippj)
+        self.assertIn("fiji_stitch", ippj)
 
     def test_start_scan_dialog(self):
         from uscope.gui import imaging as imaging_mod

@@ -316,8 +316,6 @@ class ArgusCommon(QObject, SessionGeometry):
         self.stitcher_thread = None
         # Local (Fiji, xystitch) stitches of processed scans
         self.local_stitch_thread = None
-        # Returns CSInfo for CloudStitch, set by the CloudStitch tab
-        self.cs_info_getter = None
 
         self.bc = get_bc()
         self.check_threads = self.bc.check_threads()
@@ -565,13 +563,9 @@ class ArgusCommon(QObject, SessionGeometry):
             return None
         return getter()
 
-    def has_cs_info(self):
-        return self.bc.labsmore_stitch_plausible()
-
     def stitch_add(self, directory, ippj):
         """
-        Queue post-processing (stitching, overviews, CloudStitch upload) of a
-        scan directory. ippj: pconfig["ipp"]
+        Queue post-processing (stitching, overviews) of a scan directory. ippj: pconfig["ipp"]
         """
         self.log(f"Stitch: requested {directory}")
         if not os.path.exists(directory):
@@ -583,20 +577,10 @@ class ArgusCommon(QObject, SessionGeometry):
                 "Aborting stitch: a stitch of it is running or queued, try again when it is done"
             )
             return
-        # Offload uploads etc to thread since they might take a while
-        cs_info = None
-        if ippj["cloud_stitch"]:
-            if self.cs_info_getter:
-                cs_info = self.cs_info_getter()
-            if cs_info is None or not cs_info.is_plausible():
-                self.log(
-                    "ERROR: requested CloudStitch but don't have credentials")
-                return
         # Also marks the scan, if it wasn't when it was taken
         stitch.mark_pending(directory, stitch.requested_engines(ippj))
         self.stitcher_thread.imagep_add(
             directory=directory,
-            cs_info=cs_info,
             ippj=ippj,
         )
 
@@ -606,8 +590,7 @@ class ArgusCommon(QObject, SessionGeometry):
         earlier. Replaces their previous output
         Returns the refused ones: [(engine, why)]
         """
-        cs_info = self.cs_info_getter() if self.cs_info_getter else None
-        ok, refused = stitch.check(directory, engines, cs_info=cs_info)
+        ok, refused = stitch.check(directory, engines)
         for name, why in refused:
             self.log(
                 f"Stitch: not launching {stitch.describe(directory, name)}: {why}"
@@ -624,10 +607,7 @@ class ArgusCommon(QObject, SessionGeometry):
                     stitch_queue.make_job(name, directory, lazy=False))
         if later:
             stitch.mark_pending(directory, later)
-            self.stitcher_thread.stitch_scan_add(
-                directory,
-                later,
-                cs_info=cs_info if "cloudstitch" in later else None)
+            self.stitcher_thread.stitch_scan_add(directory, later)
         for name in ok:
             self.log(f"Stitch: requested {stitch.describe(directory, name)}")
         return refused

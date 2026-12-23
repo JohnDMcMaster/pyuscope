@@ -2,21 +2,6 @@
 
 Info on ~/.pyuscope file
 
-## CloudStitch
-
-Please email support@labsmore.com for credentials
-
-    {
-        "labsmore_stitch": {
-            "aws_access_key": "XXX",
-            "aws_secret_key": "XXX",
-            "aws_id_key": "XXX",
-            "notification_email": "you@example.com",
-            //Optional / experimental
-            //"use_xyfstitch": true,
-        }
-    }
-
 ## xystitch
 
 Stitch scans with [xystitch](https://github.com/JohnDMcMaster/xystitch), selected per scan under Panorama => Post-processing => xystitch. Results go to `<scan>/xystitch/out/` (`out.jpg`, `out.pto`, `preview.jpg`, `xysolve.json`), the log to `<scan>/xystitch/log/stitch.log`
@@ -53,7 +38,7 @@ Stitch options for both (see xystitch remote.md):
 Post-processing stitches a scan with the engines selected when it was taken. To stitch it later, or again: Panorama => Stitching, or
 
     utils/stitch.py list
-    utils/stitch.py run [--engine fiji|xystitch-local|xystitch-remote|cloudstitch] [--again] [--now|--queue] SCAN...
+    utils/stitch.py run [--engine fiji|xystitch-local|xystitch-remote] [--again] [--now|--queue] SCAN...
     utils/stitch.py queue [--run]
 
 `list` shows recent scans marked for stitching and the state of each engine. `run` uses the engines the scan was marked for unless given, local ones are run right away or left to Argus (`--queue`). `queue --run` runs what Argus still had queued
@@ -116,3 +101,8 @@ This is useful if you have samples that aren't bolted down well
         ]
     }
 
+Your own engines: `<script dir>/stitch_engines/*.py`, see `examples/stitch_engines/`
+
+## Tests and scripts
+
+`PYUSCOPE_CONFIG=/path/to/file` is used instead of `~/.pyuscope`. The unit tests set it to a file that doesn't exist

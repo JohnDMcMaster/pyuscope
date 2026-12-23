@@ -701,7 +701,6 @@ class DirCSIPTestCase(TestCommon):
 
     def run_dir(self, ip, d, configj):
         ip.process_dir(d,
-                       upload=False,
                        configj=configj,
                        verbose=self.verbose)
 
@@ -769,7 +768,6 @@ class DirCSIPTestCase(TestCommon):
                                return_value="ABC123") as decode:
             self.run_dir(ip, d, {
                 "snapshot": True,
-                "cloud_stitch": False,
                 "write_html_viewer": False,
                 "keep_intermediates": False,
             })

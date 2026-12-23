@@ -12,6 +12,9 @@ from unittest import mock
 
 _TMP = tempfile.mkdtemp(prefix="pyuscope-argus-layouts-")
 os.environ["PYUSCOPE_DATA_DIR"] = _TMP
+# Not ~/.pyuscope: may have a stitch server, tests must never upload
+os.environ["PYUSCOPE_CONFIG"] = os.path.join(
+    os.environ["PYUSCOPE_DATA_DIR"], "none.j5")
 os.environ["PYUSCOPE_MICROSCOPE"] = "mock-grbl"
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -99,8 +102,7 @@ class TestResolveLayout(unittest.TestCase):
                         return_value=True):
             plugins = gui_plugins.load_plugins(log=lambda _msg: None)
         self.assertEqual([p.title for p in plugins if p.group == "Panorama"],
-                         ["Panorama", "Stitching", "xystitch", "Batch",
-                          "CloudStitch"])
+                         ["Panorama", "Stitching", "xystitch", "Batch"])
 
 
 class LayoutTest(unittest.TestCase):
@@ -114,6 +116,9 @@ class LayoutTest(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.mw.shutdown()
+        # Its threads would crash the interpreter as it exits
+        assert not cls.mw.ac.vidpip.player.get_state(0).state.value_nick == (
+            "playing"), "video pipeline still running"
 
     def shown_tabs(self):
         tw = self.mw.tab_widget
@@ -164,7 +169,7 @@ class TestCameraLayout(LayoutTest):
 
     def test_tabs(self):
         self.assertEqual(list(self.mw.ac.tabs), gui_plugins.LAYOUTS["camera"])
-        for name in ("Panorama", "Minimap", "Batch", "CloudStitch", "GRBL"):
+        for name in ("Panorama", "Minimap", "Batch", "GRBL"):
             self.assertIsNone(self.mw.get_tab(name), name)
         self.assertIsNone(self.mw.ac.scan.planner)
         self.assertEqual(list(self.mw.group_widgets), ["Advanced"])

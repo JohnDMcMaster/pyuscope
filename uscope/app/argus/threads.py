@@ -1,4 +1,3 @@
-from uscope import cloud_stitch
 from uscope import stitch
 from uscope import stitch_queue
 from uscope.imagep.thread import ImageProcessingThreadBase
@@ -18,15 +17,6 @@ import distro
 import random
 import os
 from uscope.util import utcnow
-
-
-def dbg(*args):
-    if len(args) == 0:
-        print()
-    elif len(args) == 1:
-        print('threading: %s' % (args[0], ))
-    else:
-        print('threading: ' + (args[0] % args[1:]))
 
 
 class ArgusThread(QThread):
@@ -55,34 +45,12 @@ class StitcherThread(CommandThreadBase, ArgusThread):
         # Run by ac.local_stitch_thread so later scans don't wait for them
         self.stitch_queue_dir = stitch_queue_dir
         self.command_map = {
-            "cloud_stitch": self._cloud_stitch,
             "imagep": self._imagep,
             "stitch": self._stitch,
-            "cli": self._cli,
         }
 
     def log(self, msg):
         self.log_msg.emit(msg)
-
-    # Offload uploads etc to thread since they might take a while
-    def cloud_stitch_add(
-        self,
-        directory,
-        cs_info,
-    ):
-
-        j = {
-            #"type": "CloudStitch",
-            "directory": directory,
-            "cs_info": cs_info,
-        }
-        self.command("cloud_stitch", j)
-
-    def _cloud_stitch(self, j):
-        cloud_stitch.upload_dir(directory=j["directory"],
-                                cs_info=j["cs_info"],
-                                log=self.log,
-                                running=self.running)
 
     def _imagep(self, j):
         error = "post-processing failed"
@@ -93,12 +61,11 @@ class StitcherThread(CommandThreadBase, ArgusThread):
             # What wasn't launched, see ArgusCommon.stitch_add()
             stitch.clear_pending(j["directory"], error=error)
 
-    def stitch_scan_add(self, directory, engines, cs_info=None):
+    def stitch_scan_add(self, directory, engines):
         """Launch stitches, processing the scan first if it wasn't"""
         self.command("stitch", {
             "directory": directory,
             "engines": engines,
-            "cs_info": cs_info,
         })
 
     def _stitch(self, j):
@@ -109,8 +76,6 @@ class StitcherThread(CommandThreadBase, ArgusThread):
             args += ["--engine", name]
         args += ["--queue", directory]
         env = stitch_queue.module_env()
-        if j["cs_info"]:
-            env.update(j["cs_info"].to_env())
         error = "failed to launch"
         try:
             if self.process_run(args, "stitch", directory, env=env):
@@ -119,34 +84,12 @@ class StitcherThread(CommandThreadBase, ArgusThread):
         finally:
             stitch.clear_pending(directory, error=error)
 
-    def cli_stitch_add(self, directory, command):
-        j = {
-            #"type": "cli",
-            "directory": directory,
-            "command": command,
-        }
-        self.command("cli", j)
-
-    def _cli(self, j):
-        self.log(f"Stitch CLI: kicking off {j['command']} {j['directory']}")
-        # Hacky but good enough for now
-        # Check terminal for process output
-        print("")
-        print("")
-        print("")
-        print(f"Stitch CLI: kicking off {j['command']} {j['directory']}")
-        subprocess.check_call([j['command'], j['directory']])
-        self.log("Stitch CLI: finished job")
-        print("Stitch CLI: finished job")
-
-    def imagep_add(self, directory, cs_info=None, ippj=None, block=False):
+    def imagep_add(self, directory, ippj=None, block=False):
         j = {
             #"type": "imagep",
             "directory": directory,
             "ipp": {} if ippj is None else ippj,
         }
-        if cs_info is not None:
-            j["cs_info"] = cs_info
         self.command("imagep", j, block=block)
 
     def process_run(self, args, variant, directory_comment, env=None):
@@ -179,13 +122,11 @@ class StitcherThread(CommandThreadBase, ArgusThread):
     def _imagep_run(self, j):
         # Taking too much CPU
         # For now let's kick off to own process
-        # process_dir(directory=j["directory"], cs_info=j["cs_info"])
+        # process_dir(directory=j["directory"])
 
         ok = True
-        cs_auto_cli = self.microscope.bc.argus_cs_auto_path()
+        process_scan_cli = self.microscope.bc.argus_process_scan_path()
         simple_cli = self.microscope.bc.argus_stitch_cli()
-        # Plausible stitching configured?
-        cs_info = j.get("cs_info")
         # Make snapshots quieter since there will be a lot of them
         ipp = dict(j.get("ipp", {}))
         # The custom CLI may use (or move) the stitched scan: stitch before it
@@ -197,34 +138,15 @@ class StitcherThread(CommandThreadBase, ArgusThread):
         if not quiet:
             self.log(f"Process scan: starting {j['directory']}")
 
-        # 2024-03-13: these are doing more harm than good as image processing got more complicated
-        '''
-        if not cs_auto_cli and not simple_cli:
-            self.log(
-                "Process scan: WARNING: no image processing engines are configured"
-            )
-        if not (cs_auto_cli and cs_info or simple_cli):
-            self.log(
-                "Process scan: WARNING: no stitching engines are configured")
-        '''
-
         # Run this first in case user wants it to pre-process a scan
-        # Originally this only did cloud stitching but now has some other stuff
-        if cs_auto_cli:
+        if process_scan_cli:
             args = [
-                cs_auto_cli,
+                process_scan_cli,
             ]
-            env = None
-            if cs_info:
-                # Credentials via environment, not argv (visible in ps)
-                env = dict(os.environ)
-                env.update(cs_info.to_env())
-
             args.append(j["directory"])
             args.append("--json")
             args.append(json.dumps(ipp))
-            ok = ok and self.process_run(
-                args, "cs_auto", j['directory'], env=env)
+            ok = ok and self.process_run(args, "process_scan", j['directory'])
 
         if ok and simple_cli:
             args = [
@@ -235,12 +157,7 @@ class StitcherThread(CommandThreadBase, ArgusThread):
 
         if ok:
             if not quiet:
-                if cs_info:
-                    self.log(
-                        f"Process scan: processed and uploaded {j['directory']}"
-                    )
-                else:
-                    self.log(f"Process scan: completed {j['directory']}")
+                self.log(f"Process scan: completed {j['directory']}")
         else:
             self.log(f"Process scan: error on {j['directory']}")
         return ok

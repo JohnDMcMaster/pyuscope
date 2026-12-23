@@ -2,7 +2,7 @@
 Stitching tab: recent scans that were marked for stitching and the state of
 each stitch engine, from the scan directories (see uscope/stitch.py)
 Launches stitches, also of scans taken earlier. Jobs on a stitch server are
-in the xystitch tab, CloudStitch results are emailed
+in the xystitch tab
 """
 
 from uscope import stitch
@@ -193,6 +193,14 @@ class LocalStitchTab(ArgusTab):
         self.setLayout(layout)
         self.selection_changed()
 
+    def update_engines(self):
+        """Gray out what can't be used here, the tooltip says why"""
+        for info in stitch.engine_info():
+            i = self.engine_cb.findData(info["name"])
+            why = info["unavailable"]
+            self.engine_cb.model().item(i).setEnabled(not why)
+            self.engine_cb.setItemData(i, why, Qt.ToolTipRole)
+
     def _post_ui_init(self):
         self.ac.localStitchChanged.connect(self.status_changed)
         self.lister.start()
@@ -211,6 +219,7 @@ class LocalStitchTab(ArgusTab):
     def showEvent(self, event):
         super().showEvent(event)
         self.lister.shown = True
+        self.update_engines()
         self.refresh()
 
     def hideEvent(self, event):

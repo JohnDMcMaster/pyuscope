@@ -406,7 +406,7 @@ class XystitchTab(ArgusTab):
             return
         # Same processing as a scan, but only this stitch
         ippj = dict(self.ac.scan.post_process_ippj())
-        ippj.update(xystitch="remote", cloud_stitch=False, fiji_stitch=False)
+        ippj.update(xystitch="remote", fiji_stitch=False)
         self.ac.stitch_add(directory, ippj)
         # Shows up once it is processed and uploading
         self.worker.active = True

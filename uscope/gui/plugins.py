@@ -118,7 +118,6 @@ class GuiPlugin:
     ORDER_BATCH = 90
     ORDER_SCRIPTING = 100
     ORDER_CALIBRATE = 105
-    ORDER_CLOUD_STITCH = 110
     ORDER_ADVANCED = 120
     # Advanced options pages (after General)
     ORDER_OBJECTIVES = 10
@@ -264,12 +263,6 @@ BUILTIN_TABS = [
               group=GROUP_ADVANCED,
               expert_only=True,
               order=GuiPlugin.ORDER_SCRIPTING,
-              required=True),
-    GuiPlugin("CloudStitch",
-              tab="uscope.gui.widgets:StitchingTab",
-              group=GROUP_PANORAMA,
-              expert_only=True,
-              order=GuiPlugin.ORDER_CLOUD_STITCH,
               required=True),
     GuiPlugin("objectives",
               tab="uscope.gui.objectives:ObjectivesTab",

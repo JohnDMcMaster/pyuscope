@@ -5,7 +5,7 @@ up the post-processing of later scans
 The queue is a scratch directory (<data dir>/stitch/) with one .json file per
 stitch, oldest first. What became of a stitch is in the scan directory, see
 uscope/stitch.py
--Scan processing (cs_auto) adds a job once the scan's final images are in place
+-Scan processing (process_scan) adds a job once the scan's final images are in place
 -LocalStitchThread (Argus) runs the jobs one at a time, each in its own low
 priority process
 -That process records the result in the scan directory and removes the job

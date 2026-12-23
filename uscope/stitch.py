@@ -6,23 +6,31 @@ The scan directory is the source of truth:
 -What was asked for when the scan was taken: uscan.json pconfig.ipp
 -State of each engine: <scan>/stitch.json, else (older scans, stitched by
 hand) the engine's own receipt: fiji/fiji_stitch.json, xystitch/status.json,
-xystitch_remote.json, cloud_stitch.json
+xystitch_remote.json
 
 Local engines stitch on this machine, one at a time (see
 uscope/stitch_queue.py). Remote ones only submit: start() returns once the
 scan was sent
+
+More engines: a .py file in <script dir>/stitch_engines/ (bc script_dirs, same
+as scripts and GUI plugins) with ENGINES = [MyEngine()], Engine subclasses.
+They show up in Argus and utils/stitch.py like the built in
+ones. See examples/stitch_engines/
 """
 
+from uscope import config
 from uscope import fiji_stitch
 from uscope import xystitch
-from uscope.scan_util import is_tif_scan
 from uscope.util import utcnow
 from collections import OrderedDict
 import contextlib
 import datetime
+import glob
+import importlib.util
 import json
 import os
 import psutil
+import re
 import socket
 
 # Relative to the scan directory
@@ -114,7 +122,7 @@ def read_record(scan_dir):
 
 @contextlib.contextmanager
 def scan_lock(scan_dir):
-    """Argus, cs_auto and a stitch may record something at the same time"""
+    """Argus, process_scan and a stitch may record something at the same time"""
     fd = None
     try:
         try:
@@ -202,11 +210,14 @@ class Engine:
     # Otherwise start() submits the scan
     local = True
 
+    # Sends the images to an outside service: front ends ask first
+    uploads = False
+
     def requested(self, ippj):
         """Do these post-processing options (pconfig["ipp"]) ask for it?"""
-        raise NotImplementedError
+        return self.name in (ippj.get("stitch_engines") or [])
 
-    def unavailable(self, cs_info=None):
+    def unavailable(self):
         """Why the engine can't be used here, None if it can"""
         return None
 
@@ -271,7 +282,7 @@ class FijiEngine(Engine):
     def requested(self, ippj):
         return bool(ippj.get("fiji_stitch"))
 
-    def unavailable(self, cs_info=None):
+    def unavailable(self):
         try:
             if not fiji_stitch.find_fiji():
                 return "Fiji not found"
@@ -343,7 +354,7 @@ class XystitchLocalEngine(XystitchEngine):
     title = "xystitch local"
     mode = "local"
 
-    def unavailable(self, cs_info=None):
+    def unavailable(self):
         try:
             if not xystitch.find_xy_job():
                 return "xy-job not found"
@@ -383,7 +394,7 @@ class XystitchRemoteEngine(XystitchEngine):
     mode = "remote"
     local = False
 
-    def unavailable(self, cs_info=None):
+    def unavailable(self):
         return xystitch.remote_unavailable_reason()
 
     def receipt_status(self, scan_dir):
@@ -414,59 +425,64 @@ class XystitchRemoteEngine(XystitchEngine):
                                log=log)
 
 
-class CloudStitchEngine(Engine):
-    """The result is emailed"""
-    name = "cloudstitch"
-    title = "CloudStitch"
-    local = False
-
-    def requested(self, ippj):
-        return bool(ippj.get("cloud_stitch"))
-
-    def unavailable(self, cs_info=None):
-        from uscope.cloud_stitch import CSInfo
-        if not (cs_info or CSInfo()).is_plausible():
-            return "no credentials"
-        return None
-
-    def can_stitch(self, scan_dir):
-        why = super().can_stitch(scan_dir)
-        if why is None and is_tif_scan(scan_dir):
-            why = "tif scan: upload it with cs_auto.py"
-        return why
-
-    def receipt_status(self, scan_dir):
-        # Next to the uploaded images
-        for d in scan_image_dirs(scan_dir):
-            j = xystitch.read_json(os.path.join(d, "cloud_stitch.json"))
-            if j:
-                return make_status("submitted", j.get("time_start"),
-                                   j.get("time_end"))
-        return None
-
-    def start(self,
-              image_dir,
-              scan_dir,
-              name,
-              lazy=True,
-              log=print,
-              cs_info=None,
-              verbose=True,
-              **kwargs):
-        from uscope import cloud_stitch
-        cloud_stitch.upload_dir(image_dir,
-                                cs_info=cs_info,
-                                dst_basename=name,
-                                log=log,
-                                verbose=verbose)
+# name => Engine, in display order
+ENGINES = OrderedDict()
 
 
-ENGINES = OrderedDict((engine.name, engine) for engine in (
-    FijiEngine(),
-    XystitchLocalEngine(),
-    XystitchRemoteEngine(),
-    CloudStitchEngine(),
-))
+def register_engine(engine):
+    if not isinstance(engine, Engine):
+        raise TypeError(f"{engine!r} isn't an Engine")
+    if not re.match(r"^[a-z0-9][a-z0-9_-]*$", engine.name or ""):
+        raise ValueError(f"Bad stitch engine name {engine.name!r}")
+    if engine.name in ENGINES:
+        raise ValueError(f"There already is a stitch engine {engine.name}")
+    engine.title = engine.title or engine.name
+    ENGINES[engine.name] = engine
+
+
+for _engine in (
+        FijiEngine(),
+        XystitchLocalEngine(),
+        XystitchRemoteEngine(),
+):
+    register_engine(_engine)
+BUILTIN_ENGINES = tuple(ENGINES)
+
+
+def load_plugin_engines(script_dirs, log=print):
+    """
+    Register the engines in <script dir>/stitch_engines/*.py
+    A broken one is skipped with a warning
+    """
+    for source, directory in script_dirs.items():
+        for fn in sorted(
+                glob.glob(os.path.join(directory, "stitch_engines", "*.py"))):
+            base = os.path.splitext(os.path.basename(fn))[0]
+            if base.startswith("_"):
+                continue
+            try:
+                spec = importlib.util.spec_from_file_location(
+                    f"uscope_stitch_engines_{source}_{base}", fn)
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                for engine in module.ENGINES:
+                    register_engine(engine)
+            except Exception as e:
+                log(f"WARNING: stitch engine {fn} skipped: "
+                    f"{type(e).__name__}: {e}")
+
+
+def engine_info():
+    """
+    [{"name", "title", "local", "uploads", "unavailable": why or None}]
+    """
+    return [{
+        "name": engine.name,
+        "title": engine.title,
+        "local": engine.local,
+        "uploads": engine.uploads,
+        "unavailable": engine.unavailable(),
+    } for engine in ENGINES.values()]
 
 
 def get_engine(name):
@@ -694,12 +710,12 @@ def process_scan(scan_dir, log=print, nthreads=None):
     from uscope.imagep.pipeline import process_dir
     ippj = {"write_html_viewer": False}
     ippj.update(scan_ippj(read_uscan(scan_dir)))
-    ippj.update(cloud_stitch=False, fiji_stitch=False, xystitch=None)
+    ippj.update(fiji_stitch=False, xystitch=None)
     log(f"Stitch: processing {scan_dir}")
     return process_dir(scan_dir, nthreads=nthreads, configj=ippj)
 
 
-def check(scan_dir, names, cs_info=None, busy=None):
+def check(scan_dir, names, busy=None):
     """
     Which of these engines can be launched on a scan?
     busy: active() if already known
@@ -719,8 +735,7 @@ def check(scan_dir, names, cs_info=None, busy=None):
         elif out_dir and out_dir in out_dirs:
             why = "another one of these also writes " + out_dir
         else:
-            why = engine.can_stitch(scan_dir) or engine.unavailable(
-                cs_info=cs_info)
+            why = engine.can_stitch(scan_dir) or engine.unavailable()
         if why:
             refused.append((name, why))
         else:
@@ -816,3 +831,8 @@ def clear_pending(scan_dir, error=None):
                    only=ours,
                    ended=now() if error else None,
                    error=error)
+
+
+# In every process that uses engines (Argus, queue, process_scan.py), so after
+# everything plugins need is defined
+load_plugin_engines(config.get_bc().script_dirs())

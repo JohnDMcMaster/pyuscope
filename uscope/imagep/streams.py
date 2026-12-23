@@ -2,14 +2,13 @@ from uscope import stitch
 from uscope import stitch_queue
 from uscope.scan_util import index_scan_images, bucket_group, is_tif_scan
 from uscope import config
-from uscope.imagep.util import TaskBarrier, EtherealImageR, remove_intermediate_directories, find_qr_code_match, check_valid_image_dir
+from uscope.imagep.util import TaskBarrier, remove_intermediate_directories, find_qr_code_match
 from uscope.imagep.summary import write_html_viewer, write_snapshot_grid, write_quick_pano
 from uscope.util import writej, readj
 from uscope.imagep.snapshot import color_gains, frame_plan
 from uscope.imager import pixel_format
 from uscope.imager.imager_util import get_scaled
 import glob
-import shutil
 import os
 import numpy as np
 from PIL import Image
@@ -60,45 +59,6 @@ class ImageStream:
         pass
 
 
-# FIXME: how to integrate this?
-# might require binding to a plugin and adding a queue
-class PlannerImageStream(ImageStream):
-    def __init__(self, pconfig, directory, planner_image_queue_plugin):
-        self.pconfig = pconfig
-        self.directory = directory
-        self.planner_image_queue_plugin = planner_image_queue_plugin
-
-    def working_dir(self):
-        return self.directory
-
-    def new_images(self):
-        """
-        Return an iterable of EtherealImageR
-        """
-        fns = self.planner_image_queue_plugin.new_images()
-        return [EtherealImageR(fn=fn) for fn in fns]
-
-    def has_stack(self):
-        return "points-stacker" in self.pconfig
-
-    def has_hdr(self):
-        return "hdr" in self.pconfig["imager"]
-
-    def bucket_size(self, operation):
-        """
-        Ex:
-        images: c000_r002_z00.jpg, c000_r002_z01.jpg, c000_r002_z02.jpg
-        operation: stack
-        Check the scan config to see if stacks have 3 elements
-        """
-        if operation == "stack":
-            return self.pconfig["points-stacker"]["number"]
-        elif operation == "hdr":
-            return len(self.pconfig["imager"]["hdr"]["properties_list"])
-        else:
-            assert 0, "FIXME"
-
-
 """
 Older image processor
 Simple and hard coded pipeline
@@ -124,9 +84,6 @@ class IPPConfigJ:
         if ret is None:
             return None
         return bool(ret)
-
-    def cloud_stitch(self):
-        return bool(self.j.get("cloud_stitch", True))
 
     def write_html_viewer(self):
         """
@@ -159,8 +116,7 @@ class IPPConfigJ:
             default
         "xystitch": None (default), "local" or "remote"
         """
-        return stitch.requested_engines(
-            dict(self.j, cloud_stitch=self.cloud_stitch()))
+        return stitch.requested_engines(self.j)
 
     def stitch_queue(self):
         """
@@ -181,8 +137,6 @@ class DirCSIP:
     def __init__(self,
                  csip,
                  directory,
-                 cs_info=None,
-                 upload=True,
                  lazy=True,
                  fix=False,
                  best_effort=True,
@@ -194,8 +148,6 @@ class DirCSIP:
         self.microscope = microscope
         self.log = csip.log
         self.directory = directory
-        self.cs_info = cs_info
-        self.upload = upload
         self.fix = fix
         self.lazy = lazy
         # FIXME:
@@ -322,50 +274,6 @@ class DirCSIP:
                 f"WARNING: stitch {stitch.describe(scan_dir, name)} failed: {e}"
             )
 
-    def cloud_stitch_skip(self):
-        """Why a requested CloudStitch isn't possible, None if it is"""
-        if not self.upload:
-            return "requested by CLI"
-        if not self.cs_info and not config.get_bc(
-        ).labsmore_stitch_aws_access_key():
-            return "missing credidentials"
-        return None
-
-    def cloud_stitch(self, working_iindex):
-        delete_jpg_dir = None
-        main_dir = working_iindex["dir"]
-
-        check_valid_image_dir(working_iindex)
-
-        # CloudStitch currently only supports .jpg
-        if is_tif_scan(working_iindex["dir"]):
-            self.log("")
-            self.log("Converting to jpg")
-            next_dir = os.path.join(working_iindex["dir"], "jpg_tmp")
-            delete_jpg_dir = next_dir
-            # runs inline, not parallelized
-            self.csip.tif2jpg_dir(iindex_in=working_iindex,
-                                  dir_out=next_dir,
-                                  lazy=self.lazy)
-            working_iindex = index_scan_images(next_dir)
-
-            check_valid_image_dir(working_iindex)
-
-        try:
-            self.log("Ready to stitch " + working_iindex["dir"])
-            self.stitch("cloudstitch",
-                        working_iindex["dir"],
-                        cs_info=self.cs_info,
-                        verbose=self.verbose)
-            # Pop the log file up to main dir before deleting tmp dir
-            receipt = os.path.join(working_iindex["dir"], "cloud_stitch.json")
-            if delete_jpg_dir and os.path.exists(receipt):
-                shutil.move(receipt,
-                            os.path.join(main_dir, "cloud_stitch.json"))
-        finally:
-            if delete_jpg_dir:
-                shutil.rmtree(delete_jpg_dir, ignore_errors=True)
-
     def run(self):
         """
         Process a completed scan into processed images
@@ -412,7 +320,7 @@ class DirCSIP:
 
         if working_iindex["stabilization"]:
             self.log("Stabilization: yes. Processing")
-            # dir name needs to be reasonable for CloudStitch to name it well
+            # dir name needs to be reasonable for the stitch to be named well
             next_dir = os.path.join(working_iindex["dir"], "stabilization")
             self.stabilization_run(iindex_in=working_iindex,
                                    dir_out=next_dir,
@@ -421,7 +329,7 @@ class DirCSIP:
 
         if working_iindex["hdrs"]:
             self.log("HDR: yes. Processing")
-            # dir name needs to be reasonable for CloudStitch to name it well
+            # dir name needs to be reasonable for the stitch to be named well
             next_dir = os.path.join(working_iindex["dir"], "hdr")
             self.hdr_run(iindex_in=working_iindex,
                          dir_out=next_dir,
@@ -432,7 +340,7 @@ class DirCSIP:
 
         if working_iindex["stacks"]:
             self.log("Stacker: yes. Processing")
-            # dir name needs to be reasonable for CloudStitch to name it well
+            # dir name needs to be reasonable for the stitch to be named well
             next_dir = os.path.join(working_iindex["dir"], "stack")
             # maybe? helps some use cases
             self.stack_run(iindex_in=working_iindex,
@@ -564,11 +472,6 @@ class DirCSIP:
 
         for name in self.ipp_config.stitch_engines():
             title = stitch.get_engine(name).title
-            if name == "cloudstitch":
-                why = self.cloud_stitch_skip()
-                if why:
-                    self.log(f"{title}: skip ({why})")
-                    continue
             why = None
             if not healthy:
                 why = "incomplete data"
@@ -577,8 +480,6 @@ class DirCSIP:
             if why:
                 self.log(f"{title}: skip ({why})")
                 stitch.record(self.directory, name, "skipped", error=why)
-            elif name == "cloudstitch":
-                self.cloud_stitch(working_iindex)
             else:
                 self.stitch(name, working_iindex["dir"])
 
