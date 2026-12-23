@@ -6,6 +6,7 @@ from uscope.imagep.util import TaskBarrier, remove_intermediate_directories, fin
 from uscope.imagep.summary import write_html_viewer, write_snapshot_grid, write_quick_pano
 from uscope.util import writej, readj
 from uscope.imagep.snapshot import color_gains, frame_plan
+from uscope.imagep import stackers
 from uscope.imager import pixel_format
 from uscope.imager.imager_util import get_scaled
 import glob
@@ -227,8 +228,13 @@ class DirCSIP:
     def hdr_run(self, **kwargs):
         self.run_n_to_1(task_name="hdr-luminance", bucket_name="hdr", **kwargs)
 
+    def stack_plugin(self):
+        fn = os.path.join(self.directory, "uscan.json")
+        scanj = readj(fn) if os.path.exists(fn) else None
+        return stackers.scan_stacker(self.ipp_config.j, scanj)
+
     def stack_run(self, **kwargs):
-        self.run_n_to_1(task_name="stack-enfuse",
+        self.run_n_to_1(task_name=self.stack_plugin(),
                         bucket_name="stack",
                         **kwargs)
 
@@ -298,6 +304,7 @@ class DirCSIP:
         self.log("  Write quick pano: %s" % self.ipp_config.write_quick_pano())
         self.log("  Snapshot correction: %s" %
                  self.ipp_config.snapshot_correction())
+        self.log("  Stack with: %s" % (self.stack_plugin(), ))
         self.log("  Stitch: %s" %
                  (", ".join(self.ipp_config.stitch_engines()) or "no", ))
 

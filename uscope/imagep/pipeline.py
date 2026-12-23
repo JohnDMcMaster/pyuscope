@@ -305,7 +305,8 @@ class CSImageProcessor(threading.Thread):
         self.queue_n_to_1_plugin(task_name="hdr-luminance", **kwargs)
 
     def queue_stack(self, **kwargs):
-        self.queue_n_to_1_plugin(task_name="stack-enfuse", **kwargs)
+        self.queue_n_to_1_plugin(
+            task_name=config.get_usc().ipp.stack_plugin(), **kwargs)
 
     def queue_stabilization(self, **kwargs):
         self.queue_n_to_1_plugin(task_name="stabilization", **kwargs)

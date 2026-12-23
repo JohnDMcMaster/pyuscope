@@ -10,6 +10,7 @@ from uscope.operations import OperationBusy
 from uscope.scan_util import out_dir_config_to_dir
 from uscope import fiji_stitch
 from uscope import stitch
+from uscope.imagep import stackers
 from uscope import xystitch
 from uscope.planner import xy3p
 from uscope.snapshot import snapshot_fn, snapshot_processing_options, capture_snapshot
@@ -1252,6 +1253,7 @@ class PanoramaScanWidget(AWidget):
         def process_gb():
             layout = QVBoxLayout()
 
+            layout.addLayout(self.stacker_layout())
 
             self.fiji_stitch_cb = QCheckBox("Fiji stitch (local)")
             try:
@@ -1307,6 +1309,32 @@ class PanoramaScanWidget(AWidget):
         gb = QGroupBox("Scan options")
         gb.setLayout(layout)
         return gb
+
+    def stacker_layout(self):
+        layout = QHBoxLayout()
+        label = QLabel("Stack with")
+        layout.addWidget(label)
+        self.stacker_cb = QComboBox()
+        tip = "Merges the images of focus stacks, if the scan has any"
+        for i, plugin in enumerate(stackers.STACKERS):
+            self.stacker_cb.addItem(stackers.title(plugin), plugin)
+            why = stackers.unavailable(plugin)
+            if why:
+                self.stacker_cb.model().item(i).setEnabled(False)
+                self.stacker_cb.setItemData(i, why, Qt.ToolTipRole)
+                tip += f"\n{stackers.title(plugin)}: {why}"
+        label.setToolTip(tip)
+        self.stacker_cb.setToolTip(tip)
+        self.set_stacker(self.ac.usc.ipp.stack_plugin())
+        layout.addWidget(self.stacker_cb)
+        layout.addStretch()
+        return layout
+
+    def set_stacker(self, plugin):
+        index = self.stacker_cb.findData(plugin)
+        # Not available (anymore): keep the current one
+        if index >= 0 and self.stacker_cb.model().item(index).isEnabled():
+            self.stacker_cb.setCurrentIndex(index)
 
     # (label, ippj["xystitch"])
     XYSTITCH_MODES = (("Off", None), ("Local", "local"), ("Remote", "remote"))
@@ -1523,6 +1551,8 @@ class PanoramaScanWidget(AWidget):
             post_settings = "Post processing (stitching) settings:"
             ippj = {}
             self.update_ippj(ippj)
+            post_settings += "\nFocus stacks: %s" % (stackers.title(
+                ippj["stack_plugin"]), )
             post_settings += "\nFiji stitch: %s" % (ippj["fiji_stitch"], )
             post_settings += "\nxystitch: %s" % (ippj["xystitch"] or "off", )
             post_settings += "\nKeeping intermediate files: %s" % (
@@ -1567,6 +1597,7 @@ class PanoramaScanWidget(AWidget):
         ]
 
     def update_ippj(self, ippj):
+        ippj["stack_plugin"] = self.stacker_cb.currentData()
         ippj["fiji_stitch"] = self.fiji_stitch_cb.isChecked()
         ippj["xystitch"] = self.xystitch_mode()
         ippj["stitch_engines"] = self.plugin_engines()
@@ -1587,6 +1618,7 @@ class PanoramaScanWidget(AWidget):
         cachej.setdefault("imaging", {}).update({
             "scan_file_name": str(self.scan_name_le.text()),
             "stitch": self.stitch_gb.isChecked(),
+            "stack_plugin": self.stacker_cb.currentData(),
             "fiji_stitch": self.fiji_stitch_cb.isChecked(),
             "xystitch": self.xystitch_mode(),
             "stitch_engines": self.plugin_engines(),
@@ -1603,6 +1635,7 @@ class PanoramaScanWidget(AWidget):
         self.scan_name_le.setText(
             j.get("scan_file_name", j.get("file_name", "unknown")))
         self.stitch_gb.setChecked(j.get("stitch", True))
+        self.set_stacker(j.get("stack_plugin"))
         if self.fiji_stitch_cb.isEnabled():
             self.fiji_stitch_cb.setChecked(j.get("fiji_stitch", False))
         self.set_xystitch_mode(j.get("xystitch", None))

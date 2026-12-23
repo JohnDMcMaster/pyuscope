@@ -103,6 +103,31 @@ This is useful if you have samples that aren't bolted down well
 
 Your own engines: `<script dir>/stitch_engines/*.py`, see `examples/stitch_engines/`
 
+## Focus stacking
+
+Stacks are merged with enfuse. [ShineStacker](https://github.com/lucalista/shinestacker) can be used instead, installed in its own environment (over 1 GB):
+
+    uv venv --python 3.12 ~/shinestacker
+    uv pip install --python ~/shinestacker/bin/python shinestacker
+
+`~/shinestacker` is found automatically, elsewhere:
+
+    {
+        "shinestacker": {
+            "python": "/path/to/bin/python",
+        }
+    }
+
+Restart Argus and select it: Panorama => Post-processing => Stack with. The choice is saved with each scan. For a scan taken earlier:
+
+    utils/process_scan.py --stacker shinestacker --no-lazy SCAN
+
+Optional, in microscope.j5: the default until something is selected (more options: see `uscope/imagep/shinestacker.py`)
+
+    ipp: {
+        stack_plugin: "stack-shinestacker",
+    }
+
 ## Tests and scripts
 
 `PYUSCOPE_CONFIG=/path/to/file` is used instead of `~/.pyuscope`. The unit tests set it to a file that doesn't exist

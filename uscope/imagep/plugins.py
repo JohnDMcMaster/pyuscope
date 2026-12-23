@@ -1026,8 +1026,12 @@ class AnnotateScalebarPlugin(IPPlugin):
 
 
 def get_plugin_ctors():
+    # They import IPPlugin from here
+    from uscope.imagep.shinestacker import StackShineStackerPlugin
+
     return {
         "stack-enfuse": StackEnfusePlugin,
+        "stack-shinestacker": StackShineStackerPlugin,
         "hdr-enfuse": HDREnfusePlugin,
         "hdr-luminance": HDRLuminancePlugin,
         "stabilization": StabilizationPlugin,

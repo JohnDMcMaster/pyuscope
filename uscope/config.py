@@ -1113,6 +1113,16 @@ class USCImageProcessingPipeline:
         """
         return self.j.get("snapshot_correction", [])
 
+    def stack_plugin(self):
+        """
+        Focus stacking: "stack-enfuse" (default) or "stack-shinestacker"
+        (needs ShineStacker, see uscope/imagep/shinestacker.py)
+        """
+        ret = self.j.get("stack_plugin", "stack-enfuse")
+        if not ret.startswith("stack-"):
+            raise ValueError(f"ipp.stack_plugin: bad plugin {ret}")
+        return ret
+
     # plugin specific options
     def get_plugin(self, name):
         return self.j.get("plugins", {}).get(name, {})
@@ -1933,6 +1943,13 @@ class BaseConfig:
         for local stitching. Auto-detected if not set
         """
         return self.j.get("fiji_path", None)
+
+    def shinestacker_python(self):
+        """
+        Python that has ShineStacker installed (not pyuscope's), see
+        uscope/imagep/shinestacker.py
+        """
+        return self.j.get("shinestacker", {}).get("python", None)
 
     def xystitch_job_cli(self):
         """

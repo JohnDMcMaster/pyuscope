@@ -243,6 +243,38 @@ class TestArgusGui(unittest.TestCase):
         tab.table.setSelectionMode(mode)
         self.assertEqual(len(tab.selected_jobs()), len(keys))
 
+    def test_stacker_choice(self):
+        from uscope.imagep import stackers
+        panorama = self.mw.get_tab("Panorama")
+        widget = panorama.scan_widget
+        shine = "stack-shinestacker"
+
+        def rebuild(why):
+            with patch.dict(stackers.STACKERS,
+                            {shine: ("ShineStacker", lambda: why)}):
+                self.addCleanup(setattr, widget, "stacker_cb",
+                                widget.stacker_cb)
+                return widget.stacker_layout()
+
+        # Not installed: can't be selected, the tooltip says why
+        keep = [rebuild("not installed, see x")]
+        widget._cache_load({"imaging": {"stack_plugin": shine}})
+        self.assertEqual(widget.ippj()["stack_plugin"], "stack-enfuse")
+        self.assertIn("not installed, see x", widget.stacker_cb.toolTip())
+        # Installed: selected, goes into the scan and is remembered
+        keep.append(rebuild(None))
+        self.assertEqual(widget.ippj()["stack_plugin"], "stack-enfuse")
+        widget._cache_load({"imaging": {"stack_plugin": shine}})
+        pconfig = {}
+        widget._update_pconfig(pconfig)
+        self.assertEqual(pconfig["ipp"]["stack_plugin"], shine)
+        cachej = {}
+        widget._cache_save(cachej)
+        self.assertEqual(cachej["imaging"]["stack_plugin"], shine)
+        # From before the option
+        widget._cache_load({"imaging": {}})
+        self.assertEqual(widget.ippj()["stack_plugin"], shine)
+
     def test_stitching_tab(self):
         a = self.make_scan("a", {"fiji_stitch": True, "xystitch": "local"})
         b = self.make_scan("b", {"fiji_stitch": True})
