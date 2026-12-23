@@ -18,8 +18,6 @@ OPTIONAL_MODULES = (
     "pygame",
     "libcamera",
     "picamera2",
-    "linuxcnc",
-    "hal",
 )
 
 

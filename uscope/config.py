@@ -712,13 +712,9 @@ class USCMotion:
         Sample values:
         grbl: use GRBL controller
         mock: use an emulatd controller
-
-        Note: there is also a family of LinuxCNC (machinekit) HALs
-        However they are not currently maintained / supported
         """
         ret = self.j["hal"]
-        if ret not in ("mock", "grbl-ser", "lcnc-rpc", "lcnc-arpc", "lcnc-py",
-                       "lcnc-rsh"):
+        if ret not in ("mock", "grbl-ser"):
             raise ValueError("Invalid hal: %s" % (ret, ))
         return ret
 

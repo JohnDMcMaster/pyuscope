@@ -2761,7 +2761,7 @@ def parse_gcode_coords(gcode_coords):
     ret = parse_format1(gcode_coords)
     if ret is not None:
         print(
-            "WARNING: detected old GRBL metadata format. Migration strongly recommended"
+            "WARNING: detected old GRBL metadata format. Rewrite it with test/grbl/write_meta.py"
         )
         return ret
     raise NoGRBLMeta()

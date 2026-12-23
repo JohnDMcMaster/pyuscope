@@ -141,7 +141,6 @@ def copy_release_sources(destination):
             "app",
             "configs",
             "fonts",
-            "cal",
             "uscope",
             "utils",
             "README.md",

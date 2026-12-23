@@ -105,12 +105,6 @@ install_gst_plugin_toupcam() {
     popd
 }
 
-apply_migrations() {
-    # User might not have microscope attached, not homed, et
-    # Make token effort though
-    ./test/grbl/migrate_meta.py 2>/dev/null || true
-}
-
 if [ "$linux_distribution" = "Debian GNU/Linux 12 (bookworm)" ] ; then
     # this actually works, there are instructions in the README
     # but their setup script doesn't work automatically
@@ -127,8 +121,6 @@ fi
 
 
 install_pyuscope
-
-apply_migrations
 
 # usermod is finicky requires login / logout
 # GST_PLUGIN_PATH can be similar
