@@ -546,6 +546,7 @@ class TestRouteDuringRestart(unittest.TestCase):
                 self.client.websocket_connect(API + "/events") as ews:
             self.assertEqual(ews.receive_json()["type"], "hello")
             camera.restart_lock.acquire()
+            held = True
             try:
                 # Reconnects while it starts
                 for i in range(8):
@@ -565,6 +566,7 @@ class TestRouteDuringRestart(unittest.TestCase):
                     dt = self.events_roundtrip(ews, {"type": "stop"})
                     self.assertLess(dt, 2.0)
                     camera.restart_lock.release()
+                    held = False
                     msg = ws2.receive_json()
                     self.assertEqual(msg["type"], "config")
                     # At MAX_STREAMS, even starting branches count and the
@@ -572,7 +574,8 @@ class TestRouteDuringRestart(unittest.TestCase):
                     self.assertIn(msg["options"]["width"],
                                   [640] + list(range(400, 480, 10)))
             finally:
-                if camera.restart_lock.locked():
+                # Not if locked(): that may be a stream starting
+                if held:
                     camera.restart_lock.release()
             msg = vws.receive_json()
             self.assertEqual(msg["type"], "config")

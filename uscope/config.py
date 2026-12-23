@@ -2108,8 +2108,13 @@ class BaseConfig:
 
 
 def get_bcj():
+    """
+    User config: ~/.pyuscope, or the file PYUSCOPE_CONFIG names (tests: keeps
+    the user's credentials and services out)
+    """
+    fn = os.getenv("PYUSCOPE_CONFIG") or os.path.join(Path.home(), ".pyuscope")
     try:
-        with open(os.path.join(Path.home(), ".pyuscope")) as f:
+        with open(fn) as f:
             j = json5.load(f, object_pairs_hook=OrderedDict)
         return j
     except FileNotFoundError:

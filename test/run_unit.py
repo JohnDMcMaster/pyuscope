@@ -3,6 +3,7 @@
 Run test/unit in parallel, one process per test file
 
 Each file gets its own PYUSCOPE_DATA_DIR and a timeout
+The user's ~/.pyuscope isn't used (credentials, services)
 Mock hardware latency is disabled (PYUSCOPE_MOCK_LATENCY=0)
 
 ./test/run_unit.py                      # everything
@@ -13,6 +14,7 @@ Mock hardware latency is disabled (PYUSCOPE_MOCK_LATENCY=0)
 import argparse
 import glob
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -21,6 +23,17 @@ from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 UNIT_DIR = os.path.join(ROOT, "test", "unit")
+
+
+# Running test processes, for ^C
+_running = set()
+
+
+def kill_group(p):
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
 
 
 def run_one(name, timeout):
@@ -32,20 +45,33 @@ def run_one(name, timeout):
     tstart = time.time()
     with tempfile.TemporaryDirectory(prefix="pyuscope-test-") as data_dir:
         env["PYUSCOPE_DATA_DIR"] = data_dir
+        # Whatever a test leaves in the temp dir goes with it
+        env["TMPDIR"] = os.path.join(data_dir, "tmp")
+        os.mkdir(env["TMPDIR"])
+        # Not ~/.pyuscope: may have a stitch server, never upload
+        env["PYUSCOPE_CONFIG"] = os.path.join(data_dir, "none.j5")
+        # Own process group: children (ex: Chrome) don't outlive the test
+        p = subprocess.Popen(
+            [sys.executable, "-m", "unittest", name],
+            cwd=ROOT,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        _running.add(p)
         try:
-            p = subprocess.run(
-                [sys.executable, "-m", "unittest", name],
-                cwd=ROOT,
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                timeout=timeout,
-            )
-            output = p.stdout.decode("utf-8", errors="replace")
+            output, _ = p.communicate(timeout=timeout)
             status = "ok" if p.returncode == 0 else "FAIL"
-        except subprocess.TimeoutExpired as e:
-            output = (e.stdout or b"").decode("utf-8", errors="replace")
+        except subprocess.TimeoutExpired:
+            kill_group(p)
+            output, _ = p.communicate()
             status = "TIMEOUT"
+        finally:
+            # What a crashed test left behind
+            kill_group(p)
+            _running.discard(p)
+    output = output.decode("utf-8", errors="replace")
     dt = time.time() - tstart
     return name, status, dt, output
 
@@ -89,12 +115,19 @@ def main():
         futures = [
             pool.submit(run_one, name, args.t) for name in names
         ]
-        for future in futures:
-            name, status, dt, output = future.result()
-            results.append((name, status, dt, output))
-            print("%-8s %6.1fs %-28s %s" %
-                  (status, dt, name, summary_line(output)))
-            sys.stdout.flush()
+        try:
+            for future in futures:
+                name, status, dt, output = future.result()
+                results.append((name, status, dt, output))
+                print("%-8s %6.1fs %-28s %s" %
+                      (status, dt, name, summary_line(output)))
+                sys.stdout.flush()
+        except KeyboardInterrupt:
+            # Tests are in their own process groups: don't get the ^C
+            pool.shutdown(wait=False, cancel_futures=True)
+            for p in list(_running):
+                kill_group(p)
+            raise
 
     bad = [r for r in results if r[1] != "ok"]
     for name, status, _dt, output in results:

@@ -264,10 +264,14 @@ class BrowserTestCase(unittest.TestCase):
             cls.chrome, "--headless=new", "--remote-debugging-port=0",
             "--user-data-dir=" + cls.chrome_dir, "--no-first-run",
             "--no-default-browser-check", "--disable-gpu",
+            # Page loads hang on a locked desktop keyring otherwise (ex: over ssh)
+            "--password-store=basic",
             "--disable-extensions", "--window-size=1280,800", "about:blank"
         ],
                                            stdout=subprocess.DEVNULL,
                                            stderr=subprocess.DEVNULL)
+        # tearDownClass doesn't run if the rest of the setup fails
+        cls.addClassCleanup(cls.stop_chrome)
         port_file = os.path.join(cls.chrome_dir, "DevToolsActivePort")
         deadline = time.time() + 20
         while True:
@@ -297,10 +301,18 @@ class BrowserTestCase(unittest.TestCase):
             what="page connected")
 
     @classmethod
+    def stop_chrome(cls):
+        cls.chrome_proc.terminate()
+        try:
+            cls.chrome_proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            cls.chrome_proc.kill()
+            cls.chrome_proc.wait()
+
+    @classmethod
     def tearDownClass(cls):
         cls.cdp.close()
-        cls.chrome_proc.terminate()
-        cls.chrome_proc.wait(timeout=10)
+        cls.stop_chrome()
         cls.server.should_exit = True
         cls.server_thread.join(timeout=10)
         cls.session.shutdown()

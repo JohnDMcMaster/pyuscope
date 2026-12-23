@@ -12,6 +12,9 @@ from unittest.mock import patch
 
 _TMP = tempfile.mkdtemp(prefix="pyuscope-argus-gui-")
 os.environ["PYUSCOPE_DATA_DIR"] = _TMP
+# Not ~/.pyuscope: may have a stitch server, tests must never upload
+os.environ["PYUSCOPE_CONFIG"] = os.path.join(
+    os.environ["PYUSCOPE_DATA_DIR"], "none.j5")
 os.environ["PYUSCOPE_MICROSCOPE"] = "mock-grbl"
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 # No xystitch server: no xystitch tab
