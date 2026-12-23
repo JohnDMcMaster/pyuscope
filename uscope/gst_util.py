@@ -1,3 +1,4 @@
+import contextlib
 import os
 import threading
 import time
@@ -329,3 +330,18 @@ __gstelementfactory__ = (
     ("cbsink", Gst.Rank.NONE, CbSink),
     ("capturesink", Gst.Rank.NONE, CaptureSink),
 )
+
+
+@contextlib.contextmanager
+def probe_writable_buffer(info):
+    """
+    Buffer of a pad probe to modify in place
+    GStreamer 1.28+ bindings refuse to write to info.get_buffer(): the buffer
+    has to be taken out of the probe and put back
+    """
+    writable = getattr(info, "writable_object", None)
+    if writable is None:
+        yield info.get_buffer()
+        return
+    with writable() as buf:
+        yield buf

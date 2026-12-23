@@ -35,6 +35,13 @@ class CameraCheckLogicTestCase(unittest.TestCase):
                 "height=(int)480")
         self.assertEqual(camera_check.caps_sizes(caps), [(5440, 3648),
                                                          (640, 480)])
+        # GStreamer 1.28+ merges sizes with the same width
+        merged = ("image/jpeg, parsed=(boolean)true, width=(int)1280, "
+                  "height=(int){ 960, 720 }, framerate=(fraction)60/1; "
+                  "video/x-raw, width=(int)640, height=(int)480")
+        self.assertEqual(camera_check.caps_modes(merged),
+                         [("image/jpeg", 1280, 960), ("image/jpeg", 1280, 720),
+                          ("video/x-raw", 640, 480)])
         ranges = ("video/x-raw, width=(int)[ 1, 2147483647 ], "
                   "height=(int)[ 1, 2147483647 ]")
         self.assertEqual(camera_check.caps_sizes(ranges), [])

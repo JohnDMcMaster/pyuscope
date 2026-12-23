@@ -9,7 +9,7 @@ Stopping unlinks the branch from the tee and sends EOS through only that branch
 so the muxer can finalize the file (ex: mp4 moov atom) before the branch is removed
 """
 
-from uscope.gst_util import Gst
+from uscope.gst_util import Gst, probe_writable_buffer
 from gi.repository import GLib
 
 import os
@@ -378,8 +378,9 @@ class GstVideoRecorder:
         pts = segment.position_from_running_time(Gst.Format.TIME,
                                                  running_time)
         if pts != Gst.CLOCK_TIME_NONE:
-            buf.pts = pts
-            buf.dts = pts
+            with probe_writable_buffer(info) as buf:
+                buf.pts = pts
+                buf.dts = pts
         return Gst.PadProbeReturn.OK
 
     def _link(self):

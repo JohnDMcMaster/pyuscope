@@ -19,7 +19,7 @@ _TMP_ROOT = tempfile.mkdtemp(prefix="pyuscope-test-recorder-")
 os.environ["PYUSCOPE_DATA_DIR"] = os.path.join(_TMP_ROOT, "data")
 os.environ["PYUSCOPE_MICROSCOPE"] = "mock-grbl"
 
-from uscope.gst_util import Gst
+from uscope.gst_util import Gst, probe_writable_buffer
 from uscope.imager import gst_recorder
 from uscope.imager.gst_recorder import (
     GstVideoRecorder,
@@ -190,8 +190,8 @@ class RecorderTestCase(unittest.TestCase):
     def test_record_untimestamped(self):
         # Like toupcamsrc: frames have no PTS, which mp4mux rejects
         def clear(pad, info):
-            buf = info.get_buffer()
-            buf.pts = buf.dts = buf.duration = Gst.CLOCK_TIME_NONE
+            with probe_writable_buffer(info) as buf:
+                buf.pts = buf.dts = buf.duration = Gst.CLOCK_TIME_NONE
             return Gst.PadProbeReturn.OK
 
         self.player.get_by_name("src").get_static_pad("src").add_probe(

@@ -717,6 +717,12 @@ class ArgusCommon(QObject, SessionGeometry):
             self.stitcher_thread.shutdown_join()
         if self.local_stitch_thread:
             self.local_stitch_thread.shutdown_join()
+        # Last: threads above may still wait for a frame
+        # Left running, its threads call into Python while the interpreter
+        # exits, which can crash
+        stop = getattr(self.vidpip, "stop", None)
+        if stop:
+            stop()
 
     def check_thread_safety(self):
         if self.check_threads:

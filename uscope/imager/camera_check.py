@@ -28,21 +28,35 @@ def config_fix_hint(microscope_name=None):
     return ret
 
 
-def caps_sizes(caps_str):
+def _caps_ints(structure, field):
     """
-    Fixed width x height pairs in a gstreamer caps string, in order, deduplicated
-    Sizes given as ranges / lists are not reported
+    Values of an int field in a caps structure string: fixed or a list
+    Ranges (ex: stepwise devices) aren't enumerated
+    """
+    m = re.search(r"\b%s=\(int\)(\d+|\{[^}]*\})" % field, structure)
+    return [int(v) for v in re.findall(r"\d+", m.group(1))] if m else []
+
+
+def caps_modes(caps_str):
+    """
+    [(media type, width, height)] in a gstreamer caps string, in order
+    GStreamer 1.28+ merges sizes that share a width: height=(int){ 960, 720 }
     """
     ret = []
     for structure in caps_str.split(";"):
-        mw = re.search(r"width=\(int\)(\d+)", structure)
-        mh = re.search(r"height=\(int\)(\d+)", structure)
-        if not mw or not mh:
-            continue
-        wh = (int(mw.group(1)), int(mh.group(1)))
-        if wh not in ret:
-            ret.append(wh)
+        name = re.split(r"[,(]", structure.strip())[0].strip()
+        for w in _caps_ints(structure, "width"):
+            for h in _caps_ints(structure, "height"):
+                ret.append((name, w, h))
     return ret
+
+
+def caps_sizes(caps_str):
+    """
+    width x height pairs in a gstreamer caps string, in order, deduplicated
+    Sizes given as ranges are not reported
+    """
+    return list(dict.fromkeys((w, h) for _name, w, h in caps_modes(caps_str)))
 
 
 def size_caps_str(caps_str, width, height):

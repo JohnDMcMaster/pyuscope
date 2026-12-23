@@ -3,10 +3,9 @@ from .properties import V4L2GstProperties
 from . import encoding as encoding_mod
 from .encoding import EncodingSelector
 from uscope.v4l2_util import find_device, list_devices
-from uscope.imager.camera_check import CameraNotFound, not_found_message
+from uscope.imager.camera_check import CameraNotFound, caps_modes, not_found_message
 from uscope.imager.plugins.gst_toupcamsrc.resolution import ResolutionSelector
 
-import os
 import gi
 import cv2
 import numpy as np
@@ -21,11 +20,6 @@ gi.require_version('GstVideo', '1.0')
 from gi.repository import Gst
 
 Gst.init(None)
-
-
-def have_v4l2_camera():
-    # FIXME: more proper check
-    return os.path.exists("/dev/video0")
 
 
 def describe_v4l2_devices():
@@ -130,15 +124,9 @@ class Plugin(GstImagerPlugin):
         finally:
             source.set_state(Gst.State.NULL)
         sizes = {}
-        for i in range(caps.get_size()):
-            s = caps.get_structure(i)
-            encoding = encoding_mod.CAPS_ENCODINGS.get(s.get_name())
-            if encoding is None:
-                continue
-            okw, w = s.get_int("width")
-            okh, h = s.get_int("height")
-            # Ranges (stepwise devices) aren't listed
-            if okw and okh:
+        for name, w, h in caps_modes(caps.to_string()):
+            encoding = encoding_mod.CAPS_ENCODINGS.get(name)
+            if encoding is not None:
                 sizes.setdefault((w, h), set()).add(encoding)
         if not sizes:
             raise ResolutionNotFound(

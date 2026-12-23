@@ -246,6 +246,8 @@ def main():
             "--no-install-project",
             "--no-install-package",
             "pygame",
+            "--no-install-package",
+            "pygame-ce",
             cwd=application_root,
             env=sync_environment,
         )
