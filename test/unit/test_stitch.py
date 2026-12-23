@@ -176,7 +176,7 @@ class TestQueue(LocalStitchTestCase):
             self.add(name)
         self.wait_event("start a")
         self.wait(lambda: "2 queued" in thread.status, "status")
-        self.assertIn("a (xystitch local)", thread.status)
+        self.assertIn("a (xystitch)", thread.status)
         # Would have started by now
         time.sleep(0.5)
         self.assertEqual(self.events(), ["start a"])
@@ -193,8 +193,8 @@ class TestQueue(LocalStitchTestCase):
         self.assertEqual(
             self.events(),
             ["start a", "end a", "start b", "end b", "start c", "end c"])
-        self.assertLogged("starting a (xystitch local)")
-        self.assertLogged("finished c (xystitch local) in 0:")
+        self.assertLogged("starting a (xystitch)")
+        self.assertLogged("finished c (xystitch) in 0:")
         self.assertEqual(self.statuses[-1], "")
         with open(os.path.join(self.tmp, "events")) as f:
             self.assertGreaterEqual(int(f.readline().split()[2]),
@@ -210,10 +210,10 @@ class TestQueue(LocalStitchTestCase):
         self.wait(lambda: any("finished good" in s for s in self.logs), "good")
         self.assertTrue(thread.is_alive())
         self.assertLogged(
-            "WARNING: local stitch of bad (xystitch local) failed")
+            "WARNING: local stitch of bad (xystitch) failed")
         self.assertLogged("boom")
         self.assertLogged(
-            "WARNING: local stitch of gone (xystitch local) failed")
+            "WARNING: local stitch of gone (xystitch) failed")
         self.assertEqual(stitch_queue.queue_jobs(self.queue_dir), [])
 
     def test_killed_process(self):
@@ -242,9 +242,9 @@ class TestQueue(LocalStitchTestCase):
         self.stop(thread)
         self.assertLess(time.time() - tstart, 2.0)
         summary = "\n".join(thread.shutdown_summary())
-        self.assertIn("a (xystitch local) continues in the background",
+        self.assertIn("a (xystitch) continues in the background",
                       summary)
-        self.assertIn("still queued: b (xystitch local)", summary)
+        self.assertIn("still queued: b (xystitch)", summary)
         self.assertIn(stitch_queue.RERUN_CLI, summary)
 
         # Argus started again while the first is still running
@@ -714,7 +714,7 @@ class TestCli(LocalStitchTestCase):
         rc, out = self.main("run", "--engine", "xystitch-local", a)
         self.assertEqual(rc, 1)
         self.assertIn("running or queued", out)
-        self.assertIn("queued: a (xystitch local)", self.main("queue")[1])
+        self.assertIn("queued: a (xystitch)", self.main("queue")[1])
         self.assertEqual(self.main("queue", "--run")[0], 1)
         self.assertEqual((self.state("a"), self.state("bad")),
                          ("done", "failed"))

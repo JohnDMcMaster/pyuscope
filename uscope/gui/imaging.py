@@ -2096,7 +2096,6 @@ class ImagerTab(ArgusTab):
         self.ac.scan.settings_summaries.append(self.scan_settings_summary)
 
     def _initUI(self):
-        # Most of the layout is filled in from the ControlScroll
         self.layout = QVBoxLayout()
 
         def hdr_widget():
@@ -2142,24 +2141,29 @@ class ImagerTab(ArgusTab):
             layout.addWidget(self.roi_l, row, 1)
             row += 1
 
-            layout.setRowStretch(row, 1)
             layout.setColumnStretch(1, 1)
             widget = QWidget()
             widget.setLayout(layout)
             return widget
 
+        def misc_widget():
+            layout = QVBoxLayout()
+            layout.addWidget(self.stabilization_widget)
+            # Expert view only, see show_advanced()
+            self.advanced_widget = advanced_widget()
+            layout.addWidget(self.advanced_widget)
+            layout.addStretch(1)
+            widget = QWidget()
+            widget.setLayout(layout)
+            return widget
+
         self.capture_tabs = QTabWidget()
+        self.capture_tabs.addTab(self.ac.control_scroll, "Controls")
         self.capture_tabs.addTab(hdr_widget(), "HDR")
         if self.stacking_widget:
             self.capture_tabs.addTab(self.stacking_widget, "Stacking")
-        self.capture_tabs.addTab(self.stabilization_widget, "Stabilization")
-        # Expert view only, see show_advanced()
-        self.advanced_widget = advanced_widget()
-        self.capture_tabs.addTab(self.advanced_widget, "Advanced")
-        self.capture_tabs.setSizePolicy(QSizePolicy.Preferred,
-                                        QSizePolicy.Maximum)
+        self.capture_tabs.addTab(misc_widget(), "Misc")
         self.layout.addWidget(self.capture_tabs)
-        self.layout.addWidget(self.ac.control_scroll)
 
         self.setLayout(self.layout)
 
@@ -2173,11 +2177,7 @@ class ImagerTab(ArgusTab):
         self.show_advanced(expert)
 
     def show_advanced(self, visible):
-        index = self.capture_tabs.indexOf(self.advanced_widget)
-        if visible and index < 0:
-            self.capture_tabs.addTab(self.advanced_widget, "Advanced")
-        elif not visible and index >= 0:
-            self.capture_tabs.removeTab(index)
+        self.advanced_widget.setVisible(visible)
 
     def roi_toggled(self, checked):
         try:

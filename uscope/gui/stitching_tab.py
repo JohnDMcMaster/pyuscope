@@ -20,14 +20,6 @@ import time
 import traceback
 
 
-def format_started(started):
-    if started is None:
-        return ""
-    t = time.localtime(started)
-    today = time.localtime()[:3] == t[:3]
-    return time.strftime("%H:%M:%S" if today else "%Y-%m-%d %H:%M", t)
-
-
 class StitchListSignals(QObject):
     # Rows, see StitchLister.rows()
     changed = pyqtSignal(object)
@@ -99,7 +91,7 @@ class StitchLister(SimpleThread):
 
 
 class LocalStitchTab(ArgusTab):
-    COLUMNS = ("Scan", "Engine", "State", "Started", "Elapsed", "Result")
+    COLUMNS = ("Scan", "Engine", "State", "Elapsed")
     STATES = {
         "requested": "Not stitched",
         "pending": "Processing",
@@ -139,6 +131,9 @@ class LocalStitchTab(ArgusTab):
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setWordWrap(False)
         self.table.verticalHeader().setVisible(False)
+        # Two line states (aborted scans)
+        self.table.verticalHeader().setSectionResizeMode(
+            QHeaderView.ResizeToContents)
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeToContents)
         header.setStretchLastSection(True)
@@ -243,20 +238,12 @@ class LocalStitchTab(ArgusTab):
         elapsed = job.get("elapsed")
         if job["state"] == "running" and job.get("started"):
             elapsed = max(0, time.time() - job["started"])
-        if job.get("error") or job["state"] == "failed":
-            # Can be a multi line exception
-            result = " ".join((job.get("error") or "see log").split())
-        else:
-            result = job.get("output") or ""
-            if result.startswith(job["scan_dir"] + os.sep):
-                result = os.path.relpath(result, job["scan_dir"])
-        name = job["name"]
+        state = self.STATES[job["state"]]
         if job.get("aborted"):
-            name += " (aborted scan)"
-        return (name,
-                stitch.ENGINES[job["engine"]].title, self.STATES[job["state"]],
-                format_started(job.get("started")), "" if elapsed is None else
-                stitch_queue.format_elapsed(elapsed), result)
+            state += "\nAborted scan"
+        return (job["name"], stitch.ENGINES[job["engine"]].title, state,
+                "" if elapsed is None else
+                stitch_queue.format_elapsed(elapsed))
 
     @staticmethod
     def job_key(job):

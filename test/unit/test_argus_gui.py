@@ -312,11 +312,14 @@ class TestArgusGui(unittest.TestCase):
                 for col in range(tab.table.columnCount())
             ]
         self.assertEqual(text["a", "xystitch-local"],
-                         ["a", "xystitch local", "Not stitched", "", "", ""])
-        self.assertEqual(text["a", "fiji"][-1],
-                         os.path.join("fiji", "stitched.tif"))
+                         ["a", "xystitch", "Not stitched", ""])
+        self.assertEqual(text["a", "fiji"][2], "Done")
         self.assertEqual(text["b", "fiji"][2], "Failed")
-        self.assertEqual(text["b", "fiji"][-1], "out of memory")
+        aborted = dict(tab.jobs[0], aborted=True)
+        self.assertEqual(
+            tab.row_text(aborted)[:3],
+            (aborted["name"], stitch.ENGINES[aborted["engine"]].title,
+             tab.STATES[aborted["state"]] + "\nAborted scan"))
 
         buttons = tab.job_buttons
         with open(os.path.join(a, stitch.LOG_FN), "w") as f:
@@ -439,6 +442,12 @@ class TestArgusGui(unittest.TestCase):
                      "objectives", "optics", "calibration", "instruments"):
             self.assertIsNotNone(self.mw.get_tab(name), name)
         self.assertIsNone(self.mw.get_tab("nonexistent"))
+
+    def test_imager_tabs(self):
+        tabs = self.mw.imagerTab.capture_tabs
+        self.assertEqual([tabs.tabText(i) for i in range(tabs.count())],
+                         ["Controls", "HDR", "Stacking", "Misc"])
+        self.assertIs(tabs.widget(0), self.mw.ac.control_scroll)
 
     def test_capture_modifiers(self):
         ac = self.mw.ac
@@ -1313,13 +1322,11 @@ class TestArgusGui(unittest.TestCase):
             mw.expertView.setChecked(False)
             mw.expertViewTriggered()
             self.assertFalse(main.advanced_objective_action.isVisible())
-            self.assertLess(
-                imager.capture_tabs.indexOf(imager.advanced_widget), 0)
+            self.assertTrue(imager.advanced_widget.isHidden())
             mw.expertView.setChecked(True)
             mw.expertViewTriggered()
             self.assertTrue(main.advanced_objective_action.isVisible())
-            self.assertGreaterEqual(
-                imager.capture_tabs.indexOf(imager.advanced_widget), 0)
+            self.assertFalse(imager.advanced_widget.isHidden())
             cachej = {}
             main.cache_save(cachej)
             mw.panoramaTab.cache_save(cachej)

@@ -351,7 +351,7 @@ class XystitchEngine(Engine):
 
 class XystitchLocalEngine(XystitchEngine):
     name = "xystitch-local"
-    title = "xystitch local"
+    title = "xystitch"
     mode = "local"
 
     def unavailable(self):
