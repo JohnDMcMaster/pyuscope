@@ -11,6 +11,8 @@ from uscope.motion.motion_util import parse_move
 from uscope.util import tobytes, tostr
 from uscope.config import get_bc, get_microscope_configs_dir, list_microscopes
 
+import fcntl
+import psutil
 import termios
 import serial
 import json
@@ -46,6 +48,10 @@ class LimitSwitchActive(Estop):
 
 class NoGRBL(GrblException):
     pass
+
+
+class PortBusy(GrblException):
+    """Another program (ex: Argus and a web server) uses the controller"""
 
 
 class GrblAlarm(GrblException, MotionAlarm):
@@ -564,6 +570,49 @@ def print_configs(l, log=print):
         print_config(s, prefix="", log=log)
 
 
+def port_users(port):
+    """
+    Other processes that have a device open (those we may look at):
+    ["name (pid)"]
+    """
+    ret = []
+    port = os.path.realpath(port)
+    for proc in psutil.process_iter():
+        if proc.pid == os.getpid():
+            continue
+        try:
+            fds = f"/proc/{proc.pid}/fd"
+            if any(
+                    os.path.realpath(os.path.join(fds, fd)) == port
+                    for fd in os.listdir(fds)):
+                ret.append("%s (pid %u)" %
+                           (" ".join(proc.cmdline()[:3]) or proc.name(),
+                            proc.pid))
+        except (OSError, psutil.Error):
+            pass
+    return ret
+
+
+def lock_port(f, port, timeout=1.0):
+    """
+    Two programs talking to one controller garble each other's commands and
+    status. Raises PortBusy. The lock ends with f
+    timeout: the other one may just be exiting
+    """
+    deadline = time.time() + timeout
+    while True:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.time() > deadline:
+                users = ", ".join(port_users(port)) or "another program"
+                raise PortBusy(
+                    f"Motion controller {port} is in use by {users}. "
+                    "Close it first") from None
+            time.sleep(0.1)
+
+
 class GRBLSer:
 
     def __init__(
@@ -593,7 +642,15 @@ class GRBLSer:
         # workaround for pyserial toggling flow control lines on open
         # Other the MCU will reboot on open
         # https://github.com/pyserial/pyserial/issues/124
-        f = open(port)
+        # O_NOCTTY: a service (no terminal) would adopt the port as its
+        # controlling terminal and be killed by SIGHUP if it's unplugged
+        f = open(port,
+                 opener=lambda fn, flags: os.open(fn, flags | os.O_NOCTTY))
+        try:
+            lock_port(f, port)
+        except PortBusy:
+            f.close()
+            raise
         attrs = termios.tcgetattr(f)
         """
        HUPCL  Lower modem control lines after last process closes the
@@ -620,7 +677,9 @@ class GRBLSer:
             xonxoff=False,
             timeout=ser_timeout,
             # Blocking writes
-            writeTimeout=None)
+            writeTimeout=None,
+            # Same lock as lock_port(), held until closed
+            exclusive=True)
 
         if flush:
             # Try to abort an in progress command
@@ -2853,7 +2912,7 @@ def grbl_mconfig(mconfig=None, overwrite=False):
         # Not all microscopes have this set
         print("WARNING: detected GRBL but no metadata")
         return
-    except (serial.SerialException, OSError, Timeout) as e:
+    except (serial.SerialException, OSError, Timeout, PortBusy) as e:
         # Port exists but something else has it, unplugged mid probe, etc
         # Auto config is best effort: let the caller fall back
         print(f"WARNING: GRBL auto config failed: {type(e).__name__}: {e}")
