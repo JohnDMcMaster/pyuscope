@@ -973,11 +973,40 @@ class TestHY800B(unittest.TestCase):
         self.assertEqual(rw["Hue"], 0)
         self.assertEqual(rw["Backlight Compensation"], 0)
         self.assertEqual(rw["Exposure, Dynamic Framerate"], 0)
-        # Hardware auto exposure, exposure are unchanged
-        self.assertEqual(rw["Auto Exposure"], 3)
+        # Preserve the manual value, but release it from hardware AE.
+        self.assertEqual(rw["Auto Exposure"], 1)
         self.assertEqual(rw["Exposure Time, Absolute"], 100)
         self.assertTrue(
             set(LOCKED_DISP_PROPERTIES) <= set(props.disp2prop))
+
+    def test_manual_exposure_after_startup(self):
+        for ae, exposure in (("Auto Exposure", "Exposure Time, Absolute"),
+                             ("Exposure, Auto", "Exposure (Absolute)")):
+            with self.subTest(ae=ae):
+                controls = dict(DRIVER_CONTROLS)
+                controls[ae] = controls.pop("Auto Exposure")
+                controls[exposure] = controls.pop("Exposure Time, Absolute")
+                props = _hy800b(controls, saved={"Exposure": 157,
+                                                "Auto Exposure": True})
+                props.cal_load()
+                writes = props.control_rw.writes
+                self.assertLess(writes.index((ae, 1)), writes.index((exposure, 157)))
+                self.assertEqual(props.control_rw.controls[ae], 1)
+                self.assertTrue(props.is_gui_driven("Exposure"))
+                props.disp_prop_write("Exposure", 700)
+                self.assertEqual(props.control_rw.controls[exposure], 700)
+
+    def test_software_auto_exposure_owns_slider(self):
+        from uscope.imager.thread import ImagerControlThreadBase
+        props = _hy800b()
+        props.session.imager_control_thread = ImagerControlThreadBase(props.microscope)
+        props.cal_load()
+        props.disp_prop_write("Auto Exposure (SW)", True)
+        self.assertFalse(props.is_gui_driven("Exposure"))
+        props.disp_prop_write("Auto Exposure", False)
+        self.assertFalse(props.is_gui_driven("Exposure"))
+        props.disp_prop_write("Auto Exposure (SW)", False)
+        self.assertTrue(props.is_gui_driven("Exposure"))
 
     def test_saved_values_win(self):
         props = _hy800b(saved={"White Balance Temperature": 6500})

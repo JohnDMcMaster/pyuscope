@@ -3,7 +3,9 @@ VM1 candidate camera
 Hopefully works better than the original camera choice
 """
 
-from uscope.imager.properties import V4L2ImagerProperties, AutoExposureSoftwareVP, AutoExposureSoftwareTargetVP
+from uscope.imager.properties import (CAMERA_AUTO_EXPOSURE, V4L2ImagerProperties,
+                                      AutoExposureSoftwareVP,
+                                      AutoExposureSoftwareTargetVP)
 from collections import OrderedDict
 """
 this is a "menu"
@@ -27,7 +29,7 @@ groups_gst = OrderedDict([(
         {
             "prop_name": "Auto Exposure",
             "disp_name": "Auto Exposure",
-            "default": True,
+            "default": False,
             "type": "bool",
             "conv": "v4l2_auto_exposure",
             "optional": True,
@@ -36,7 +38,7 @@ groups_gst = OrderedDict([(
         {
             "prop_name": "Exposure, Auto",
             "disp_name": "Auto Exposure (HW)",
-            "default": True,
+            "default": False,
             "type": "bool",
             "conv": "v4l2_auto_exposure",
             "optional": True,
@@ -238,9 +240,31 @@ class V4L2HY800BProperties(V4L2ImagerProperties):
     def get_auto_exposure_disp_property(self):
         return "Auto Exposure (SW)"
 
+    def disp_prop_was_rw(self, name, value):
+        names = self.auto_exposure_disp_properties()
+        if name in names and "Exposure" in self.disp2prop:
+            # The write callback runs before disp_cache receives this value.
+            active = value or any(self.disp_cache.get(k, False)
+                                  for k in names if k != name)
+            self.set_gui_driven(not active, disp_names=["Exposure"])
+        else:
+            super().disp_prop_was_rw(name, value)
+
     def cal_load(self, load_data_dir=True):
-        self.set_disp_properties({
+        saved = self._read_calibration(load_data_dir) or {}
+        # The HY-800B powers up in hardware AE, which silently ignores
+        # manual writes. Only software AE is offered by the normal UI.
+        # Old full calibrations may contain a stale hidden hardware flag.
+        values = {k: False for k in CAMERA_AUTO_EXPOSURE if k in self.disp2prop}
+        values.update({
             name: self.disp2prop[name]["default"]
             for name in LOCKED_DISP_PROPERTIES if name in self.disp2prop
         })
-        return super().cal_load(load_data_dir=load_data_dir)
+        if "Exposure" in self.disp2prop:
+            # Explicitly write the manual value after switching modes even
+            # when there is no saved exposure. Readback alone can be stale.
+            values["Exposure"] = self.disp_prop_read("Exposure")
+        values.update((k, v) for k, v in saved.items()
+                      if k not in CAMERA_AUTO_EXPOSURE)
+        self.set_disp_properties(values)
+        return bool(saved)

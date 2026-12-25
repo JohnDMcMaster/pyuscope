@@ -483,13 +483,16 @@ class ImagerProperties:
         # Then override microscope specific properties
         self.cal_load(load_data_dir=False)
 
-    def cal_load(self, load_data_dir=True):
+    def _read_calibration(self, load_data_dir):
         try:
-            j = self.microscope.usc.imager.cal_load(
+            return self.microscope.usc.imager.cal_load(
                 load_data_dir=load_data_dir)
         except Exception as e:
             self.log("WARNING: Failed to load cal: %s" % (e, ))
-            return False
+            return {}
+
+    def cal_load(self, load_data_dir=True):
+        j = self._read_calibration(load_data_dir)
         if not j:
             return False
         self.set_disp_properties(j)
