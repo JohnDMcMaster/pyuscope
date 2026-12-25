@@ -68,11 +68,6 @@ OFF, ALL, ARC, CUSTOM = "off", "all", "arc", "custom"
 STATUS_TICKS = 15
 
 
-def quadrant(q):
-    """VLR quadrant 0 starts at the USB tab, viewed from the LED face."""
-    return range(6 * q + 1, 6 * q + 7)
-
-
 def arc(nleds, center, width):
     """width LEDs (1 based) centred on center, wrapping around the ring"""
     half = width // 2
@@ -83,13 +78,13 @@ def arc_pixels(nleds, lit, rgb):
     return [tuple(rgb) if n in lit else (0, 0, 0) for n in range(1, nleds + 1)]
 
 
-def led_angle_image(n, nleds, led1_deg, clockwise):
+def led_angle_image(n, nleds, led1_deg):
     """Image angle of LED n: degrees counterclockwise from image right"""
     step = 360.0 / nleds * (n - 1)
-    return led1_deg - step if clockwise else led1_deg + step
+    return (led1_deg + step) % 360
 
 
-def annotate(img, lit, nleds, led1_deg, clockwise, text):
+def annotate(img, lit, nleds, led1_deg, text):
     """Ring diagram (lit LEDs highlighted) and a label, top left, in place"""
     s = max(1.0, img.shape[1] / 960.0)
     r = int(40 * s)
@@ -97,7 +92,7 @@ def annotate(img, lit, nleds, led1_deg, clockwise, text):
     cv2.circle(img, (cx, cy), int(r + 12 * s), (0, 0, 0), -1, cv2.LINE_AA)
     cv2.circle(img, (cx, cy), r, (90, 90, 90), 1, cv2.LINE_AA)
     for n in range(1, nleds + 1):
-        a = math.radians(led_angle_image(n, nleds, led1_deg, clockwise))
+        a = math.radians(led_angle_image(n, nleds, led1_deg))
         p = (int(cx + r * math.cos(a)), int(cy - r * math.sin(a)))
         on = n in lit
         cv2.circle(img, p, int((6 if on else 4) * s),
@@ -295,16 +290,13 @@ class RotationJob(ScriptJob):
             params = [cv2.IMWRITE_JPEG_QUALITY, 95] if s["extension"] == ".jpg" else []
             if not cv2.imwrite(path, bgr, params):
                 self.fail("Could not write " + path)
+            deg = led_angle_image(center, nleds, s["led1_deg"])
             if analysis is not None:
-                analysis.add(
-                    bgr,
-                    led_angle_image(center, nleds, s["led1_deg"],
-                                    s["clockwise"]))
-            deg = (center - 1) * 360.0 / nleds
+                analysis.add(bgr, deg)
             text = "LEDs %u-%u  %3.0f deg" % (lit[0], lit[-1], deg)
             if len(lit) == 1:
                 text = "LED %u  %3.0f deg" % (lit[0], deg)
-            annotate(bgr, lit, nleds, s["led1_deg"], s["clockwise"], text)
+            annotate(bgr, lit, nleds, s["led1_deg"], text)
             annotated = os.path.join(anim_dir, "%02d.jpg" % i)
             if not cv2.imwrite(annotated, bgr, [cv2.IMWRITE_JPEG_QUALITY, 95]):
                 self.fail("Could not write " + annotated)
@@ -390,6 +382,12 @@ class RingLightTab(ArgusTab):
         rotation = self._add_page("Rotation capture")
         rotation.addWidget(self._capture_group())
         rotation.addStretch()
+        for diagram in (self.diagram, self.rotation_diagram):
+            self.auto_quarters_cb.toggled.connect(diagram.set_auto_quarters)
+            diagram.angleChanged.connect(self.led1_sb.setValue)
+            self.led1_sb.valueChanged.connect(diagram.set_angle)
+        self.led1_sb.valueChanged.connect(self._update_pos_label)
+        self.quarter_alignment_cb.currentIndexChanged.connect(self._align_quarters)
         self.host.pattern.connect(self._job_pattern)
         self._show_patterns()
 
@@ -401,6 +399,11 @@ class RingLightTab(ArgusTab):
         scroll.setWidget(inner)
         self.tabs.addTab(scroll, title)
         return layout
+
+    def _align_quarters(self):
+        degrees = self.quarter_alignment_cb.currentData()
+        for diagram in (self.diagram, self.rotation_diagram):
+            diagram.set_quarter_alignment(degrees)
 
     def _job_pattern(self, lit, pixels, brightness):
         self.diagram.show_pattern(lit, pixels, brightness)
@@ -481,18 +484,36 @@ class RingLightTab(ArgusTab):
             layout.addWidget(spin, row, 3)
         self.bright_sb = self.levels[-1]
 
-        help_l = QLabel("Click an LED or quadrant to toggle. Right-click an LED "
-                        "to set its color. View from the LED face.")
+        help_l = QLabel("Click an LED to toggle it. Right-click an LED "
+                        "to set its color. Drag USB to align the ring as seen from above.")
         help_l.setWordWrap(True)
         layout.addWidget(help_l, 6, 0, 1, 4)
         self.diagram = LedRing()
         self.leds = self.diagram.leds
         self.quadrants = self.diagram.quadrants
         for q, button in enumerate(self.quadrants):
-            button.clicked.connect(lambda _, q=q: self._toggle(quadrant(q)))
+            button.clicked.connect(lambda _, q=q: self._toggle(self.diagram.quarter(q)))
+        for q, button in enumerate(self.diagram.only_buttons):
+            button.clicked.connect(lambda _, q=q: self._only_quarter(q))
         for n, led in self.leds.items():
             led.clicked.connect(lambda _, n=n: self._toggle([n]))
             led.customContextMenuRequested.connect(lambda _, n=n: self._pick_color(n))
+        self.auto_quarters_cb = QCheckBox("Auto rotate quarters")
+        self.auto_quarters_cb.setToolTip(
+            "Keep Q0–Q3 fixed on screen and assign the nearest six LEDs to each. "
+            "Uncheck to rotate the groups with the PCB.")
+        quarters = QHBoxLayout()
+        quarters.addWidget(self.auto_quarters_cb)
+        quarters.addStretch()
+        quarters.addWidget(QLabel("Quarter alignment"))
+        self.quarter_alignment_cb = QComboBox()
+        for degrees in (0, 45):
+            self.quarter_alignment_cb.addItem(f"{degrees}°", degrees)
+        self.quarter_alignment_cb.setToolTip(
+            "At 0° Q0 starts at USB. At 45° Q0 spans both sides of USB. "
+            "With Auto rotate quarters, the reference is the top of the screen.")
+        quarters.addWidget(self.quarter_alignment_cb)
+        layout.addLayout(quarters, 7, 0, 1, 4)
         reset = QPushButton("Clear individual colors")
         reset.clicked.connect(self._clear_colors)
         layout.addWidget(reset, 8, 0, 1, 4)
@@ -528,8 +549,9 @@ class RingLightTab(ArgusTab):
         hint.setWordWrap(True)
         layout.addWidget(hint, 0, 0, 1, 4)
         self.rotation_diagram = LedRing()
-        self.rotation_diagram.setEnabled(False)
-        for button in self.rotation_diagram.quadrants:
+        for led in self.rotation_diagram.leds.values():
+            led.setEnabled(False)
+        for button in self.rotation_diagram.quadrants + self.rotation_diagram.only_buttons:
             button.hide()
         self.rotation_width = QSpinBox()
         self.rotation_start = QSpinBox()
@@ -546,14 +568,13 @@ class RingLightTab(ArgusTab):
         layout.addWidget(QLabel("LED 1 (deg)"), row, 0)
         self.led1_sb = QSpinBox()
         self.led1_sb.setRange(-180, 359)
-        self.led1_sb.setValue(0)
+        self.led1_sb.setValue(90)
         self.led1_sb.setToolTip(
             "Where LED 1 lights the target from, degrees counterclockwise "
             "from image right. Orients the ring diagram and the post "
             "processing direction maps")
         layout.addWidget(self.led1_sb, row, 1)
-        self.cw_cb = QCheckBox("Clockwise in image")
-        layout.addWidget(self.cw_cb, row, 2, 1, 2)
+        layout.addWidget(QLabel("Drag USB to align"), row, 2, 1, 2)
 
         row += 1
         layout.addWidget(QLabel("Positions"), row, 0)
@@ -692,14 +713,13 @@ class RingLightTab(ArgusTab):
             "loops": self.loops_sb.value(),
             "analyze": self.analyze_cb.isChecked(),
             "led1_deg": self.led1_sb.value(),
-            "clockwise": self.cw_cb.isChecked(),
         }
 
     def _update_pos_label(self):
         n = self.pos_slider.maximum()
         self.pos_l.setText("LED %u (%.0f deg)" %
                            (self.pos_slider.value(),
-                            (self.pos_slider.value() - 1) * 360.0 / n))
+                            led_angle_image(self.pos_slider.value(), n, self.diagram.angle)))
 
     def mode(self):
         for mode, pb in self.mode_pbs.items():
@@ -748,6 +768,12 @@ class RingLightTab(ArgusTab):
         if self.mode() == CUSTOM:
             return self.selected.copy()
         return set()
+
+    def _only_quarter(self, q):
+        if self.mode() != CUSTOM:
+            self.overrides.clear()
+        self.selected = set(self.diagram.quarter(q))
+        self.set_mode(CUSTOM)
 
     def _toggle(self, numbers):
         self.selected = self._lit()
@@ -895,7 +921,7 @@ class RingLightTab(ArgusTab):
         self.update_timer.stop()
         self.lighting.setEnabled(not running)
         for w in (self.connect_pb, self.steps_cb, self.loops_sb, self.analyze_cb,
-                  self.rotation_width, self.rotation_start, self.led1_sb, self.cw_cb,
+                  self.rotation_width, self.rotation_start, self.led1_sb, self.rotation_diagram,
                   self.settle_sb, self.fps_sb, self.gif_cb, self.mp4_cb,
                   self.job_name_le, self.snapshot_suffix_cb):
             w.setEnabled(not running)
@@ -967,6 +993,8 @@ class RingLightTab(ArgusTab):
         s = self.settings()
         # Remember the user's mode, not a temporary rotation frame or the
         # power-off command sent during shutdown.
+        s["quarter_alignment"] = self.quarter_alignment_cb.currentData()
+        s["auto_quarters"] = self.auto_quarters_cb.isChecked()
         s["mode"] = self.mode()
         s["selected"] = sorted(self.selected)
         s["overrides"] = {str(n): rgb for n, rgb in self.overrides.items()}
@@ -992,11 +1020,13 @@ class RingLightTab(ArgusTab):
             ("loops", self.loops_sb.setValue),
             ("analyze", self.analyze_cb.setChecked),
             ("led1_deg", self.led1_sb.setValue),
-            ("clockwise", self.cw_cb.setChecked),
+            ("auto_quarters", self.auto_quarters_cb.setChecked),
         ]
         for key, setter in widgets:
             if key in j:
                 setter(j[key])
+        alignment = self.quarter_alignment_cb.findData(j.get("quarter_alignment", 0))
+        self.quarter_alignment_cb.setCurrentIndex(max(0, alignment))
         index = self.steps_cb.findData(j.get("steps"))
         if index >= 0:
             self.steps_cb.setCurrentIndex(index)

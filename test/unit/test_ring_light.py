@@ -277,7 +277,7 @@ class TestRingLight(unittest.TestCase):
                          ["Lighting", "Rotation capture"])
         self.assertFalse(t.start_pb.isVisible())
         center = t.diagram.center
-        for n, (x, y) in {1: (0, -1), 7: (1, 0), 13: (0, 1), 19: (-1, 0)}.items():
+        for n, (x, y) in {1: (0, -1), 7: (-1, 0), 13: (0, 1), 19: (1, 0)}.items():
             pos = t.leds[n].geometry().center()
             self.assertAlmostEqual(pos.x(), center.x() + x*t.diagram.radius, delta=1)
             self.assertAlmostEqual(pos.y(), center.y() + y*t.diagram.radius, delta=1)
@@ -301,3 +301,124 @@ class TestRingLight(unittest.TestCase):
         self.assertEqual({n for n, led in t.rotation_diagram.leds.items() if led.on},
                          {23, 24, 1})
         self.assertEqual(t._lit(), {7})
+
+    def test_drag_alignment(self):
+        from PyQt5.QtCore import Qt, QPoint
+        from uscope.gui_plugins.ring_light.tab import led_angle_image
+        t = self.tab
+        t.resize(920, 740)
+        t.show()
+        self.addCleanup(t.close)
+        t.quadrants[0].click()
+        t.update_timer.stop()
+        app.processEvents()
+        original = t._pixels()
+        self.ring.reset_mock()
+        for index, target, degrees in [(0, QPoint(175, 0), 0),
+                                       (1, QPoint(0, 175), 270)]:
+            t.tabs.setCurrentIndex(index)
+            app.processEvents()
+            ring = (t.diagram, t.rotation_diagram)[index]
+            start = ring.transform.map(ring.usb.center()).toPoint()
+            end = ring.center.toPoint() + target
+            QTest.mousePress(ring, Qt.LeftButton, pos=start)
+            QTest.mouseMove(ring, end)
+            QTest.mouseRelease(ring, Qt.LeftButton, pos=end)
+            self.assertEqual(t.led1_sb.value(), degrees)
+            self.assertEqual(t.diagram.angle, degrees)
+            self.assertEqual(t.rotation_diagram.angle, degrees)
+            self.assertEqual(t._pixels(), original)
+            self.assertFalse(t.update_timer.isActive())
+        self.ring.set_pixels.assert_not_called()
+        self.assertEqual(led_angle_image(7, 24, t.settings()["led1_deg"]), 0)
+        cache = {}
+        t._cache_save(cache)
+        self.assertNotIn("clockwise", cache["ring_light"])
+        cache["ring_light"]["clockwise"] = True  # obsolete setting
+        other = self.make_tab()
+        other._cache_load(cache)
+        self.assertEqual(other.diagram.angle, 270)
+        self.assertEqual(other.rotation_diagram.angle, 270)
+        self.assertGreater(other.leds[7].x(), other.leds[1].x())
+
+    def test_auto_rotate_quarters(self):
+        t = self.tab
+        ring = t.diagram
+        q0 = t.quadrants[0]
+        fixed = q0.pos()
+        t.auto_quarters_cb.setChecked(True)
+        t.led1_sb.setValue(0)
+        self.assertEqual(q0.pos(), fixed)
+        q0.click()
+        self.assertEqual(t._lit(), set(range(7, 13)))
+        t.update_timer.stop()
+        t.auto_quarters_cb.setChecked(False)
+        self.assertNotEqual(q0.pos(), fixed)
+        self.assertTrue(t.quadrants[1].isChecked())
+        self.assertFalse(q0.isChecked())
+        q0.click()
+        self.assertEqual(t._lit(), set(range(1, 13)))
+        t.update_timer.stop()
+        t.auto_quarters_cb.setChecked(True)
+        t.led1_sb.setValue(106)
+        self.assertEqual(ring.quarter(0), (24, 1, 2, 3, 4, 5))
+        self.assertEqual(q0.pos(), fixed)
+        self.assertFalse(q0.isChecked())
+        self.assertEqual(t._lit(), set(range(1, 13)))
+        self.assertFalse(t.update_timer.isActive())
+        cache = {}
+        t._cache_save(cache)
+        other = self.make_tab()
+        other._cache_load(cache)
+        self.assertTrue(other.auto_quarters_cb.isChecked())
+        self.assertEqual(other.diagram.quarter(0), ring.quarter(0))
+        self.assertEqual(other.rotation_diagram.quarter(0), ring.quarter(0))
+
+    def test_quarter_alignment(self):
+        t = self.tab
+        ring = t.diagram
+        t.led1_sb.setValue(0)
+        self.assertEqual(ring.quarter(0), (1, 2, 3, 4, 5, 6))
+        t.quarter_alignment_cb.setCurrentText("45°")
+        self.assertEqual(ring.quarter(0), (22, 23, 24, 1, 2, 3))
+        t.quadrants[0].click()
+        self.assertEqual(t._lit(), set(ring.quarter(0)))
+        t.update_timer.stop()
+        t.auto_quarters_cb.setChecked(True)
+        self.assertEqual(ring.quarter(0), (4, 5, 6, 7, 8, 9))
+        self.assertTrue(t.quadrants[3].isChecked())
+        self.assertEqual(sorted(n for q in range(4) for n in ring.quarter(q)),
+                         list(range(1, 25)))
+        cache = {}
+        t._cache_save(cache)
+        other = self.make_tab()
+        other._cache_load(cache)
+        self.assertEqual(other.quarter_alignment_cb.currentData(), 45)
+        self.assertEqual(other.rotation_diagram.quarter(0), ring.quarter(0))
+        t.quarter_alignment_cb.setCurrentText("0°")
+        self.assertEqual(ring.quarter(0), (7, 8, 9, 10, 11, 12))
+        self.assertEqual(t._lit(), {22, 23, 24, 1, 2, 3})
+        self.assertFalse(t.update_timer.isActive())
+        self.assertEqual(t.led1_sb.value(), 0)
+
+    def test_only_and_toggle_quarters(self):
+        t = self.tab
+        t.set_mode(ALL)
+        t.quarter_alignment_cb.setCurrentText("45°")
+        t.auto_quarters_cb.setChecked(True)
+        t.led1_sb.setValue(0)
+        only = t.diagram.only_buttons
+        only[0].click()
+        first = set(range(4, 10))
+        self.assertEqual(t._lit(), first)
+        only[0].click()
+        self.assertEqual(t._lit(), first)
+        t.quadrants[1].click()
+        self.assertEqual(t._lit(), first | set(range(10, 16)))
+        t.quadrants[0].click()
+        self.assertEqual(t._lit(), set(range(10, 16)))
+        only[3].click()
+        self.assertEqual(t._lit(), {22, 23, 24, 1, 2, 3})
+        self.assertEqual([b.isChecked() for b in t.quadrants],
+                         [False, False, False, True])
+        self.assertTrue(all(b.isHidden() for b in t.rotation_diagram.only_buttons))
