@@ -184,9 +184,16 @@ class Plugin(GstImagerPlugin):
         MJPEG: decode to YUY2, the format of uncompressed captures
         (see gst_decode_image())
         """
+        # UVC can deliver full-sized buffers with missing or displaced
+        # scanlines. Reject them before JPEG decoding and the preview /
+        # capture tee, including after a resolution change or reconnect.
+        guard = Gst.ElementFactory.make("identity")
+        guard.set_property("drop-buffer-flags", Gst.BufferFlags.CORRUPTED)
+        guard.set_property("signal-handoffs", False)
+        ret = [guard]
         selector = self.encoding_selector()
         if selector is None:
-            return []
+            return ret
         active = selector.active()
         how = selector.how()
         raw_w, raw_h = self.session.usc.imager.raw_wh()
@@ -196,8 +203,7 @@ class Plugin(GstImagerPlugin):
         print("Camera stream: %s %ux%u (%s)" %
               (encoding_mod.label(active), raw_w, raw_h, how))
         if active != "mjpeg":
-            return []
-        ret = []
+            return ret
         for factory, caps in (
             ("capsfilter", "image/jpeg,width=%u,height=%u" % (raw_w, raw_h)),
             ("jpegdec", None),
