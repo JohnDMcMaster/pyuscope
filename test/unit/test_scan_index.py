@@ -1,4 +1,5 @@
 #!/usr/bin/env -S uv run
+import json
 import os
 import shutil
 import tempfile
@@ -22,6 +23,21 @@ class TestOpenSet(unittest.TestCase):
         for fn in ("c000_r000.jpg", "c001_r000.jpg", "c000_r001.jpg"):
             self.touch(fn)
         self.assertEqual(get_open_set(index_scan_images(self.dir)), {(1, 1)})
+
+    def test_wafer_grid(self):
+        points = {str(i): dict(col=x, row=y)
+                  for i, (x, y) in enumerate([(0, 1), (1, 1), (1, 0)])}
+        scan = {"pconfig": {"points-xy3p": {"wafer": {"radius": 10}}},
+                "points-xy3p": {"points": points}}
+        with open(os.path.join(self.dir, "uscan.json"), "w") as f:
+            json.dump(scan, f)
+        dest = os.path.join(self.dir, "stack")
+        os.mkdir(dest)
+        for name in ("c000_r001.jpg", "c001_r000.jpg"):
+            self.touch(os.path.join("stack", name))
+        self.assertEqual(get_open_set(index_scan_images(dest)), {(1, 1)})
+        self.touch("stack/c001_r001.jpg")
+        self.assertFalse(get_open_set(index_scan_images(dest)))
 
     def test_singleton(self):
         # Composite snapshot output

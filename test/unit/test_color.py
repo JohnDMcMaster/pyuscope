@@ -178,12 +178,73 @@ class _FakeCtx:
     def progress(self, frac, text):
         pass
 
+    def option(self, name, key, default=None):
+        return default
+
+    def exposure(self):
+        return 100
+
     def get_disp_properties(self):
         return {"White Balance Temperature": 4600, "Exposure": 100}
 
     def image_captured(self, mode=None):
         assert mode == "raw"
         return self.captured
+
+
+class _ExposureCtx(_FakeCtx):
+    """Linear white target with a clipped border outside the metering ROI."""
+
+    def __init__(self, start, tune=True):
+        self.exp = start
+        self.tune = tune
+        self.auto = False
+        self.writes = []
+        self.fail = False
+
+    def option(self, name, key, default=None):
+        assert (name, key) == ("white_balance", "auto_exposure")
+        return self.tune
+
+    def exposure(self):
+        return self.exp
+
+    def exposure_range(self):
+        return 1, 500
+
+    def set_exposure(self, value):
+        self.writes.append(value)
+        self.exp = value
+
+    def get_auto_exposure(self):
+        return self.auto
+
+    def set_auto_exposure(self, value):
+        self.auto = value
+
+    def camera_auto_exposure_off(self):
+        from contextlib import nullcontext
+        return nullcontext()
+
+    def log(self, msg):
+        pass
+
+    def wait_imaging_ok(self):
+        pass
+
+    def sleep(self, seconds):
+        pass
+
+    def image(self):
+        return self.image_captured().image
+
+    def image_captured(self, mode=None):
+        if self.fail and self.writes:
+            raise RuntimeError("capture stopped")
+        arr = _white((255, 255, 255))
+        center_roi(arr, 0.5)[:] = np.minimum(
+            [self.exp, self.exp // 2, self.exp // 2], 255)
+        return CapturedImage(image=Image.fromarray(arr))
 
 
 class TestWhiteBalanceCal(unittest.TestCase):
@@ -193,6 +254,40 @@ class TestWhiteBalanceCal(unittest.TestCase):
                             cal.name)
         cal.collect(ctx, ds)
         return cal.analyze(Dataset.load(ds.path))
+
+    def test_evaluate_leaves_exposure_alone(self):
+        ctx = _ExposureCtx(5, tune=False)
+        ctx.auto = True
+        self.assertFalse(self._run(ctx).ok)
+        self.assertEqual(ctx.writes, [])
+        self.assertTrue(ctx.auto)
+
+    def test_tune_dim_and_clipped(self):
+        for start in (5, 490):
+            with self.subTest(start=start):
+                ctx = _ExposureCtx(start)
+                result = self._run(ctx)
+                self.assertTrue(result.ok, result.message)
+                self.assertAlmostEqual(result.stats["levels"][0], 217, delta=13)
+                self.assertEqual(ctx.exp, start)
+                self.assertTrue(all(1 <= exp <= 500 for exp in ctx.writes))
+
+    def test_tune_limit(self):
+        ctx = _ExposureCtx(5)
+        ctx.exposure_range = lambda: (1, 10)
+        self.assertFalse(self._run(ctx).applicable())
+        self.assertEqual(ctx.writes, [10, 5])
+
+    def test_tune_restore_on_failure(self):
+        for auto in (False, True):
+            ctx = _ExposureCtx(5)
+            ctx.fail = True
+            ctx.auto = auto
+            with self.assertRaisesRegex(RuntimeError, "capture stopped"):
+                self._run(ctx)
+            self.assertEqual(ctx.auto, auto)
+            if not auto:
+                self.assertEqual(ctx.exp, 5)
 
     def test_registered(self):
         self.assertIn("white_balance", cal_names())
@@ -222,6 +317,16 @@ class TestWhiteBalanceCal(unittest.TestCase):
         result = self._run(_FakeCtx(im, data=data))
         np.testing.assert_allclose(result.entries[0].value["gains"],
                                    [2.0, 1.0, 4.0])
+
+    def test_blue_cast_manual_review(self):
+        result = self._run(_FakeCtx(Image.fromarray(_white((14, 65, 179)))))
+        self.assertTrue(result.applicable())
+        self.assertIn("increase R relative to B", result.extra["warning"])
+        gains = result.entries[0].value["gains"]
+        np.testing.assert_array_equal(apply_gains(_white((14, 65, 179)), gains),
+                                      _white((65, 65, 65)))
+        dark = self._run(_FakeCtx(Image.fromarray(_white((9, 65, 179)))))
+        self.assertFalse(dark.applicable())
 
     def test_saturated_fails(self):
         im = Image.fromarray(_white((255, 255, 200)))

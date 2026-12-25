@@ -118,6 +118,8 @@ class Calibration:
     # Setup / verification step: nothing to apply. GUI offers Evaluate
     # (options off) and Evaluate + tune (selected options on)
     evaluate_only = False
+    # Also offer Evaluate / Evaluate + tune on a calibration with Apply.
+    evaluate_and_tune = False
     # Calibration store keys this writes: GUI shows factory / per-unit / new
     cal_keys = ()
     # GUI can turn the cal_keys entries in use off / on without removing them

@@ -6,7 +6,7 @@ Front end for uscope/die_setup.py
 from uscope.gui.widgets import AWidget, ImageViewerDialog
 from uscope.gui.input_widget import InputWidget
 from uscope.gui.scripting import QtScriptHost, exec_prompt
-from uscope.die_setup import DieSetup, exposure_lock, result_freshness
+from uscope.die_setup import DieSetup, WaferSetup, exposure_lock, result_freshness
 from uscope.operations import OperationBusy
 from uscope.threads import ShutdownPhase
 
@@ -38,6 +38,10 @@ FRESHNESS_PERIOD = 5000
 
 
 class DieSetupWidget(AWidget):
+    setup_class = DieSetup
+    help_text = HELP
+    kind = "die"
+
     def __init__(self,
                  ac,
                  xy3p_corners=None,
@@ -61,7 +65,7 @@ class DieSetupWidget(AWidget):
         self.host.show_image_sig.connect(self.show_image)
         self.host.prompt_sig.connect(self.show_prompt)
         self.host.done_sig.connect(self.plugin_done)
-        self.die_setup = DieSetup(session=self.ac,
+        self.die_setup = self.setup_class(session=self.ac,
                                   host=self.host,
                                   busy=self.ac.busy_message)
 
@@ -72,7 +76,7 @@ class DieSetupWidget(AWidget):
     def _initUI(self):
         layout = QVBoxLayout()
 
-        help_l = QLabel(HELP)
+        help_l = QLabel(self.help_text)
         help_l.setWordWrap(True)
         layout.addWidget(help_l)
 
@@ -87,13 +91,17 @@ class DieSetupWidget(AWidget):
             layout.addLayout(hl)
 
         hl = QHBoxLayout()
-        self.find_pb = QPushButton("Find die")
+        self.find_pb = QPushButton("Find " + self.kind)
         self.find_pb.clicked.connect(self.find_clicked)
         hl.addWidget(self.find_pb)
         self.find_scan_pb = QPushButton("Find + Scan")
         self.find_scan_pb.clicked.connect(self.find_scan_clicked)
         self.find_scan_pb.setVisible(self.scan_widget is not None)
         hl.addWidget(self.find_scan_pb)
+        if self.kind == "wafer":
+            self.scan_found_pb = QPushButton("Scan found wafer")
+            self.scan_found_pb.clicked.connect(self.confirm_found)
+            hl.addWidget(self.scan_found_pb)
         self.stop_pb = QPushButton("Stop")
         self.stop_pb.setEnabled(False)
         self.stop_pb.clicked.connect(self.stop_clicked)
@@ -136,11 +144,12 @@ class DieSetupWidget(AWidget):
         """
         status = self.die_setup.status()
         corners = self.xy3p_corners() if self.xy3p_corners else None
-        return result_freshness(status["last"],
+        level, text = result_freshness(status["last"],
                                 self.ac.get_active_objective(),
                                 corners,
                                 time.time(),
                                 running=status["state"] == "running")
+        return level, text.replace("Find die", "Find " + self.kind)
 
     def exposure_lock(self):
         return exposure_lock(
@@ -149,13 +158,15 @@ class DieSetupWidget(AWidget):
 
     def update_freshness(self):
         level, text = self.freshness()
+        if self.kind == "wafer":
+            self.scan_found_pb.setEnabled(level == "ok")
         self.freshness_l.setText(text)
         self.freshness_l.setStyleSheet(FRESHNESS_STYLE[level])
 
     def set_status(self, s, log=False):
         self.status_l.setText("Status: " + s)
         if log:
-            self.ac.log("Die setup: " + s)
+            self.ac.log(self.kind.title() + " setup: " + s)
 
     def set_find_enabled(self, enabled):
         self.find_pb.setEnabled(enabled)
@@ -181,7 +192,8 @@ class DieSetupWidget(AWidget):
         if not self.scan_widget.confirm_scan(
                 die_mode=True,
                 find_first=True,
-                find_exposure=values.get("exposure") != "Keep current"):
+                wafer=self.kind == "wafer",
+                find_exposure=values.get("exposure") == "Sample"):
             return
         if self.start_find(values):
             self.scan_after = True
@@ -217,9 +229,7 @@ class DieSetupWidget(AWidget):
         last = self.die_setup.status()["last"]
         if last["result"] == "ok":
             s = last["summary"]
-            self.set_status(
-                "die %0.3f x %0.3f mm, rotation %0.2f deg. XY3P corners set"
-                % (s["width"], s["height"], s["rotation"]))
+            self.set_status(self.result_text(s))
             if scan:
                 self.scan_found()
             return
@@ -227,7 +237,11 @@ class DieSetupWidget(AWidget):
         text = str(last["error"])
         if last["debug_dir"]:
             text += "\n\nViews and die masks: %s" % last["debug_dir"]
-        QMessageBox.warning(self, "Die setup failed", text)
+        QMessageBox.warning(self, self.kind.title() + " setup failed", text)
+
+    def result_text(self, s):
+        return ("die %0.3f x %0.3f mm, rotation %0.2f deg. XY3P corners set"
+                % (s["width"], s["height"], s["rotation"]))
 
     def scan_found(self):
         """
@@ -278,11 +292,11 @@ class DieSetupWidget(AWidget):
             return
         for key in NOT_CACHED:
             values.pop(key, None)
-        cachej["die_setup"] = values
+        cachej[self.kind + "_setup"] = values
 
     def _cache_load(self, cachej):
         try:
-            values = dict(cachej.get("die_setup", {}))
+            values = dict(cachej.get(self.kind + "_setup", {}))
             for key in NOT_CACHED:
                 values.pop(key, None)
             self.input.setValues(values)
@@ -296,3 +310,35 @@ class DieSetupWidget(AWidget):
     def _shutdown_join(self):
         # Before the microscope is torn down (ArgusCommon joins last)
         self.die_setup.close()
+
+
+class WaferSetupWidget(DieSetupWidget):
+    setup_class = WaferSetup
+    kind = "wafer"
+    help_text = (
+        "Center a curved edge in focus, preferably on the left with bare stage "
+        "to the left and wafer to the right. Orient a flat at the top or bottom. "
+        "Use the correct objective and set exposure first. Find walks the rim "
+        "and checks distant edges at the same Z. Check clearance across the wafer. "
+        "Scan here for circular coverage. XY3P shows the enclosing rectangle.")
+
+    def result_text(self, summary):
+        w = summary["wafer"]
+        return "Diameter %.3f mm, center X %.3f Y %.3f mm" % (
+            2 * w["radius"], w["x"], w["y"])
+
+    def confirm_found(self):
+        if self.scan_widget.confirm_scan(die_mode=True, wafer=True):
+            self.scan_found()
+
+    def scan_found(self):
+        level, text = self.freshness()
+        if level != "ok" or not self.ac.is_idle():
+            self.set_status("Scan not started. " + text, log=True)
+            return
+        panorama = self.scan_widget.panorama
+        last = self.die_setup.status()["last"]
+        self.show_scan = True
+        self.set_status("Scanning wafer", log=True)
+        panorama.go_current_pconfig(planner=panorama.planner_widget_xy3p,
+                                    wafer=last["summary"]["wafer"])

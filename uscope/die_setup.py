@@ -104,7 +104,9 @@ def result_freshness(last, objective, xy3p_corners, now, running=False):
             when)
     text = "Find die: done %s" % when
     summary = last.get("summary")
-    if summary:
+    if summary and "wafer" in summary:
+        text += ", diameter %.3f mm" % (2 * summary["wafer"]["radius"])
+    elif summary:
         text += ", die %0.2f x %0.2f mm" % (summary["width"],
                                             summary["height"])
     if age >= AGE_BAD:
@@ -150,6 +152,8 @@ class DieSetup(ScanRunnerListener):
     # close(): wait this long for the script to stop by itself, then again
     # after a microscope stop
     JOIN_TIMEOUT = 5.0
+    script = SCRIPT
+    kind = "die"
 
     def __init__(self, session, host=None, operations=None, busy=None):
         """
@@ -178,12 +182,12 @@ class DieSetup(ScanRunnerListener):
             self.config = {
                 label: lconfig
                 for label, lconfig in self.runner.load(
-                    SCRIPT).input_config().items()
+                    self.script).input_config().items()
                 if lconfig.get("key") not in SCAN_KEYS
             }
         except Exception as e:
             self.load_error = str(e)
-            self.log(f"WARNING: die setup: failed to load {SCRIPT}: {e}")
+            self.log(f"WARNING: die setup: failed to load {self.script}: {e}")
             traceback.print_exc()
         self.running = False
         # Last log line that isn't a detail (indented)
@@ -315,7 +319,8 @@ class DieSetup(ScanRunnerListener):
             if self.closed:
                 raise DieSetupBusy("Shutting down")
         # Not under self.lock: status() stays available
-        op = self.operations.reserve("die_setup", "Die setup is running")
+        op = self.operations.reserve(self.kind + "_setup",
+                                     self.kind.title() + " setup is running")
         try:
             # Work admission doesn't know about (ex: a queued move)
             if not status_is_idle(self.session.microscope.system_status_ts()):
@@ -333,7 +338,7 @@ class DieSetup(ScanRunnerListener):
         except Exception:
             op.release()
             raise
-        self.log("Die setup: starting")
+        self.log(self.kind.title() + " setup: starting")
         try:
             self.runner.run(input_, parent=op)
         except Exception:
@@ -385,7 +390,7 @@ class DieSetup(ScanRunnerListener):
                 self.log_fd = open(
                     app_log.log_fn(microscope.usc.bc.get_data_dir(),
                                    microscope.name,
-                                   tag="die_setup"), "a")
+                                   tag=self.kind + "_setup"), "a")
             self.log_fd.write(msg + "\n")
             self.log_fd.flush()
 
@@ -400,7 +405,8 @@ class DieSetup(ScanRunnerListener):
             return
         with self.lock:
             self.milestone = msg
-        self.log(msg if msg.startswith("Die setup") else "Die setup: " + msg)
+        label = self.kind.title() + " setup"
+        self.log(msg if msg.startswith(label) else label + ": " + msg)
 
     def _done(self, plugin):
         last = None
@@ -431,9 +437,9 @@ class DieSetup(ScanRunnerListener):
                     "t": time.time(),
                 }
             if last["result"] == "ok":
-                self.log("Die setup: done, XY3P corners set")
+                self.log(self.kind.title() + " setup: done, XY3P corners set")
             else:
-                self.log(f"Die setup: failed: {last['error']}")
+                self.log(f"{self.kind.title()} setup failed: {last['error']}")
             # Script cleanup has run: free the microscope
             with self.lock:
                 self.last = last
@@ -443,3 +449,8 @@ class DieSetup(ScanRunnerListener):
             if op is not None:
                 op.release()
             self.finished.set()
+
+class WaferSetup(DieSetup):
+    """Use the same reservation, cancellation and result handling as Die."""
+    script = os.path.join(os.path.dirname(SCRIPT), "wafer_setup.py")
+    kind = "wafer"

@@ -14,6 +14,7 @@ from collections import OrderedDict
 from uscope.imager.gst_pipeline import GstImagerPipeline
 from uscope import util
 from uscope.gui import video_sink
+from uscope.gui.live_wb import LiveWhiteBalance
 
 import gi
 
@@ -91,6 +92,7 @@ class SinkxZoomableWidget(ArgusVideoWidget):
 
         # gstreamer rendering element
         self.sinkx = None
+        self.live_wb = LiveWhiteBalance()
         # Window ID from the sinkx element
         # Passed to kernel so it knows where to render
         self.winid = None
@@ -329,9 +331,12 @@ class SinkxZoomableWidget(ArgusVideoWidget):
         assert self.videoscale
         player.add(self.videoscale)
 
+        self.videoconvert = Gst.ElementFactory.make("videoconvert")
+        player.add(self.videoconvert)
         self.capsfilter = Gst.ElementFactory.make("capsfilter")
         self.update_crop_scale()
         player.add(self.capsfilter)
+        player.add(self.live_wb)
 
         self.sinkx = Gst.ElementFactory.make("ximagesink",
                                              self.gst_element_name)
@@ -346,8 +351,10 @@ class SinkxZoomableWidget(ArgusVideoWidget):
 
     def gst_link(self):
         assert self.videocrop.link(self.videoscale)
-        assert self.videoscale.link(self.capsfilter)
-        assert self.capsfilter.link(self.sinkx)
+        assert self.videoscale.link(self.videoconvert)
+        assert self.videoconvert.link(self.capsfilter)
+        assert self.capsfilter.link(self.live_wb)
+        assert self.live_wb.link(self.sinkx)
 
 
 class AppsinkZoomableWidget(SinkxZoomableWidget):
@@ -392,6 +399,7 @@ class AppsinkZoomableWidget(SinkxZoomableWidget):
         self.capsfilter.props.caps = Gst.Caps.from_string(self.caps_str())
         self.update_crop_scale()
         player.add(self.capsfilter)
+        player.add(self.live_wb)
 
         self.sinkx = Gst.ElementFactory.make("appsink", self.gst_element_name)
         assert self.sinkx
@@ -408,7 +416,8 @@ class AppsinkZoomableWidget(SinkxZoomableWidget):
         assert self.videocrop.link(self.videoscale)
         assert self.videoscale.link(self.videoconvert)
         assert self.videoconvert.link(self.capsfilter)
-        assert self.capsfilter.link(self.sinkx)
+        assert self.capsfilter.link(self.live_wb)
+        assert self.live_wb.link(self.sinkx)
 
     def max_wh(self):
         """
@@ -531,6 +540,7 @@ class GstVideoPipeline(GstImagerPipeline):
         winid: during ON_SYNC_MESSAGE give the winid to render to
         width/height:
         """
+        self.live_wb_gains = None
         self.widgets = OrderedDict()
         for widget_name in widget_configs:
             self.create_widget(widget_name)
@@ -552,8 +562,14 @@ class GstVideoPipeline(GstImagerPipeline):
             player=self.player,
             config=config,
         )
+        widget.live_wb.set_gains(self.live_wb_gains)
         self.widgets[widget_name] = widget
         return widget
+
+    def set_live_white_balance(self, gains):
+        self.live_wb_gains = gains
+        for widget in self.widgets.values():
+            widget.live_wb.set_gains(gains)
 
     def get_widget(self, name):
         """

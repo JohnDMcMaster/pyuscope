@@ -49,10 +49,10 @@ MAIN_TABS = [
     "Panorama",
     "Imager",
 ]
-PLANNER_TABS = ["XY3P", "XY2P", "Die"]
+PLANNER_TABS = ["XY3P", "XY2P", "Die", "Wafer"]
 PANORAMA_TABS = PLANNER_TABS + ["Stitching"]
 PANORAMA_EXPERT_TABS = ["Batch"]
-ADVANCED_TABS = ["GRBL", "Objective eval", "Scripting", "Calibrate"]
+ADVANCED_TABS = ["Calibrate", "GRBL", "Objective eval", "Scripting"]
 
 
 class TestArgusGui(unittest.TestCase):
@@ -60,7 +60,11 @@ class TestArgusGui(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         uconfig.usc = None
-        cls.mw = MainWindow(microscope="mock-grbl")
+        # A connected VLR must not change the default tab list or receive
+        # hardware commands from this mock microscope test.
+        from uscope.gui_plugins.ring_light import GUI_PLUGINS
+        with patch.object(GUI_PLUGINS[0], "present", return_value=False):
+            cls.mw = MainWindow(microscope="mock-grbl")
 
     @classmethod
     def tearDownClass(cls):
@@ -121,16 +125,16 @@ class TestArgusGui(unittest.TestCase):
                 self.assertEqual(label(), page)
                 self.assertTrue(widget.isVisible())
                 self.assertEqual(scan_widget.scan_name_le.isVisible(),
-                                 page != "Die")
+                                 page not in ("Die", "Wafer"))
                 self.assertEqual(scan_widget.controls_w.isVisible(),
-                                 page != "Die")
+                                 page not in ("Die", "Wafer"))
                 self.assertEqual(panorama.die_mode(), page == "Die")
             # Scan button above the fold: only as tall as the shown page
             for widget in panorama.planner_pages.values():
                 self.assertEqual(
                     widget.sizePolicy().verticalPolicy() ==
                     QSizePolicy.Ignored, widget
-                    is not panorama.die_setup_widget)
+                    is not panorama.wafer_setup_widget)
 
             corners = {
                 "ll": {"x": 1.0, "y": 2.0, "z": 0.0},
@@ -443,9 +447,56 @@ class TestArgusGui(unittest.TestCase):
             self.assertIsNotNone(self.mw.get_tab(name), name)
         self.assertIsNone(self.mw.get_tab("nonexistent"))
 
+    def test_white_balance_actions(self):
+        page = self.mw.get_tab("Calibrate").pages["white_balance"]
+        self.assertEqual([b.text() for b in page.run_pbs],
+                         ["Evaluate", "Evaluate + tune"])
+        with patch.object(page, "_run") as run:
+            for button, tune in zip(page.run_pbs, (False, True)):
+                button.click()
+                run.assert_called_with(tune=tune)
+                self.assertEqual(page.options(tune)["white_balance"]
+                                 ["auto_exposure"], tune)
+        self.assertIsNotNone(page.apply_pb)
+
+    def test_white_balance_rejected(self):
+        from unittest.mock import Mock
+        from uscope.cal.base import Result
+        from uscope.cal.store import CalEntry
+
+        cal = self.mw.get_tab("Calibrate")
+        page = cal.pages["white_balance"]
+        job = Mock()
+        job.succeeded.return_value = True
+        job.cal_session.datasets = {}
+        entry = CalEntry(key="imager.white_balance",
+                         value={"gains": [4.94, 1.0, 0.35]})
+        result = Result("white_balance", ok=False, entries=[entry],
+                        message="extreme gain ratio")
+        job.cal_session.results = {result.name: result}
+        with patch.object(page, "plugin", job):
+            cal.set_running(page)
+            page._done()
+            self.assertIn("White balance failed", page.status.text())
+            self.assertIn(result.message, page.status.text())
+            self.assertIn("Nothing to apply", page.status.text())
+            self.assertFalse(page.apply_pb.isEnabled())
+            self.assertEqual(page.tabs.currentIndex(), page.TAB_LOG)
+            result.ok = True
+            result.extra["warning"] = "Strong color cast"
+            cal.set_running(page)
+            page._done()
+            self.assertIn("Apply results", page.status.text())
+            self.assertIn("Strong color cast", page.status.text())
+            self.assertTrue(page.apply_pb.isEnabled())
+            self.assertEqual(page.tabs.currentIndex(), page.TAB_TABLES)
+            job.cal_session.apply_one.assert_not_called()
+        page.unapplied = False
+        page.update_buttons()
+
     def test_imager_tabs(self):
         tabs = self.mw.imagerTab.capture_tabs
-        self.assertEqual([tabs.tabText(i) for i in range(tabs.count())],
+        self.assertEqual(self.shown_tabs("Imager"),
                          ["Controls", "HDR", "Stacking", "Misc"])
         self.assertIs(tabs.widget(0), self.mw.ac.control_scroll)
 
@@ -729,6 +780,59 @@ class TestArgusGui(unittest.TestCase):
         self.assertTrue(imaging.snapshot_pb.isEnabled())
         for widget in motion_controls:
             self.assertTrue(widget.isEnabled(), widget)
+
+    def test_auto_queue(self):
+        import json
+        from unittest import mock
+        from uscope.gui.widgets import BatchImageTab
+        ac = self.mw.ac
+        with mock.patch.object(ac.scan, "abort_on_failure"), \
+                mock.patch.object(BatchImageTab, "batch_cache_load"), \
+                mock.patch.object(BatchImageTab, "batch_cache_save"), \
+                mock.patch.object(ac.motion_thread, "get_pos_cache",
+                                  return_value=dict(x=10., y=20., z=0.)):
+            batch = BatchImageTab(ac)
+            batch._initUI()
+            batch.add_auto("die")
+            batch.add_auto("wafer")
+            saved = json.loads(json.dumps(batch.scan_configs))
+            batch.del_all()
+            batch.loadj(saved)
+            jobs = [job["auto_setup"] for job in batch.scan_configs]
+            self.assertEqual([job["kind"] for job in jobs], ["die", "wafer"])
+            self.assertEqual(jobs[1]["start"]["x"], 10.)
+            self.assertEqual(jobs[1]["values"]["diameter"], "Auto (curvature)")
+
+    def test_wafer_find_scan(self):
+        from unittest import mock
+        panorama = self.mw.panoramaTab
+        widget = panorama.wafer_setup_widget
+        plugin = widget.die_setup.runner.plugin
+        wafer = dict(x=2., y=2., radius=1., margin=.1)
+
+        def find():
+            plugin.summary = {"wafer": wafer}
+            plugin.exposure_lock = 173
+            plugin.planner_set_xy3p_corners({
+                "ll": dict(x=1., y=1., z=0.),
+                "ul": dict(x=1., y=3., z=0.),
+                "lr": dict(x=3., y=1., z=0.),
+            })
+
+        with mock.patch.object(plugin, "run_test", find), \
+                mock.patch.object(widget.scan_widget, "confirm_scan", return_value=True), \
+                mock.patch.object(self.mw.ac.scan, "run") as run:
+            widget.find_scan_clicked()
+            deadline = time.time() + 10
+            while widget.running or widget.stop_pb.isEnabled():
+                self.assertLess(time.time(), deadline)
+                app.processEvents()
+                time.sleep(.02)
+            run.assert_called_once()
+            pc = run.call_args.args[0][0]["pconfig"]
+            self.assertEqual(pc["points-xy3p"]["wafer"], wafer)
+            self.assertEqual(pc["imager"]["lock_exposure"], 173)
+            self.assertTrue(widget.scan_found_pb.isEnabled())
 
     def test_die_setup(self):
         """

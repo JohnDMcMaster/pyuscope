@@ -5,6 +5,7 @@ import os
 import numpy as np
 from PIL import Image
 
+from uscope.cal.analysis.color import center_roi
 from uscope.cal.analysis.illumination import (
     MASK_MAX_FRAC,
     IlluminationTables,
@@ -52,15 +53,60 @@ def restore_exposure(ctx, exposure, auto_exposure):
         ctx.set_auto_exposure(auto_exposure)
 
 
-def raw_levels(cap):
+def raw_levels(cap, roi_fraction=1.0):
     """(LEVEL_PCT percentile, clipped fraction) of a capture, 0 to 1"""
     arr = cap.data if cap.data is not None else np.asarray(cap.image)
+    if roi_fraction < 1.0:
+        arr = center_roi(arr, roi_fraction)
     full = frame_full_scale(arr)
     if arr.ndim == 3:
         arr = arr.max(axis=2)
     arr = arr[::4, ::4].astype(np.float32) / full
     return (float(np.percentile(arr, LEVEL_PCT)),
             float(np.mean(arr >= CLIP_LEVEL)))
+
+
+def auto_expose_target(ctx, max_iter=8, roi_fraction=1.0, target=LEVEL_TARGET):
+    """
+    Adjust exposure so the target is bright but not clipped (raw data)
+    Returns the final exposure or None
+    """
+    exp = ctx.exposure()
+    if exp is None:
+        if ctx.get_auto_exposure() is not None:
+            ctx.log("Camera has no manual exposure: using its auto "
+                    "exposure")
+            ctx.set_auto_exposure(True)
+            ctx.sleep(2.0)
+        else:
+            ctx.log("Camera has no exposure control: skipping")
+        return None
+    if ctx.get_auto_exposure():
+        ctx.log("Turning off camera auto exposure")
+        ctx.set_auto_exposure(False)
+    rng = ctx.exposure_range()
+    for _i in range(max_iter):
+        ctx.check_running()
+        level, clipped = raw_levels(settled_capture(ctx), roi_fraction)
+        ctx.log("  exposure %s: level %0.3f, clipped %0.4f" %
+                (exp, level, clipped))
+        if clipped > CLIP_MAX_FRAC:
+            factor = 0.5 if level >= CLIP_LEVEL else min(
+                0.9, target / max(level, 1e-3))
+        elif abs(level - target) < 0.05:
+            break
+        else:
+            factor = min(4.0,
+                         max(0.25, target / max(level, 1e-3)))
+        new = int(round(_clamp(exp * factor, rng)))
+        if new == exp:
+            ctx.log("  exposure limit reached")
+            break
+        ctx.set_exposure(new)
+        exp = new
+    else:
+        ctx.log("  exposure did not converge")
+    return exp
 
 
 class FlatFieldCal(Calibration):
@@ -173,46 +219,7 @@ class FlatFieldCal(Calibration):
             store.get("imager.response", {"pixel_format": pixel_format}))
 
     def auto_expose(self, ctx, max_iter=8):
-        """
-        Adjust exposure so the target is bright but not clipped (raw data)
-        Returns the final exposure or None
-        """
-        exp = ctx.exposure()
-        if exp is None:
-            if ctx.get_auto_exposure() is not None:
-                ctx.log("Camera has no manual exposure: using its auto "
-                        "exposure")
-                ctx.set_auto_exposure(True)
-                ctx.sleep(2.0)
-            else:
-                ctx.log("Camera has no exposure control: skipping")
-            return None
-        if ctx.get_auto_exposure():
-            ctx.log("Turning off camera auto exposure")
-            ctx.set_auto_exposure(False)
-        rng = ctx.exposure_range()
-        for _i in range(max_iter):
-            ctx.check_running()
-            level, clipped = raw_levels(settled_capture(ctx))
-            ctx.log("  exposure %s: level %0.3f, clipped %0.4f" %
-                    (exp, level, clipped))
-            if clipped > CLIP_MAX_FRAC:
-                factor = 0.5 if level >= CLIP_LEVEL else min(
-                    0.9, LEVEL_TARGET / max(level, 1e-3))
-            elif abs(level - LEVEL_TARGET) < 0.05:
-                break
-            else:
-                factor = min(4.0,
-                             max(0.25, LEVEL_TARGET / max(level, 1e-3)))
-            new = int(round(_clamp(exp * factor, rng)))
-            if new == exp:
-                ctx.log("  exposure limit reached")
-                break
-            ctx.set_exposure(new)
-            exp = new
-        else:
-            ctx.log("  exposure did not converge")
-        return exp
+        return auto_expose_target(ctx, max_iter=max_iter)
 
     def analyze(self, ds, log=None):
         log = log or (lambda s: None)

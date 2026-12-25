@@ -97,6 +97,9 @@ def write_html_viewer(iindex, output_filename=None):
             <tr>
 """
         for col in range(iindex["cols"]):
+            if (col, row) not in iindex["crs"]:
+                out += "<td></td>\n"
+                continue
             fn_rel = iindex["crs"][(col, row)]["basename"]
             out += f"""\
             <td><img src="{fn_rel}"></td>
@@ -128,7 +131,7 @@ def write_snapshot_grid(iindex, output_filename=None):
     print('Calculating dimensions...')
 
     #with Image.open(fns_in[0]) as im0:
-    this0 = iindex["crs"][(0, 0)]
+    this0 = next(iter(iindex["crs"].values()))
     im0 = Image.open(os.path.join(iindex["dir"], this0["basename"]))
     spacing = int(im0.height * 0.05)
     w = im0.size[0] * iindex["cols"] + spacing * (iindex["cols"] - 1)
@@ -414,6 +417,8 @@ class QuickPano:
                 col = self.iindex["cols"] - col - 1
                 #for this in self.iindex["images"].values():
                 # col, row = this["col"], this["row"]
+                if (col, row) not in self.cr2info:
+                    continue
                 info = self.cr2info[(col, row)]
                 x, y = self.image_coordinate(col, row)
                 self.verbose and print(f"{row}r {col}c => {x} x {y} y")
@@ -445,6 +450,8 @@ class QuickPano:
                 # print("col", col, row)
                 #for this in self.iindex["images"].values():
                 # col, row = this["col"], this["row"]
+                if (col, row) not in self.cr2info:
+                    continue
                 info = self.cr2info[(col, row)]
                 x, y = self.image_coordinate(col, row)
                 self.verbose and print(f"{row}r {col}c => {x} x {y} y")
@@ -524,7 +531,8 @@ class QuickPano:
                 f"Quick pano needs one image per tile but {self.iindex['dir']} has stacks / HDR / stabilization: composite them first"
             )
         self.load_scan_json()
-        if len(self.cr2info) != self.iindex["rows"] * self.iindex["cols"]:
+        wafer = self.uscan.get("pconfig", {}).get("points-xy3p", {}).get("wafer")
+        if not wafer and len(self.cr2info) != self.iindex["rows"] * self.iindex["cols"]:
             raise QuickPanoInputError("Incomplete tile grid")
         self.new_dst()
         self.fill_dst()

@@ -14,12 +14,36 @@ from PyQt5.QtCore import *
 from PyQt5.QtWidgets import *
 
 import time
+from copy import deepcopy
 import os.path
 import math
 from enum import Enum
 import traceback
 import json
 import json5
+
+
+class SnapshotNameLayout(QHBoxLayout):
+    """A snapshot name and format, optionally linked to the main snapshot UI."""
+    def __init__(self, source=None):
+        super().__init__()
+        from uscope.snapshot import SNAPSHOT_EXTENSIONS
+        self.addWidget(QLabel("File name"))
+        self.name = QLineEdit("unknown")
+        self.suffix = QComboBox()
+        self.suffix.addItems(SNAPSHOT_EXTENSIONS)
+        self.suffix.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Minimum)
+        self.addWidget(self.name)
+        self.addWidget(self.suffix)
+        if source is not None:
+            other = source.job_name_le
+            formats = source.snapshot_suffix_cb
+            self.name.setText(other.text())
+            self.suffix.setCurrentIndex(formats.currentIndex())
+            self.name.textChanged.connect(other.setText)
+            other.textChanged.connect(self.name.setText)
+            self.suffix.currentIndexChanged.connect(formats.setCurrentIndex)
+            formats.currentIndexChanged.connect(self.suffix.setCurrentIndex)
 
 
 class AMainWindow(QMainWindow):
@@ -576,7 +600,18 @@ class BatchImageTab(ArgusTab):
     def _initUI(self):
         self.layout = QVBoxLayout()
 
-        # TODO: we should also support script runs
+        hint = QLabel(
+            "Auto jobs return to the current stage position and find the sample "
+            "when the job runs. Center a lower-left die corner or a curved wafer "
+            "edge first. Set the file name and options on Die or Wafer.")
+        hint.setWordWrap(True)
+        self.layout.addWidget(hint)
+        row = QHBoxLayout()
+        for kind in ("die", "wafer"):
+            button = QPushButton("Add auto " + kind)
+            button.clicked.connect(lambda _, k=kind: self.add_auto(k))
+            row.addWidget(button)
+        self.layout.addLayout(row)
 
         self.add_pb = QPushButton("Add current scan")
         self.layout.addWidget(self.add_pb)
@@ -594,12 +629,8 @@ class BatchImageTab(ArgusTab):
         self.layout.addWidget(self.run_all_pb)
         self.run_all_pb.clicked.connect(self.run_all_clicked)
 
-        label = QLabel("Abort on first failure?")
-        self.layout.addWidget(label)
-        self.abort_cb = QCheckBox()
+        self.abort_cb = QCheckBox("Abort on first failure")
         self.layout.addWidget(self.abort_cb)
-        label.setVisible(False)
-        self.abort_cb.setVisible(False)
 
         # FIXME: allow editing scan parameters
         """
@@ -678,18 +709,61 @@ class BatchImageTab(ArgusTab):
 
     def add_cb(self, scan_config):
         self.scani += 1
-        self.pconfig_cb.addItem(
-            f"Job # {self.scani}: " +
-            os.path.basename(scan_config["out_dir_config"]["user_basename"]))
+        auto = scan_config.get("auto_setup")
+        label = os.path.basename(scan_config["out_dir_config"]["user_basename"])
+        if auto:
+            start = auto["start"]
+            label = ("Auto %s · %s · X %.3f Y %.3f · %s" %
+                     (auto["kind"], label, start["x"], start["y"], auto["objective"]))
+        self.pconfig_cb.addItem(f"Job # {self.scani}: " + label)
+
+    def add_auto(self, kind):
+        from uscope.planner.planner_util import microscope_to_planner_config
+        panorama = self.ac.scan.planner
+        if panorama is None or not self.ac.is_idle():
+            self.ac.log("Batch: load Panorama and wait for the stage to stop")
+            return
+        setup = {"die": panorama.die_setup_widget,
+                 "wafer": panorama.wafer_setup_widget}[kind]
+        try:
+            values = setup.die_setup.make_input(setup.input.getValues())
+            start = dict(self.ac.motion_thread.get_pos_cache())
+            axes = set("xyz" if self.ac.microscope.has_z() else "xy")
+            if set(start) != axes:
+                raise ValueError("Stage position unavailable")
+            self.ac.motion.check_valid_position(start)
+            out = panorama.planner_widget_xy3p.get_out_dir_j()
+            if not out:
+                return
+            objective = self.ac.objective_config()
+            pc = microscope_to_planner_config(self.ac.microscope,
+                                              objective=objective)
+            self.ac.mw.update_pconfig(pc)
+            pc["app"] = dict(app="argus", objective=objective,
+                             microscope=self.ac.microscope.name)
+        except (ValueError, TypeError) as exc:
+            self.ac.log("Cannot add auto %s: %s" % (kind, exc))
+            return
+        request = dict(kind=kind, values=values, start=start,
+                       objective=self.ac.get_active_objective())
+        self.append_job(dict(auto_setup=request, pconfig=pc, out_dir_config=out))
+
+    def append_job(self, scan_config):
+        self.scan_configs.append(deepcopy(scan_config))
+        self.add_cb(scan_config)
+        self.pconfig_cb.setCurrentIndex(len(self.scan_configs) - 1)
+        self.update_state()
 
     def add_clicked(self):
+        planner = self.ac.scan.planner
+        if planner and planner.active_setup():
+            self.add_auto(planner.active_setup().kind)
+            return
         scan_config = self.get_scan_config()
         if scan_config is None:
             self.ac.log("Batch: failed to get scan config")
             return
-        self.add_cb(scan_config)
-        self.scan_configs.append(scan_config)
-        self.update_state()
+        self.append_job(scan_config)
 
     def del_clicked(self):
         ret = QMessageBox.question(self, "Delete scan",
@@ -722,13 +796,19 @@ class BatchImageTab(ArgusTab):
         self.del_all()
 
     def run_all_clicked(self):
-        ret = QMessageBox.question(self, "Start scans?", "Start scans?",
+        if not self.scan_configs:
+            return
+        message = "Start %d scans?" % len(self.scan_configs)
+        if any("auto_setup" in job for job in self.scan_configs):
+            message += ("\nAutomatic jobs move to saved XYZ positions and search "
+                        "for edges. Check the objective, stage coordinates and clearance.")
+        ret = QMessageBox.question(self, "Start scans?", message,
                                    QMessageBox.Yes | QMessageBox.Cancel,
                                    QMessageBox.Cancel)
         if ret != QMessageBox.Yes:
             return
 
-        self.ac.scan.run(self.scan_configs)
+        self.ac.scan.run(deepcopy(self.scan_configs))
 
     def load_pb_clicked(self):
         directory = self.ac.bc.batch_data_dir()

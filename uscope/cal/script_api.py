@@ -34,6 +34,8 @@ def white_balance_calibrate(plugin, quality="quick", apply=True):
     if not result.ok:
         raise Exception("White balance failed: " + result.message)
     if apply:
+        if result.extra.get("warning"):
+            raise ValueError("Review white balance in Argus. " + result.message)
         session.apply_one(name)
     return result.entries[0].value["gains"]
 

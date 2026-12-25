@@ -331,6 +331,21 @@ class ScanRunner:
                 self.log("Run aborted: directory already exists")
                 ret["result"] = "init_failure"
                 return ret
+            finder = None
+            if "auto_setup" in hconfig:
+                from uscope.auto_scan import prepare, FindFailed
+                if dry:
+                    raise ValueError("Automatic setup requires live images")
+                try:
+                    finder = prepare(
+                        self.session, hconfig,
+                        lambda: self._stopped.is_set() or self._cancel.is_set(),
+                        self.log)
+                except MicroscopeStop:
+                    return {"result": "stopped", "hard_fail": True}
+                except FindFailed as exc:
+                    self.log("Automatic setup failed: %s" % exc)
+                    return {"result": "init_failure", "reason": str(exc)}
             # Fixed exposure, whatever happened to the camera since it was chosen
             exposure = pconfig.get("imager", {}).get("lock_exposure")
             if exposure is not None and not dry:
@@ -347,6 +362,8 @@ class ScanRunner:
                 log_fd_scan = StringIO()
             else:
                 os.mkdir(out_dir)
+                if finder and finder.debug_dir:
+                    finder.move_debug(out_dir)
                 log_fd_scan = open(os.path.join(out_dir, "uscan.log"), "w")
         except Exception as e:
             self.log(f"WARNING: scan setup failed: {e}")

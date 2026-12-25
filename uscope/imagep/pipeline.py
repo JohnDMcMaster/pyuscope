@@ -13,6 +13,8 @@ These are image processing algorithms such as HDR or focus stacking
 They generally take one or more images in and produce a single image out
 """
 
+from pathlib import Path
+from uscope.util import readj
 from uscope.scan_util import index_scan_images
 from uscope.imagep.util import EtherealImageR, EtherealImageW
 from uscope.imagep.streams import DirCSIP, SnapshotCSIP
@@ -32,11 +34,29 @@ from uscope import temp_file
 import json
 
 
-def get_open_set(working_iindex):
-    open_set = set()
-    for col in range(working_iindex["cols"]):
-        for row in range(working_iindex["rows"]):
-            open_set.add((col, row))
+def expected_tiles(index):
+    # Composite outputs can be several directories below the scan root.
+    directory = Path(index["dir"]).resolve()
+    for parent in (directory, *directory.parents):
+        filename = parent / "uscan.json"
+        if not filename.is_file():
+            continue
+        # Acquisition writes strict JSON. Use the fast parser for large maps.
+        try:
+            with filename.open() as f:
+                scan = json.load(f)
+        except json.JSONDecodeError:
+            scan = readj(str(filename))
+        if scan.get("pconfig", {}).get("points-xy3p", {}).get("wafer"):
+            points = scan["points-xy3p"]["points"]
+            return {(pt["col"], pt["row"]) for pt in points.values()}
+        break
+    return {(col, row) for col in range(index["cols"])
+            for row in range(index["rows"])}
+
+
+def get_open_set(working_iindex, expected=None):
+    open_set = expected_tiles(working_iindex) if expected is None else expected.copy()
     for filev in working_iindex["images"].values():
         # Singletons (ex: image.jpg from a composite snapshot) have no col / row
         open_set.discard((filev.get("col", 0), filev.get("row", 0)))
@@ -354,10 +374,11 @@ class CSImageProcessor(threading.Thread):
 
     def inspect_final_dir(self, working_iindex):
         healthy = True
-        n_healthy = working_iindex["cols"] * working_iindex["rows"]
+        expected = expected_tiles(working_iindex)
+        n_healthy = len(expected)
         n_actual = len(working_iindex["images"])
         self.log("Have %u / %u images" % (n_actual, n_healthy))
-        open_set = get_open_set(working_iindex)
+        open_set = get_open_set(working_iindex, expected)
         self.log("Failed to find: %u files" % (len(open_set)))
         for (col, row) in sorted(open_set):
             self.log("  c%03u_r%03u.jpg" % (col, row))

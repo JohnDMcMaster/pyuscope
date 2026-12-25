@@ -1423,7 +1423,8 @@ class CalRunWidget(QWidget):
             row.addWidget(QLabel("Quality"))
             row.addWidget(self.quality_cb)
         self.option_cbs = {}
-        if cal.evaluate_only and cal.options:
+        offer_tuning = cal.evaluate_only or cal.evaluate_and_tune
+        if offer_tuning and cal.options:
             row.addWidget(QLabel("Tune:"))
         for opt in cal.options:
             if opt.kind == "text":
@@ -1569,7 +1570,7 @@ class CalRunWidget(QWidget):
         self.enabled_cb = None
         self.report_pb = QPushButton("Open report")
         self.report_pb.clicked.connect(self._open_report)
-        if cal.evaluate_only:
+        if offer_tuning:
             evaluate_pb = QPushButton("Evaluate")
             evaluate_pb.setToolTip("Check the current setup without changing it")
             evaluate_pb.clicked.connect(lambda: self._run(tune=False))
@@ -1577,14 +1578,17 @@ class CalRunWidget(QWidget):
             tune_pb.setToolTip("Apply the selected tuning steps, then check")
             tune_pb.clicked.connect(lambda: self._run(tune=True))
             self.run_pbs = [evaluate_pb, tune_pb]
-            widgets = self.run_pbs + [self.report_pb]
         else:
             run_pb = QPushButton("Collect + analyze")
             run_pb.clicked.connect(lambda: self._run())
             self.run_pbs = [run_pb]
+        widgets = list(self.run_pbs)
+        if not cal.evaluate_only:
             self.apply_pb = QPushButton("Apply results")
             self.apply_pb.clicked.connect(self._apply)
-            widgets = [run_pb, self.apply_pb, self.report_pb]
+            widgets.append(self.apply_pb)
+        widgets.append(self.report_pb)
+        if not cal.evaluate_only:
             if cal.cal_keys:
                 self.reset_pb = QPushButton("Factory reset")
                 self.reset_pb.setToolTip(
@@ -1604,6 +1608,8 @@ class CalRunWidget(QWidget):
         self.progress = QProgressBar()
         layout.addWidget(self.progress)
         self.status = QLabel("Idle")
+        self.status.setWordWrap(True)
+        self.status.setTextFormat(Qt.PlainText)
         layout.addWidget(self.status)
 
         log_w = QWidget()
@@ -1948,8 +1954,6 @@ class CalRunWidget(QWidget):
     def _done(self, _plugin=None):
         ok = self.plugin and self.plugin.succeeded()
         self.status.setText("Finished" if ok else "Stopped / failed")
-        if ok:
-            self.tabs.setCurrentIndex(self.TAB_TABLES)
         if self.plugin and self.plugin.cal_session:
             for name, result in self.plugin.cal_session.results.items():
                 self._log("%s: %s" %
@@ -1959,6 +1963,27 @@ class CalRunWidget(QWidget):
             session = self.plugin.cal_session
             self.unapplied = any(r.applicable()
                                  for r in session.results.values())
+            # The worker can finish successfully even when analysis rejects
+            # the measurements. Only passing entries can populate New.
+            if ok:
+                failures = [
+                    "%s failed. %s" % (get_cal(name).title,
+                                       result.message or "See Log for details.")
+                    for name, result in session.results.items() if not result.ok
+                ]
+                if failures:
+                    if self.apply_pb is not None:
+                        failures.append("Only passing results can be applied."
+                                        if self.unapplied else "Nothing to apply.")
+                    self.status.setText("\n".join(failures))
+                elif self.unapplied and self.apply_pb is not None:
+                    warnings = [r.extra["warning"] for r in session.results.values()
+                                if r.extra.get("warning")]
+                    self.status.setText("\n".join(warnings + [
+                        "Review the new values and click Apply results to save them."
+                    ]))
+                self.tabs.setCurrentIndex(self.TAB_LOG if failures and
+                                          not self.unapplied else self.TAB_TABLES)
             for name, panel in self.result_panels.items():
                 result = session.results.get(name)
                 ds = session.datasets.get(name)
@@ -1999,6 +2024,8 @@ class CalRunWidget(QWidget):
         self._log("Applied: %s" % (", ".join(applied) or "(none)"))
         if applied:
             self.unapplied = False
+            self.status.setText("Applied " + ", ".join(
+                get_cal(name).title for name in applied))
         self._store_changed()
         self.update_buttons()
 

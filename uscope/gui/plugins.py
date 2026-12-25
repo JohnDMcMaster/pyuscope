@@ -112,12 +112,12 @@ class GuiPlugin:
     ORDER_STITCHING = 55
     ORDER_IMAGER = 60
     ORDER_XYSTITCH = 65
+    ORDER_CALIBRATE = 68
     ORDER_GRBL = 70
     ORDER_OBJECTIVE_EVAL = 80
     ORDER_DEFAULT = 85
     ORDER_BATCH = 90
     ORDER_SCRIPTING = 100
-    ORDER_CALIBRATE = 105
     ORDER_ADVANCED = 120
     # Advanced options pages (after General)
     ORDER_OBJECTIVES = 10
@@ -201,10 +201,12 @@ class GuiPlugin:
 
 
 GROUP_PANORAMA = "Panorama"
+GROUP_IMAGER = "Imager"
 GROUP_ADVANCED = "Advanced"
 # Group name => order of its top level tab
 GROUPS = {
     GROUP_PANORAMA: GuiPlugin.ORDER_PANORAMA,
+    GROUP_IMAGER: GuiPlugin.ORDER_IMAGER,
     GROUP_ADVANCED: GuiPlugin.ORDER_ADVANCED,
 }
 
@@ -238,6 +240,7 @@ BUILTIN_TABS = [
               order=GuiPlugin.ORDER_STITCHING),
     GuiPlugin("Imager",
               tab="uscope.gui.imaging:ImagerTab",
+              group=GROUP_IMAGER,
               order=GuiPlugin.ORDER_IMAGER,
               required=True),
     # Only with a stitch server configured
@@ -310,6 +313,7 @@ LAYOUTS = {
         "Snapshots",
         "Measure",
         "Imager",
+        "RingLight",
         "Calibrate",
         "Scripting",
     ],

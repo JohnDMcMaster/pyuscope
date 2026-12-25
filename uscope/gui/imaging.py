@@ -1,9 +1,9 @@
 from uscope.planner.planner_util import microscope_to_planner_config
 from uscope import config
 from collections import OrderedDict
-from uscope.gui.widgets import AWidget, ArgusTab, StackingWidget, StabilizationWidget
+from uscope.gui.widgets import SnapshotNameLayout, AWidget, ArgusTab, StackingWidget, StabilizationWidget
 from uscope.gui.video_record import VideoRecordWidget
-from uscope.gui.die_setup import DieSetupWidget
+from uscope.gui.die_setup import DieSetupWidget, WaferSetupWidget
 from uscope.imager.camera_hold import camera_hold
 from uscope.motion import motion_util
 from uscope.operations import OperationBusy
@@ -1468,7 +1468,8 @@ class PanoramaScanWidget(AWidget):
             return False
         return True
 
-    def confirm_scan(self, die_mode, find_first=False, find_exposure=False):
+    def confirm_scan(self, die_mode, find_first=False, find_exposure=False,
+                     wafer=False):
         """
         "Start scan?" with the scan / post processing settings
         find_first: Find die runs first (Die mode Find + Scan)
@@ -1478,7 +1479,7 @@ class PanoramaScanWidget(AWidget):
         autofocus = self.scan_autofocus(die_mode)
         # Scans of a Find die result lock its exposure
         lock = None if find_first else self.panorama.exposure_lock(die_mode)
-        locked = find_first or lock is not None
+        locked = wafer or find_first or lock is not None
         auto_exposure = self.ac.auto_exposure_enabled() and not locked
         auto_color = self.ac.auto_color_enabled()
         auto_color = False
@@ -1489,7 +1490,11 @@ class PanoramaScanWidget(AWidget):
             warning = f"\n\nWARNING: you have automatic exposure ({auto_exposure}) and/or color correction ({auto_color}) enabled. This will lead to an inconsistent capture"
             mb_type = QMessageBox.warning
 
-        if find_first:
+        if wafer:
+            warning += ("\n\nFind wafer checks the rim before scanning."
+                        if find_first else "\n\nScan the last fitted wafer.")
+            warning += "\nCircular coverage at fixed focus and exposure."
+        elif find_first:
             warning += "\n\nDie corners: Find die runs first, then the scan starts"
         elif die_mode:
             level, text = self.panorama.die_setup_widget.freshness()
@@ -1499,11 +1504,11 @@ class PanoramaScanWidget(AWidget):
             else:
                 warning += "\n\nDie corners: " + text
 
-        if find_first and find_exposure:
+        if not wafer and find_first and find_exposure:
             warning += "\nExposure: sampled across the die by Find die, then fixed (auto exposure off for the scan)"
-        elif find_first:
+        elif not wafer and find_first:
             warning += "\nExposure: current value, fixed by Find die (auto exposure off for the scan)"
-        elif locked:
+        elif not wafer and locked:
             warning += f"\nExposure: {lock}, fixed by Find die (auto exposure off for the scan)"
         if locked:
             if self.ac.auto_color_enabled():
@@ -1511,7 +1516,9 @@ class PanoramaScanWidget(AWidget):
                 mb_type = QMessageBox.warning
 
         scan_settings = "Scan settings:"
-        if die_mode:
+        if wafer:
+            scan_settings += "\nNo autofocus at the bounding corners"
+        elif die_mode:
             scan_settings += "\nAutofocus corners: done by Find die"
         else:
             scan_settings += "\nAutofocus corners: %s" % (autofocus, )
@@ -1644,31 +1651,12 @@ class ImagingTaskWidget(AWidget):
             parent=self)
 
     def _initUI(self):
-        def getNameLayout():
-            hl = QHBoxLayout()
-            hl.addWidget(QLabel("File name"))
-
-            self.job_name_le = QLineEdit("unknown")
-            self.snapshot_suffix_cb = QComboBox()
-            self.snapshot_suffix_cb_map = {
-                0: ".jpg",
-                1: ".tif",
-            }
-            self.snapshot_suffix_cb.addItem(".jpg")
-            self.snapshot_suffix_cb.addItem(".tif")
-
-            self.snapshot_suffix_cb.setSizePolicy(
-                QSizePolicy(QSizePolicy.Minimum, QSizePolicy.Minimum))
-
-            hl.addWidget(self.job_name_le)
-            hl.addWidget(self.snapshot_suffix_cb)
-            self.snapshot_suffix_cb.currentIndexChanged.connect(
-                self.update_save_extension)
-            return hl
-
         layout = QVBoxLayout()
-
-        layout.addLayout(getNameLayout())
+        names = SnapshotNameLayout()
+        self.job_name_le = names.name
+        self.snapshot_suffix_cb = names.suffix
+        self.snapshot_suffix_cb.currentIndexChanged.connect(self.update_save_extension)
+        layout.addLayout(names)
         self.add_scalebar_cb = QCheckBox("Add scalebar")
         self.add_scalebar_cb.stateChanged.connect(self.update_imaging_config)
         layout.addWidget(self.add_scalebar_cb)
@@ -1738,8 +1726,7 @@ class ImagingTaskWidget(AWidget):
         return self._save_extension
 
     def update_save_extension(self):
-        self._save_extension = self.snapshot_suffix_cb_map[
-            self.snapshot_suffix_cb.currentIndex()]
+        self._save_extension = self.snapshot_suffix_cb.currentText()
 
     def snapshot_fn(self):
         return snapshot_fn(user=str(self.job_name_le.text()),
@@ -1906,11 +1893,18 @@ class PanoramaTab(ArgusTab):
             scan_widget=self.scan_widget,
             aname="die_setup",
             parent=self)
+        self.wafer_setup_widget = WaferSetupWidget(
+            ac=self.ac,
+            xy3p_corners=self.planner_widget_xy3p.peek_corners,
+            scan_widget=self.scan_widget,
+            aname="wafer_setup",
+            parent=self)
         # Make XY3P default since its more widely used
         self.planner_pages = {
             "XY3P": self.planner_widget_xy3p,
             "XY2P": self.planner_widget_xy2p,
             "Die": self.die_setup_widget,
+            "Wafer": self.wafer_setup_widget,
         }
         for widget in self.planner_pages.values():
             self.planner_widget_tabs.addWidget(widget)
@@ -1958,7 +1952,7 @@ class PanoramaTab(ArgusTab):
         self.planner_tab_changed()
 
     def go_current_pconfig(self, callback_done=None, parent=None,
-                           planner=None):
+                           planner=None, wafer=None):
         """
         parent: reservation the caller holds for this scan (see ScanService.run())
         planner: planner widget to scan, default active_planner_widget()
@@ -1973,7 +1967,10 @@ class PanoramaTab(ArgusTab):
         # Should be a nop but better to just leave alone
         del planner_hconfig["pconfig"]["imager"]["properties"]
         if planner is self.planner_widget_xy3p:
-            lock = self.die_setup_widget.exposure_lock()
+            setup = self.wafer_setup_widget if wafer else self.die_setup_widget
+            if wafer:
+                planner_hconfig["pconfig"]["points-xy3p"]["wafer"] = wafer
+            lock = setup.exposure_lock()
             if lock is not None:
                 planner_hconfig["pconfig"]["imager"]["lock_exposure"] = lock
         if callback_done:
@@ -2010,10 +2007,14 @@ class PanoramaTab(ArgusTab):
         return self.planner_widget_tabs.currentWidget(
         ) is self.die_setup_widget
 
+    def active_setup(self):
+        current = self.planner_widget_tabs.currentWidget()
+        return current if isinstance(current, DieSetupWidget) else None
+
     def planner_tab_changed(self, _index=None):
         # Die mode scans with the settings from the XY3P tab
-        self.scan_widget.name_w.setVisible(not self.die_mode())
-        self.scan_widget.controls_w.setVisible(not self.die_mode())
+        self.scan_widget.name_w.setVisible(self.active_setup() is None)
+        self.scan_widget.controls_w.setVisible(self.active_setup() is None)
         # QStackedWidget is as tall as its tallest page otherwise (Die: log)
         current = self.planner_widget_tabs.currentWidget()
         for i in range(self.planner_widget_tabs.count()):
@@ -2026,14 +2027,14 @@ class PanoramaTab(ArgusTab):
 
     def active_planner_widget(self):
         # Die mode scans the XY3P corners it found
-        if self.die_mode():
+        if self.active_setup() is not None:
             return self.planner_widget_xy3p
         return self.planner_widget_tabs.currentWidget()
 
     def set_xy3p_corners(self, corners):
         self.planner_widget_xy3p.set_corners(corners)
         # Keep the Die tab result visible
-        if not self.die_setup_widget.running:
+        if not (self.die_setup_widget.running or self.wafer_setup_widget.running):
             self.planner_widget_tabs.setCurrentWidget(self.planner_widget_xy3p)
 
     def set_xy2p_corners(self, corners):
@@ -2094,6 +2095,21 @@ class ImagerTab(ArgusTab):
         self.ac.register_capture_modifier("stabilization",
                                           self.image_stabilization_pconfig)
         self.ac.scan.settings_summaries.append(self.scan_settings_summary)
+
+        # TabGroup asks for labels before the page widgets are populated.
+        self.capture_tabs = QStackedWidget()
+
+    def group_pages(self):
+        pages = ["Controls", "HDR"]
+        if self.stacking_widget:
+            pages.append("Stacking")
+        return pages + ["Misc"]
+
+    def current_group_page(self):
+        return self.group_pages()[max(0, self.capture_tabs.currentIndex())]
+
+    def show_group_page(self, page):
+        self.capture_tabs.setCurrentIndex(self.group_pages().index(page))
 
     def _initUI(self):
         self.layout = QVBoxLayout()
@@ -2157,12 +2173,14 @@ class ImagerTab(ArgusTab):
             widget.setLayout(layout)
             return widget
 
-        self.capture_tabs = QTabWidget()
-        self.capture_tabs.addTab(self.ac.control_scroll, "Controls")
-        self.capture_tabs.addTab(hdr_widget(), "HDR")
+        self.capture_tabs.addWidget(self.ac.control_scroll)
+        self.capture_tabs.addWidget(hdr_widget())
         if self.stacking_widget:
-            self.capture_tabs.addTab(self.stacking_widget, "Stacking")
-        self.capture_tabs.addTab(misc_widget(), "Misc")
+            self.capture_tabs.addWidget(self.stacking_widget)
+        self.capture_tabs.addWidget(misc_widget())
+        self.capture_tabs.currentChanged.connect(
+            lambda _index: self.groupPageChanged.emit(self.current_group_page()))
+        self.layout.setContentsMargins(0, 0, 0, 0)
         self.layout.addWidget(self.capture_tabs)
 
         self.setLayout(self.layout)
@@ -2322,8 +2340,10 @@ class ImagerTab(ArgusTab):
     def _cache_save(self, cachej):
         cachej["imager"] = {
             "hdr_le": str(self.hdr_le.text()),
+            "live_wb": self.ac.control_scroll.live_wb_cb.isChecked(),
         }
 
     def _cache_load(self, cachej):
         j = cachej.get("imager", {})
         self.hdr_le.setText(j.get("hdr_le", ""))
+        self.ac.control_scroll.live_wb_cb.setChecked(j.get("live_wb", False))

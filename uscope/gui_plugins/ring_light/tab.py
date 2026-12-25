@@ -1,13 +1,13 @@
 """
 Ring light tab (see __init__.py)
 
-Lighting: all on, an arc of LEDs at a position, or all off (set exposure on
+Lighting: whole ring, arc, quadrants or individual LEDs (set exposure on
 the Imager tab while watching the live view)
 Rotation capture: step the arc around the ring, one snapshot per position,
-then write everything to <snapshot dir>/<date>_ring_rotate/:
-    frame_NN.jpg                full resolution frames
+then write everything to <snapshot dir>/<date>_ring_rotate_<tag>/:
+    frame_NN.jpg or .tif                full resolution frames
     annotated/                  animation frames (ring diagram, angle)
-    <date>_ring_rotate.gif/.mp4
+    <date>_ring_rotate_<tag>.gif/.mp4
     analysis/                   post processing maps (see analysis.py), optional
 The MP4 holds the sweep repeated "Loop video" times; the GIF loops forever
 Exposure is held for the whole run (auto exposure is turned off during the
@@ -22,11 +22,14 @@ import threading
 
 import cv2
 import numpy as np
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import Qt, QTimer, pyqtSignal
+from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import (
     QButtonGroup,
     QCheckBox,
+    QColorDialog,
     QComboBox,
+    QHBoxLayout,
     QDoubleSpinBox,
     QGridLayout,
     QGroupBox,
@@ -37,15 +40,18 @@ from PyQt5.QtWidgets import (
     QScrollArea,
     QSlider,
     QSpinBox,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from uscope.gui.scripting import QtScriptHost
 from .analysis import RotationAnalysis
-from uscope.gui.widgets import ArgusTab
+from .ring_widget import LedRing, RingPanel
+from uscope.gui.widgets import ArgusTab, SnapshotNameLayout
+from uscope.operations import OperationBusy
 from uscope.scripting import ScriptJob
-from uscope.snapshot import snapshot_fn
+from uscope.snapshot import check_user_basename, snapshot_fn
 from uscope.threads import ShutdownPhase
 
 COLORS = {
@@ -57,9 +63,14 @@ COLORS = {
 }
 STEPS = (24, 12, 8, 6, 4)
 # Lighting modes
-OFF, ALL, ARC = "off", "all", "arc"
+OFF, ALL, ARC, CUSTOM = "off", "all", "arc", "custom"
 # Status poll period in _poll_misc() ticks (200 ms)
 STATUS_TICKS = 15
+
+
+def quadrant(q):
+    """VLR quadrant 0 starts at the USB tab, viewed from the LED face."""
+    return range(6 * q + 1, 6 * q + 7)
 
 
 def arc(nleds, center, width):
@@ -103,12 +114,18 @@ def annotate(img, lit, nleds, led1_deg, clockwise, text):
 def write_animations(pattern, frames, stem, fps, gif, mp4, log, loops=1):
     """
     pattern: ffmpeg input pattern of the annotated frames
-    frames: the same frames as BGR arrays (PIL GIF fallback without ffmpeg)
+    frames: annotated file paths for the PIL fallback
     loops: times the sweep is repeated in the MP4 (the GIF loops forever)
     Returns the files written
     """
     ret = []
     ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        try:
+            from imageio_ffmpeg import get_ffmpeg_exe
+            ffmpeg = get_ffmpeg_exe()
+        except (ImportError, RuntimeError):
+            pass
     if gif:
         fn = stem + ".gif"
         if ffmpeg:
@@ -121,7 +138,8 @@ def write_animations(pattern, frames, stem, fps, gif, mp4, log, loops=1):
                            check=True)
         else:
             from PIL import Image
-            ims = [Image.fromarray(f[:, :, ::-1]) for f in frames]
+            ims = [Image.open(path).convert("P", palette=Image.Palette.ADAPTIVE)
+                   for path in frames]
             ims[0].save(fn,
                         save_all=True,
                         append_images=ims[1:],
@@ -144,6 +162,81 @@ def write_animations(pattern, frames, stem, fps, gif, mp4, log, loops=1):
         else:
             log("ffmpeg not found: no MP4")
     return ret
+
+
+class RingHost(QtScriptHost):
+    pattern = pyqtSignal(object, object, int)
+
+
+class RingBalanceJob(ScriptJob):
+    """One-shot feedback from a neutral target, before software corrections."""
+    def __init__(self, session, host, ring, lock, lit, brightness, peak):
+        super().__init__(session, host=host)
+        self.ring, self.lock = ring, lock
+        self.lit, self.brightness, self.peak = lit, brightness, peak
+        self.rgb = None
+        self.error = None
+
+    def reject(self, reason):
+        self.error = reason
+        self.fail(reason)
+
+    def run_job(self):
+        if self.session.imager_properties.auto_color_enabled():
+            self.reject("Turn off camera auto white balance first.")
+        # Keep the user's exposure mode throughout. On the HY-800B the
+        # reported manual exposure is stale while AE runs. Switching modes
+        # changes the signal and the balance after AE is restored.
+        auto = self.imager_get_auto_exposure()
+        # Keep brightness and geometry fixed. Start with equal drive so a
+        # previous single-color preset cannot suppress a channel entirely.
+        peak = self.peak
+        rgb = (peak,) * 3
+        for i in range(12):
+            self.check_running()
+            self.host.progress(i / 12, "Balancing ring, reading %d/12" % (i + 1))
+            with self.lock:
+                self.ring.set_brightness(self.brightness)
+                pixels = arc_pixels(self.ring.NLEDS, self.lit, rgb)
+                self.ring.set_pixels(pixels)
+                self.ring.enable()
+            self.host.pattern.emit(self.lit, pixels, self.brightness)
+            self.sleep(.8 if auto else .5)
+            self.image(mode="raw")  # Drain the previous illumination.
+            im = self.image(mode="raw")
+            self.check_running()
+            # Use the same bright, unclipped pixels in all three channels.
+            # On a patterned sample the center alone may be mostly black.
+            pixels = np.asarray(im.convert("RGB"))[::4, ::4].reshape(-1, 3)
+            usable = pixels[pixels.max(axis=1) < 250]
+            if len(usable) < .75 * len(pixels):
+                peak //= 2
+                if peak < 8:
+                    self.reject("Target clipped. Reduce exposure and try again.")
+                rgb = (peak,) * 3
+                continue
+            signal = usable.mean(axis=1)
+            count = max(1, round(.30 * len(signal)))
+            levels = usable[np.argpartition(signal, -count)[-count:]].mean(axis=0)
+            self.log("Ring %s, target RGB %.1f / %.1f / %.1f" %
+                     (rgb, *levels))
+            low, mid, high = sorted(levels)
+            if high < 15:
+                self.reject("Target too dark. Increase exposure or brightness.")
+            if high - low <= max(1.5, .04 * levels.mean()):
+                self.rgb = rgb
+                self.host.progress(1., "Balanced")
+                return
+            # A severe cast can crush one channel to zero. First suppress
+            # the dominant color, preserving the middle channel until the
+            # weakest channel recovers. Bound each step to avoid overshoot.
+            floor = .8 * mid if high > 2 * mid else .35 * high
+            drive = np.asarray(rgb) / np.maximum(levels, max(floor, high / 6))
+            new = tuple(map(int, np.rint(peak * drive / drive.max()).clip(1, peak)))
+            if new == rgb:
+                break
+            rgb = new
+        self.reject("Could not balance. Check the neutral target and exposure.")
 
 
 class RotationJob(ScriptJob):
@@ -190,39 +283,41 @@ class RotationJob(ScriptJob):
             center = 1 + (s["start"] - 1 + round(i * nleds / steps)) % nleds
             lit = arc(nleds, center, s["width"])
             with self.lock:
-                self.ring.set_pixels(arc_pixels(nleds, lit, s["rgb"]))
+                pixels = arc_pixels(nleds, lit, s["rgb"])
+                self.ring.set_pixels(pixels)
+            self.host.pattern.emit(set(lit), pixels, s["brightness"])
             # Frames already in the pipeline were exposed with the last arc
             self.sleep(s["settle"])
             im = self.image()
             bgr = cv2.cvtColor(np.asarray(im.convert("RGB")),
                                cv2.COLOR_RGB2BGR)
-            cv2.imwrite(os.path.join(out_dir, "frame_%02d.jpg" % i), bgr,
-                        [cv2.IMWRITE_JPEG_QUALITY, 95])
+            path = os.path.join(out_dir, "frame_%02d" % i + s["extension"])
+            params = [cv2.IMWRITE_JPEG_QUALITY, 95] if s["extension"] == ".jpg" else []
+            if not cv2.imwrite(path, bgr, params):
+                self.fail("Could not write " + path)
             if analysis is not None:
                 analysis.add(
                     bgr,
                     led_angle_image(center, nleds, s["led1_deg"],
                                     s["clockwise"]))
-            h, w = bgr.shape[:2]
-            if s["anim_width"] and w > s["anim_width"]:
-                bgr = cv2.resize(bgr,
-                                 (s["anim_width"], s["anim_width"] * h // w),
-                                 interpolation=cv2.INTER_AREA)
             deg = (center - 1) * 360.0 / nleds
             text = "LEDs %u-%u  %3.0f deg" % (lit[0], lit[-1], deg)
             if len(lit) == 1:
                 text = "LED %u  %3.0f deg" % (lit[0], deg)
             annotate(bgr, lit, nleds, s["led1_deg"], s["clockwise"], text)
-            cv2.imwrite(os.path.join(anim_dir, "%02d.jpg" % i), bgr,
-                        [cv2.IMWRITE_JPEG_QUALITY, 95])
-            frames.append(bgr)
+            annotated = os.path.join(anim_dir, "%02d.jpg" % i)
+            if not cv2.imwrite(annotated, bgr, [cv2.IMWRITE_JPEG_QUALITY, 95]):
+                self.fail("Could not write " + annotated)
+            frames.append(annotated)
             self.host.progress((i + 1) / (steps + 1),
                                "Position %u / %u" % (i + 1, steps))
 
         with self.lock:
             self.ring.set_all((0, 0, 0))
+        self.host.pattern.emit(set(), [(0, 0, 0)] * nleds, 0)
         self.host.progress(steps / (steps + 1), "Writing animation")
-        self.files = write_animations(os.path.join(anim_dir, "%02d.jpg"),
+        pattern = os.path.join(anim_dir.replace("%", "%%"), "%02d.jpg")
+        self.files = write_animations(pattern,
                                       frames, stem, s["fps"], s["gif"],
                                       s["mp4"], self.log,
                                       loops=s["loops"])
@@ -263,63 +358,146 @@ class RingLightTab(ArgusTab):
     """
 
     def _initUI(self):
-        self.host = QtScriptHost(parent=self)
+        self.host = RingHost(parent=self)
         self.host.log_sig.connect(self._log)
         self.host.progress_sig.connect(self._on_progress)
         self.host.done_sig.connect(self._done)
 
-        layout = QVBoxLayout()
-        intro = QLabel(
-            "Labsmore VLR-USB ring light. Light the ring (All on / Arc) and set "
-            "the exposure on the Imager tab, then capture a rotation: one "
-            "snapshot per arc position, saved with a GIF / MP4 to the "
-            "snapshot directory.")
-        intro.setWordWrap(True)
-        layout.addWidget(intro)
-        layout.addWidget(self._device_group())
-        layout.addWidget(self._pattern_group())
-        layout.addWidget(self._capture_group())
+        outer = QVBoxLayout(self)
+        outer.addWidget(self._device_group())
+        self.tabs = QTabWidget()
+        outer.addWidget(self.tabs)
+
+        layout = self._add_page("Lighting")
+        self.lighting = self._pattern_group()
+        layout.addWidget(self.lighting)
+        wb = QHBoxLayout()
+        self.wb_pb = QPushButton("Auto white balance")
+        self.wb_pb.setToolTip("Tune the ring RGB sliders once using uncorrected camera frames.")
+        self.wb_pb.clicked.connect(self._balance)
+        wb.addWidget(self.wb_pb)
+        self.wb_l = QLabel("Center a neutral white target and turn off camera auto white balance. "
+                           "This adjusts the LEDs only.")
+        self.wb_l.setWordWrap(True)
+        wb.addWidget(self.wb_l, 1)
+        self.wb_stop = QPushButton("Stop")
+        self.wb_stop.clicked.connect(self._stop)
+        self.wb_stop.hide()
+        wb.addWidget(self.wb_stop)
+        layout.addLayout(wb)
         layout.addStretch()
+
+        rotation = self._add_page("Rotation capture")
+        rotation.addWidget(self._capture_group())
+        rotation.addStretch()
+        self.host.pattern.connect(self._job_pattern)
+        self._show_patterns()
+
+    def _add_page(self, title):
         inner = QWidget()
-        inner.setLayout(layout)
+        layout = QVBoxLayout(inner)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setWidget(inner)
-        outer = QVBoxLayout()
-        outer.addWidget(scroll)
-        self.setLayout(outer)
+        self.tabs.addTab(scroll, title)
+        return layout
+
+    def _job_pattern(self, lit, pixels, brightness):
+        self.diagram.show_pattern(lit, pixels, brightness)
+        if isinstance(self.job, RotationJob):
+            self.rotation_diagram.show_pattern(lit, pixels, brightness)
+
+    def _show_patterns(self):
+        self.diagram.show_pattern(self._lit(), self._pixels(), self.bright_sb.value())
+        first = set(arc(len(self.leds), self.pos_slider.value(), self.width_sb.value()))
+        pixels = arc_pixels(len(self.leds), first, self._rgb())
+        self.rotation_diagram.show_pattern(first, pixels, self.bright_sb.value())
 
     def _device_group(self):
         group = QGroupBox("Device")
         layout = QGridLayout()
         self.device_l = QLabel("Not connected")
+        self.device_l.setWordWrap(True)
         layout.addWidget(self.device_l, 0, 0)
         self.connect_pb = QPushButton("Reconnect")
         self.connect_pb.clicked.connect(self._connect)
         layout.addWidget(self.connect_pb, 0, 1)
         self.status_l = QLabel("")
+        self.status_l.setWordWrap(True)
         layout.addWidget(self.status_l, 1, 0, 1, 2)
         layout.setColumnStretch(0, 1)
         group.setLayout(layout)
         return group
 
     def _pattern_group(self):
-        group = QGroupBox("Lighting")
         layout = QGridLayout()
-        row = 0
+        self.selected = set()
+        self.overrides = {}
+        self.update_timer = QTimer(self)
+        self.update_timer.setSingleShot(True)
+        self.update_timer.timeout.connect(self._apply_pattern)
 
-        layout.addWidget(QLabel("Color"), row, 0)
+        modes = QHBoxLayout()
+        self.mode_group = QButtonGroup(self)
+        self.mode_pbs = {}
+        for mode, label in ((ALL, "All on"), (ARC, "Arc"),
+                            (CUSTOM, "Custom"), (OFF, "All off")):
+            pb = QPushButton(label)
+            pb.setCheckable(True)
+            self.mode_group.addButton(pb)
+            self.mode_pbs[mode] = pb
+            modes.addWidget(pb)
+        self.mode_pbs[OFF].setChecked(True)
+        self.mode_pbs[ALL].setToolTip("All LEDs at the selected RGB and brightness")
+        self.mode_pbs[CUSTOM].setToolTip("Recall your individual LED pattern")
+        self.mode_group.buttonClicked.connect(self._mode_changed)
+        layout.addLayout(modes, 0, 0, 1, 4)
+
         self.color_cb = QComboBox()
-        self.color_cb.addItems(list(COLORS))
-        layout.addWidget(self.color_cb, row, 1)
-        layout.addWidget(QLabel("Brightness"), row, 2)
-        self.bright_sb = QSpinBox()
-        self.bright_sb.setRange(1, 255)
-        self.bright_sb.setValue(255)
-        layout.addWidget(self.bright_sb, row, 3)
-        row += 1
+        self.color_cb.addItems(list(COLORS) + ["custom"])
+        self.color_cb.activated.connect(self._preset)
+        layout.addWidget(QLabel("Color"), 1, 0)
+        layout.addWidget(self.color_cb, 1, 1, 1, 2)
+        self.full_pb = QPushButton("Full white")
+        self.full_pb.setToolTip("All 24 LEDs at maximum white and brightness")
+        self.full_pb.clicked.connect(self._full_white)
+        layout.addWidget(self.full_pb, 1, 3)
 
-        layout.addWidget(QLabel("Arc width (LEDs)"), row, 0)
+        self.sliders = []
+        self.levels = []
+        for row, label in enumerate(("Red", "Green", "Blue", "Brightness"), 2):
+            slider = QSlider(Qt.Horizontal)
+            spin = QSpinBox()
+            for w in (slider, spin):
+                w.setRange(0, 255)
+                w.setValue(255)
+            slider.valueChanged.connect(spin.setValue)
+            spin.valueChanged.connect(slider.setValue)
+            spin.valueChanged.connect(self._level_changed)
+            self.sliders.append(slider)
+            self.levels.append(spin)
+            layout.addWidget(QLabel(label), row, 0)
+            layout.addWidget(slider, row, 1, 1, 2)
+            layout.addWidget(spin, row, 3)
+        self.bright_sb = self.levels[-1]
+
+        help_l = QLabel("Click an LED or quadrant to toggle. Right-click an LED "
+                        "to set its color. View from the LED face.")
+        help_l.setWordWrap(True)
+        layout.addWidget(help_l, 6, 0, 1, 4)
+        self.diagram = LedRing()
+        self.leds = self.diagram.leds
+        self.quadrants = self.diagram.quadrants
+        for q, button in enumerate(self.quadrants):
+            button.clicked.connect(lambda _, q=q: self._toggle(quadrant(q)))
+        for n, led in self.leds.items():
+            led.clicked.connect(lambda _, n=n: self._toggle([n]))
+            led.customContextMenuRequested.connect(lambda _, n=n: self._pick_color(n))
+        reset = QPushButton("Clear individual colors")
+        reset.clicked.connect(self._clear_colors)
+        layout.addWidget(reset, 8, 0, 1, 4)
+        row = 9
+        layout.addWidget(QLabel("Arc width"), row, 0)
         self.width_sb = QSpinBox()
         self.width_sb.setRange(1, 24)
         self.width_sb.setValue(3)
@@ -329,7 +507,7 @@ class RingLightTab(ArgusTab):
         layout.addWidget(self.width_sb, row, 1)
         row += 1
 
-        layout.addWidget(QLabel("Position (center LED)"), row, 0)
+        layout.addWidget(QLabel("Arc center"), row, 0)
         self.pos_slider = QSlider(Qt.Horizontal)
         self.pos_slider.setRange(1, 24)
         self.pos_slider.setValue(1)
@@ -338,25 +516,34 @@ class RingLightTab(ArgusTab):
         layout.addWidget(self.pos_l, row, 3)
         row += 1
 
-        self.mode_group = QButtonGroup(self)
-        self.mode_group.setExclusive(True)
-        self.mode_pbs = {}
-        for col, (mode, label, tip) in enumerate((
-            (ALL, "All on", "Every LED, color and brightness above"),
-            (ARC, "Arc", "Only the arc: width and position above"),
-            (OFF, "All off", "LEDs dark and LED power off"),
-        )):
-            pb = QPushButton(label)
-            pb.setCheckable(True)
-            pb.setToolTip(tip)
-            self.mode_group.addButton(pb)
-            self.mode_pbs[mode] = pb
-            layout.addWidget(pb, row, col + 1)
-        self.mode_pbs[OFF].setChecked(True)
-        self.mode_group.buttonClicked.connect(self._pattern_changed)
-        row += 1
+        for w in (self.width_sb, self.pos_slider):
+            w.valueChanged.connect(self._pattern_changed)
+        self._update_pos_label()
+        return RingPanel(self.diagram, layout)
 
-        layout.addWidget(QLabel("LED 1 in image at (deg)"), row, 0)
+    def _capture_group(self):
+        layout = QGridLayout()
+        hint = QLabel("Preview starts at the selected LED. Rotation uses the color and "
+                      "brightness from Lighting. The ring returns to your pattern afterward.")
+        hint.setWordWrap(True)
+        layout.addWidget(hint, 0, 0, 1, 4)
+        self.rotation_diagram = LedRing()
+        self.rotation_diagram.setEnabled(False)
+        for button in self.rotation_diagram.quadrants:
+            button.hide()
+        self.rotation_width = QSpinBox()
+        self.rotation_start = QSpinBox()
+        for col, label, spin, source in (
+                (0, "Arc width", self.rotation_width, self.width_sb),
+                (2, "Start LED", self.rotation_start, self.pos_slider)):
+            spin.setRange(1, 24)
+            spin.setValue(source.value())
+            spin.valueChanged.connect(source.setValue)
+            source.valueChanged.connect(spin.setValue)
+            layout.addWidget(QLabel(label), 2, col)
+            layout.addWidget(spin, 2, col + 1)
+        row = 3
+        layout.addWidget(QLabel("LED 1 (deg)"), row, 0)
         self.led1_sb = QSpinBox()
         self.led1_sb.setRange(-180, 359)
         self.led1_sb.setValue(0)
@@ -365,25 +552,14 @@ class RingLightTab(ArgusTab):
             "from image right. Orients the ring diagram and the post "
             "processing direction maps")
         layout.addWidget(self.led1_sb, row, 1)
-        self.cw_cb = QCheckBox("LED numbers run clockwise")
+        self.cw_cb = QCheckBox("Clockwise in image")
         layout.addWidget(self.cw_cb, row, 2, 1, 2)
 
-        self.color_cb.currentIndexChanged.connect(self._pattern_changed)
-        for w in (self.bright_sb, self.width_sb, self.pos_slider):
-            w.valueChanged.connect(self._pattern_changed)
-        self._update_pos_label()
-        group.setLayout(layout)
-        return group
-
-    def _capture_group(self):
-        group = QGroupBox("Rotation capture")
-        layout = QGridLayout()
-        row = 0
-
+        row += 1
         layout.addWidget(QLabel("Positions"), row, 0)
         self.steps_cb = QComboBox()
         for steps in STEPS:
-            self.steps_cb.addItem("%u (%g deg steps)" % (steps, 360 / steps),
+            self.steps_cb.addItem("%u (%g°)" % (steps, 360 / steps),
                                   steps)
         layout.addWidget(self.steps_cb, row, 1)
         layout.addWidget(QLabel("Settle (s)"), row, 2)
@@ -398,14 +574,12 @@ class RingLightTab(ArgusTab):
         layout.addWidget(self.settle_sb, row, 3)
         row += 1
 
-        layout.addWidget(QLabel("Animation width (px)"), row, 0)
-        self.anim_w_sb = QSpinBox()
-        self.anim_w_sb.setRange(0, 8000)
-        self.anim_w_sb.setSingleStep(80)
-        self.anim_w_sb.setValue(960)
-        self.anim_w_sb.setToolTip("0: full resolution")
-        layout.addWidget(self.anim_w_sb, row, 1)
-        layout.addWidget(QLabel("Frames / s"), row, 2)
+        names = SnapshotNameLayout(self.ac.snapshot_widget)
+        self.job_name_le = names.name
+        self.snapshot_suffix_cb = names.suffix
+        self.snapshot_suffix_cb.setToolTip("Format for the original rotation frames")
+        layout.addLayout(names, row, 0, 1, 2)
+        layout.addWidget(QLabel("FPS"), row, 2)
         self.fps_sb = QSpinBox()
         self.fps_sb.setRange(1, 30)
         self.fps_sb.setValue(6)
@@ -418,7 +592,7 @@ class RingLightTab(ArgusTab):
         self.mp4_cb = QCheckBox("MP4")
         self.mp4_cb.setChecked(True)
         layout.addWidget(self.mp4_cb, row, 1)
-        layout.addWidget(QLabel("Loop video (times)"), row, 2)
+        layout.addWidget(QLabel("Loops"), row, 2)
         self.loops_sb = QSpinBox()
         self.loops_sb.setRange(1, 100)
         self.loops_sb.setValue(3)
@@ -428,13 +602,12 @@ class RingLightTab(ArgusTab):
         layout.addWidget(self.loops_sb, row, 3)
         row += 1
 
-        self.analyze_cb = QCheckBox(
-            "Post process (max / min / mean / range / slope direction / "
-            "linear features maps)")
+        self.analyze_cb = QCheckBox("Save lighting analysis maps")
         self.analyze_cb.setChecked(True)
         self.analyze_cb.setToolTip(
-            "Write lighting angle analysis maps to analysis/ in the run "
-            "directory. The LED 1 angle setting orients the direction maps")
+            "Save max, min and mean images, lighting variation (range), "
+            "preferred light direction (slope_dir) and scratch response "
+            "(linear_feat) in analysis/. LED 1 angle orients the color wheels.")
         layout.addWidget(self.analyze_cb, row, 0, 1, 4)
         row += 1
 
@@ -459,8 +632,7 @@ class RingLightTab(ArgusTab):
         self.log_te.setReadOnly(True)
         self.log_te.setMaximumHeight(140)
         layout.addWidget(self.log_te, row, 0, 1, 4)
-        group.setLayout(layout)
-        return group
+        return RingPanel(self.rotation_diagram, layout)
 
     """
     Device
@@ -487,7 +659,6 @@ class RingLightTab(ArgusTab):
         self.pos_slider.setRange(1, n)
         self.width_sb.setRange(1, n)
         self._apply_pattern()
-        self._refresh_status()
 
     def _refresh_status(self):
         if self.ring is None or not self.lock.acquire(blocking=False):
@@ -509,13 +680,12 @@ class RingLightTab(ArgusTab):
 
     def settings(self):
         return {
-            "rgb": COLORS[self.color_cb.currentText()],
+            "rgb": self._rgb(),
             "brightness": self.bright_sb.value(),
             "width": self.width_sb.value(),
             "start": self.pos_slider.value(),
             "steps": self.steps_cb.currentData(),
             "settle": self.settle_sb.value(),
-            "anim_width": self.anim_w_sb.value(),
             "fps": self.fps_sb.value(),
             "gif": self.gif_cb.isChecked(),
             "mp4": self.mp4_cb.isChecked(),
@@ -539,31 +709,105 @@ class RingLightTab(ArgusTab):
 
     def set_mode(self, mode):
         self.mode_pbs[mode].setChecked(True)
+        self._mode_changed()
+
+    def _mode_changed(self):
         self._pattern_changed()
+        if self.mode() == OFF and not self.running():
+            self._apply_pattern()
+
+    def _rgb(self):
+        return tuple(w.value() for w in self.levels[:3])
+
+    def _preset(self, index):
+        rgb = COLORS.get(self.color_cb.itemText(index), self._rgb())
+        self._set_rgb(rgb)
+
+    def _set_rgb(self, rgb):
+        for spin, value in zip(self.levels[:3], rgb):
+            spin.setValue(value)
+        self._level_changed()
+
+    def _full_white(self):
+        self._set_rgb(COLORS["white"])
+        self.bright_sb.setValue(255)
+        self.set_mode(ALL)
+
+    def _level_changed(self):
+        rgb = self._rgb()
+        self.color_cb.setCurrentText(next(
+            (name for name, color in COLORS.items() if color == rgb), "custom"))
+        self._pattern_changed()
+
+    def _lit(self):
+        if self.mode() == ALL:
+            return set(self.leds)
+        if self.mode() == ARC:
+            return set(arc(len(self.leds), self.pos_slider.value(),
+                           self.width_sb.value()))
+        if self.mode() == CUSTOM:
+            return self.selected.copy()
+        return set()
+
+    def _toggle(self, numbers):
+        self.selected = self._lit()
+        if self.mode() != CUSTOM:
+            self.overrides.clear()
+        if self.selected.issuperset(numbers):
+            self.selected.difference_update(numbers)
+        else:
+            self.selected.update(numbers)
+        self.set_mode(CUSTOM)
+
+    def _pick_color(self, n):
+        rgb = self._pixels()[n - 1] if n in self._lit() else self._rgb()
+        color = QColorDialog.getColor(QColor(*rgb), self, "LED %d" % n)
+        if color.isValid():
+            self.selected = self._lit()
+            if self.mode() != CUSTOM:
+                self.overrides.clear()
+            self.selected.add(n)
+            self.overrides[n] = color.getRgb()[:3]
+            self.set_mode(CUSTOM)
+
+    def _clear_colors(self):
+        self.overrides.clear()
+        self._pattern_changed()
+
+    def _pixels(self):
+        pixels = arc_pixels(len(self.leds), self._lit(), self._rgb())
+        if self.mode() == CUSTOM:
+            for n in self.selected:
+                if n in self.overrides:
+                    pixels[n - 1] = self.overrides[n]
+        return pixels
 
     def _pattern_changed(self, *_args):
         self._update_pos_label()
-        if not self.running():
-            self._apply_pattern()
+        self._show_patterns()
+        if self.running():
+            return
+        if self.mode() == OFF:
+            self.update_timer.stop()
+        elif not self.update_timer.isActive():
+            # Coalesce slider events without delaying feedback during a drag.
+            self.update_timer.start(35)
 
     def _apply_pattern(self):
         if self.ring is None:
             return
-        s = self.settings()
-        n = self.ring.NLEDS
         try:
-            mode = self.mode()
             with self.lock:
-                if mode == OFF:
+                if not self._lit():
                     self.ring.off()
                 else:
-                    lit = range(1, n + 1) if mode == ALL else arc(
-                        n, s["start"], s["width"])
-                    self.ring.set_brightness(s["brightness"])
-                    self.ring.set_pixels(arc_pixels(n, lit, s["rgb"]))
+                    self.ring.set_brightness(self.bright_sb.value())
+                    self.ring.set_pixels(self._pixels())
                     self.ring.enable()
         except Exception as e:
+            self.status_l.setText("Lighting failed: %s" % e)
             self.ac.log("Ring light: %s" % e)
+            return
         self._refresh_status()
 
     """
@@ -572,6 +816,33 @@ class RingLightTab(ArgusTab):
 
     def running(self):
         return self.job is not None and self.job.is_alive()
+
+    def _balance(self):
+        if self.running():
+            return
+        if (self.ring is None or not self._lit() or not self.bright_sb.value()
+                or not max(self._rgb())):
+            self.wb_l.setText("Turn the ring on and set a nonzero brightness and color.")
+            return
+        if self.mode() == CUSTOM and self.selected.intersection(self.overrides):
+            self.wb_l.setText("Clear individual colors or select All on first.")
+            return
+        if not self.ac.is_idle():
+            self.wb_l.setText("Wait for the microscope to be idle.")
+            return
+        self.job = RingBalanceJob(self.ac, self.host, self.ring, self.lock,
+                                  self._lit(), self.bright_sb.value(), max(self._rgb()))
+        self._set_running(True)
+        self.wb_l.setText("Balancing ring…")
+        self.log_te.clear()
+        self.progress.setValue(0)
+        try:
+            self.job.start()
+        except OperationBusy as exc:
+            self.job = None
+            self._set_running(False)
+            self.wb_l.setText(str(exc))
+            self._apply_pattern()
 
     def _start(self):
         if self.running():
@@ -589,7 +860,16 @@ class RingLightTab(ArgusTab):
             return
         snapshot_dir = self.ac.usc.app("argus").snapshot_dir()
         os.makedirs(snapshot_dir, exist_ok=True)
-        out_dir = snapshot_fn("ring_rotate", "", snapshot_dir)
+        tag = self.job_name_le.text().strip()
+        if tag:
+            try:
+                check_user_basename(tag)
+            except ValueError as exc:
+                self.run_l.setText(str(exc))
+                return
+        s["extension"] = self.snapshot_suffix_cb.currentText()
+        basename = "ring_rotate_" + tag if tag else "ring_rotate"
+        out_dir = snapshot_fn(basename, "", snapshot_dir)
         self.log_te.clear()
         self.progress.setValue(0)
         self.job = RotationJob(self.ac,
@@ -608,11 +888,16 @@ class RingLightTab(ArgusTab):
             self.job.shutdown()
 
     def _set_running(self, running):
+        self.wb_pb.setEnabled(not running)
+        self.wb_stop.setVisible(running and isinstance(self.job, RingBalanceJob))
         self.start_pb.setEnabled(not running)
         self.stop_pb.setEnabled(running)
-        for w in (self.color_cb, self.bright_sb, self.width_sb,
-                  self.pos_slider, self.connect_pb, self.steps_cb,
-                  self.loops_sb, self.analyze_cb) + tuple(self.mode_pbs.values()):
+        self.update_timer.stop()
+        self.lighting.setEnabled(not running)
+        for w in (self.connect_pb, self.steps_cb, self.loops_sb, self.analyze_cb,
+                  self.rotation_width, self.rotation_start, self.led1_sb, self.cw_cb,
+                  self.settle_sb, self.fps_sb, self.gif_cb, self.mp4_cb,
+                  self.job_name_le, self.snapshot_suffix_cb):
             w.setEnabled(not running)
 
     def _log(self, msg):
@@ -621,17 +906,32 @@ class RingLightTab(ArgusTab):
     def _on_progress(self, frac, text):
         self.progress.setValue(int(round(frac * 100)))
         self.run_l.setText(text)
+        if isinstance(self.job, RingBalanceJob):
+            self.wb_l.setText(text)
 
     def _done(self, _job=None):
         job = self.job
         self._set_running(False)
-        if job is not None and job.succeeded():
+        if isinstance(job, RingBalanceJob):
+            if job.succeeded():
+                self._set_rgb(job.rgb)
+                self.update_timer.stop()
+                message = "Ring balanced at R %d, G %d, B %d." % job.rgb
+                if self.ac.usc.imager.white_balance_gains() is not None:
+                    message += " Review the existing software gains before using both."
+            else:
+                message = job.error or job.result_message or "Balance failed"
+            self.wb_l.setText(message)
+            self.run_l.setText(message)
+            self.ac.log("Ring light: " + message)
+        elif job is not None and job.succeeded():
             self.run_l.setText("Saved to %s" % job.out_dir)
             self.ac.log("Ring light rotation: %s" % job.out_dir)
         else:
             msg = job.result_message if job is not None else None
             self.run_l.setText("Not completed: %s" % (msg or "failed"))
         # Back to the lighting selected before the run
+        self._show_patterns()
         self._apply_pattern()
 
     """
@@ -651,6 +951,7 @@ class RingLightTab(ArgusTab):
             self.job.shutdown()
 
     def _shutdown_join(self):
+        self.update_timer.stop()
         if self.job is not None:
             self.job.join(timeout=5.0)
         with self.lock:
@@ -664,7 +965,11 @@ class RingLightTab(ArgusTab):
 
     def _cache_save(self, cachej):
         s = self.settings()
-        del s["rgb"]
+        # Remember the user's mode, not a temporary rotation frame or the
+        # power-off command sent during shutdown.
+        s["mode"] = self.mode()
+        s["selected"] = sorted(self.selected)
+        s["overrides"] = {str(n): rgb for n, rgb in self.overrides.items()}
         s["color"] = self.color_cb.currentText()
         cachej["ring_light"] = s
 
@@ -672,13 +977,15 @@ class RingLightTab(ArgusTab):
         j = cachej.get("ring_light", {})
         if not j:
             return
+        self.selected = set(j.get("selected", [])) & self.leds.keys()
+        self.overrides = {n: tuple(j["overrides"][str(n)]) for n in self.leds
+                          if str(n) in j.get("overrides", {})}
+        self._set_rgb(j.get("rgb", COLORS.get(j.get("color"), COLORS["white"])))
         widgets = [
-            ("color", lambda v: self.color_cb.setCurrentText(v)),
             ("brightness", self.bright_sb.setValue),
             ("width", self.width_sb.setValue),
             ("start", self.pos_slider.setValue),
             ("settle", self.settle_sb.setValue),
-            ("anim_width", self.anim_w_sb.setValue),
             ("fps", self.fps_sb.setValue),
             ("gif", self.gif_cb.setChecked),
             ("mp4", self.mp4_cb.setChecked),
@@ -693,3 +1000,7 @@ class RingLightTab(ArgusTab):
         index = self.steps_cb.findData(j.get("steps"))
         if index >= 0:
             self.steps_cb.setCurrentIndex(index)
+        # Restore power last, once brightness, RGB and the pattern are ready.
+        # Older caches saved colors even when the ring was switched off.
+        mode = j.get("mode")
+        self.set_mode(mode if mode in (ALL, ARC, CUSTOM) else OFF)

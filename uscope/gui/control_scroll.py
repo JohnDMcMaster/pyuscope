@@ -285,6 +285,7 @@ class ImagerControlScroll(QScrollArea):
     AUTOSAVE_MS = 500
 
     # Model listener events, possibly from a non-GUI thread
+    calibrationChanged = pyqtSignal()
     propertiesSet = pyqtSignal(dict)
     propertiesRead = pyqtSignal(dict)
     guiDrivenChanged = pyqtSignal(str, bool)
@@ -305,6 +306,13 @@ class ImagerControlScroll(QScrollArea):
 
         self.layout = QVBoxLayout()
         self.layout.addLayout(self.buttonLayout())
+        self.live_wb_cb = QCheckBox("Live software white balance")
+        self.live_wb_cb.setToolTip(
+            "Preview the applied RGB gains. Capture and recording are unchanged.")
+        self.live_wb_label = QLabel()
+        self.live_wb_label.setWordWrap(True)
+        self.live_wb_cb.toggled.connect(self.refresh_live_wb)
+        self.calibrationChanged.connect(self.refresh_live_wb)
 
         self.propertiesSet.connect(self.properties_set_slot)
         self.propertiesRead.connect(self.properties_read_slot)
@@ -395,12 +403,28 @@ class ImagerControlScroll(QScrollArea):
 
         return layout
 
+    def refresh_live_wb(self):
+        if not hasattr(self.ac.vidpip, "set_live_white_balance"):
+            return
+        gains = self.ac.usc.imager.white_balance_gains()
+        active = self.live_wb_cb.isChecked()
+        self.ac.vidpip.set_live_white_balance(gains if active else None)
+        if not active:
+            text = ""
+        elif gains is None:
+            text = "No active gains. Apply White balance in Advanced → Calibrate."
+        else:
+            text = "R %.3f   G %.3f   B %.3f" % tuple(gains)
+        self.live_wb_label.setText(text)
+        self.live_wb_label.setVisible(bool(text))
+
     def post_imager_ready(self):
         """
         Call once the model is setup
         Allows populating controls
         """
         dev_mode = self.ac.microscope.bc.dev_mode()
+        controls = None
         for group_name, props in self.model.groups.items():
             groupbox = QGroupBox(group_name)
             groupbox.setCheckable(False)
@@ -409,6 +433,8 @@ class ImagerControlScroll(QScrollArea):
             layoutg = QGridLayout()
             row = 0
             groupbox.setLayout(layoutg)
+            if group_name == "Controls":
+                controls = layoutg
 
             for prop in props.values():
                 element = displayer_class(prop)(prop, cs=self)
@@ -422,6 +448,18 @@ class ImagerControlScroll(QScrollArea):
                     element.setVisible(dev_mode)
                 self.disp2element[prop["disp_name"]] = element
 
+        # Preview controls are not camera properties or part of scan state.
+        if hasattr(self.ac.vidpip, "set_live_white_balance"):
+            if controls is None:
+                groupbox = QGroupBox("Controls")
+                controls = QGridLayout(groupbox)
+                self.layout.addWidget(groupbox)
+            controls.addWidget(self.live_wb_cb, controls.rowCount(), 0, 1, 3)
+            controls.addWidget(self.live_wb_label, controls.rowCount(), 0, 1, 3)
+            self.ac.objectiveChanged.connect(self.refresh_live_wb)
+            self.ac.microscope.cal_store.subscribe(
+                lambda _store, _keys: self.calibrationChanged.emit())
+            self.refresh_live_wb()
         widget = QWidget()
         widget.setLayout(self.layout)
 

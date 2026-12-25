@@ -111,7 +111,9 @@ class LayoutTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         uconfig.usc = None
-        cls.mw = MainWindow(microscope="mock-grbl", layout=cls.LAYOUT)
+        from uscope.gui_plugins.ring_light import GUI_PLUGINS
+        with mock.patch.object(GUI_PLUGINS[0], "present", return_value=False):
+            cls.mw = MainWindow(microscope="mock-grbl", layout=cls.LAYOUT)
 
     @classmethod
     def tearDownClass(cls):
@@ -164,15 +166,49 @@ class LayoutTest(unittest.TestCase):
         self.assertTrue(os.path.exists(fn), fn)
 
 
+class TestRingLayout(unittest.TestCase):
+
+    def test_camera_ring(self):
+        from uscope.gui_plugins.ring_light import GUI_PLUGINS
+        from uscope.gui_plugins.ring_light.tab import RingLightTab
+        uconfig.usc = None
+        with mock.patch.object(GUI_PLUGINS[0], "present", return_value=True), \
+                mock.patch.object(RingLightTab, "_connect"):
+            mw = MainWindow(microscope="mock-grbl", layout="camera")
+        self.addCleanup(mw.shutdown)
+        group = mw.group_widgets["Imager"]
+        self.assertEqual([group.tabText(i) for i in range(group.count())],
+                         ["Controls", "HDR", "Stacking", "Misc", "Ring light"])
+        self.assertEqual(mw.tab_widget.indexOf(mw.get_tab("RingLight")), -1)
+        mw.show_tab("RingLight")
+        self.assertIs(mw.tab_widget.currentWidget(), group)
+        self.assertIs(group.currentWidget(), mw.get_tab("RingLight"))
+        ring = mw.get_tab("RingLight")
+        snap = mw.snapshot_widget
+        snap.job_name_le.setText("die_A")
+        self.assertEqual(ring.job_name_le.text(), "die_A")
+        ring.job_name_le.setText("wafer_3")
+        self.assertEqual(snap.job_name_le.text(), "wafer_3")
+        ring.snapshot_suffix_cb.setCurrentIndex(1)
+        self.assertEqual(snap.save_extension(), ".tif")
+        snap.snapshot_suffix_cb.setCurrentIndex(0)
+        self.assertEqual(ring.snapshot_suffix_cb.currentText(), ".jpg")
+        group.bar.setCurrentIndex(1)
+        self.assertIs(group.currentWidget(), mw.imagerTab)
+        self.assertEqual(mw.imagerTab.current_group_page(), "HDR")
+
+
 class TestCameraLayout(LayoutTest):
     LAYOUT = "camera"
 
     def test_tabs(self):
-        self.assertEqual(list(self.mw.ac.tabs), gui_plugins.LAYOUTS["camera"])
+        expected = [name for name in gui_plugins.LAYOUTS["camera"]
+                    if name != "RingLight"]
+        self.assertEqual(list(self.mw.ac.tabs), expected)
         for name in ("Panorama", "Minimap", "Batch", "GRBL"):
             self.assertIsNone(self.mw.get_tab(name), name)
         self.assertIsNone(self.mw.ac.scan.planner)
-        self.assertEqual(list(self.mw.group_widgets), ["Advanced"])
+        self.assertEqual(list(self.mw.group_widgets), ["Imager", "Advanced"])
         self.mw.expertView.setChecked(True)
         self.mw.expertViewTriggered()
         self.assertEqual(self.shown_tabs(),
@@ -268,7 +304,7 @@ class TestPanoramaLayout(LayoutTest):
 
     def test_tabs(self):
         self.assertEqual(self.shown_tabs(), ["Panorama", "Main"])
-        self.assertEqual(self.group_tabs("Panorama"), ["XY3P", "XY2P", "Die"])
+        self.assertEqual(self.group_tabs("Panorama"), ["XY3P", "XY2P", "Die", "Wafer"])
 
     def test_common(self):
         self.check_common()

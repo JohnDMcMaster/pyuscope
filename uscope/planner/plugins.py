@@ -568,6 +568,11 @@ class PointGenerator3P(PlannerPlugin):
         self.itered_xy_points = 0
         assert self.pc.motion_origin() == "ll"
         self.xy_pattern = self.pc.xy_pattern()
+        self.wafer = self.pc.j["points-xy3p"].get("wafer")
+        self.tile_count = (sum(1 for _ in self.gen_pos_ll_ul())
+                           if self.wafer else self.rows * self.cols)
+        if self.tile_count == 0:
+            raise ValueError("Wafer footprint does not intersect this scan")
 
     def has_z(self, corners):
         ret = None
@@ -780,10 +785,10 @@ class PointGenerator3P(PlannerPlugin):
                 self.per_row[axis] = polyfit(xs, ys, 1)[0]
 
     def points_expected(self):
-        return self.rows * self.cols
+        return self.tile_count
 
     def images_expected(self):
-        return self.rows * self.cols
+        return self.tile_count
 
     def calc_pos(self, ll_col, ll_row):
         ret = {}
@@ -803,11 +808,15 @@ class PointGenerator3P(PlannerPlugin):
         return 'c%03u_r%03u' % (ul_col, ul_row)
 
     def gen_pos_ll_ul(self):
-        for x in XYPosGenerator(rows=self.rows,
-                                cols=self.cols,
-                                calc_pos=self.calc_pos,
-                                pc=self.pc).run():
-            yield x
+        grid = XYPosGenerator(rows=self.rows, cols=self.cols,
+                              calc_pos=self.calc_pos, pc=self.pc)
+        if self.wafer:
+            from uscope.imagep.wafer import intersects
+        for tile in grid.run():
+            if self.wafer and not intersects(self.wafer, tile[0],
+                                             self.x.view_mm, self.y.view_mm):
+                continue
+            yield tile
 
     def move_absolute(self, pos):
         pos = dict(pos)
@@ -845,7 +854,8 @@ class PointGenerator3P(PlannerPlugin):
 
     def scan_end(self, state):
         # Return to start position
-        pos = self.calc_pos(0, 0)
+        pos = (next(self.gen_pos_ll_ul())[0] if self.wafer
+               else self.calc_pos(0, 0))
         if not self.tracking_z and "z" in pos:
             del pos["z"]
         self.log("XY3P: returning XYZ at scan end to %s" %

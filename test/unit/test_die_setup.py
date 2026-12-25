@@ -431,6 +431,62 @@ class TestDieSetup(unittest.TestCase):
         self.assertTrue(any("PROMPT Start scan?" in l for l in self.logs))
         self.assertFalse(any("Starting scan" in l for l in self.logs))
 
+    def test_auto_batch(self):
+        from uscope.imagep.summary import find_quick_pano_input, write_quick_pano
+        from uscope.planner.planner_util import microscope_to_planner_config
+
+        die = self.setup_die(ll=(20.0, 30.0), width=1.2, height=1.0)
+        start = dict(self.session.motion_thread.get_pos_cache())
+        radius = self.x_view * 4
+        yy, xx = np.mgrid[:750, :800]
+        xx = (xx - 400) * self.mm_per_px
+        yy = (375 - yy) * self.mm_per_px
+
+        def render(pos):
+            x, y = pos
+            if x < 40:
+                return die.render(pos)
+            mask = ((x - 60 + xx)**2 + (y - 30 + yy)**2 < radius**2)
+            mask &= y - 30 + yy > -.93 * radius
+            return np.repeat((mask * 140 + 20).astype(np.uint8)[:, :, None],
+                             3, axis=2)
+
+        self.imager.die = unittest.mock.Mock(render=render)
+
+        def job(kind, start, values):
+            pc = microscope_to_planner_config(self.session.microscope,
+                                               objective=self.objective)
+            pc["app"] = dict(app="argus", objective=self.objective)
+            return dict(pconfig=pc,
+                        out_dir_config=dict(dt_prefix=True, user_basename=kind),
+                        auto_setup=dict(kind=kind, start=start, values=values,
+                                        objective=self.session.get_active_objective()))
+
+        jobs = [
+            job("die", start, dict(autofocus_start="No", autofocus_corners="No",
+                                   refocus_views=0, search=SEARCH_WALK,
+                                   exposure="Keep current")),
+            job("wafer", dict(start, x=60-radius, y=30), dict(flat="Bottom")),
+        ]
+        jobs = json.loads(json.dumps(jobs))
+        results = []
+        for h in jobs:
+            h["callback_done"] = lambda result: results.append(result)
+        runner = self.session.scan_runner
+        runner.run(jobs)
+        runner.join(timeout=90)
+        self.assertEqual([r["result"] for r in results], ["ok", "ok"],
+                         [r.get("reason") for r in results])
+        with open(os.path.join(jobs[1]["out_dir"], "uscan.json")) as f:
+            meta = json.load(f)
+        wafer = meta["pconfig"]["points-xy3p"]["wafer"]
+        self.assertAlmostEqual(wafer["radius"], radius, delta=.06 * self.x_view)
+        self.assertIn("bottom", wafer)
+        tiles = find_quick_pano_input(jobs[1]["out_dir"])
+        self.assertLess(len(tiles["crs"]), tiles["rows"] * tiles["cols"])
+        self.assertEqual(len(tiles["crs"]), meta["points-xy3p"]["points_to_generate"])
+        write_quick_pano(tiles, max_pixels=100000)
+
     def test_start_scan(self):
         self.session.xy3p.clear()
         die = self.setup_die(ll=(20.0, 30.0), width=1.2, height=1.0)
