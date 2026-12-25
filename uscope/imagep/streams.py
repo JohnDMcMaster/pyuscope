@@ -272,6 +272,7 @@ class DirCSIP:
                            image_dir,
                            scan_dir,
                            lazy=self.lazy,
+                           verbose=self.verbose,
                            log=self.log,
                            **kwargs)
         except Exception as e:

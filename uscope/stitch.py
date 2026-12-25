@@ -383,6 +383,7 @@ class XystitchLocalEngine(XystitchEngine):
                               scan_dir=scan_dir,
                               name=name,
                               lazy=lazy,
+                              verbose=kwargs.get("verbose", False),
                               log=log)
         return os.path.join(self.output_dir(scan_dir), "out")
 

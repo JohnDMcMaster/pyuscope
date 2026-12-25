@@ -71,7 +71,7 @@ def cmd_queue(args):
     ret = 0
     for fn, _job in jobs:
         # EXIT_GONE: Argus was faster
-        if stitch_queue.run_queued(fn) == stitch_queue.EXIT_FAILED:
+        if stitch_queue.run_queued(fn, verbose=True) == stitch_queue.EXIT_FAILED:
             ret = stitch_queue.EXIT_FAILED
     return ret
 

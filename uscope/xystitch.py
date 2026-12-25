@@ -24,6 +24,7 @@ scan of a job to download its results into
 """
 
 from uscope.util import readj, utcnow
+import codecs
 import contextlib
 import json
 import os
@@ -258,6 +259,29 @@ def stop_with_us(popen):
             signal.signal(signal.SIGTERM, old)
 
 
+class LiveStitchLog:
+    """Mirror xy-job's output without disabling its file-based render progress."""
+
+    def __init__(self, job_dir):
+        self.path = os.path.join(job_dir, "log", "stitch.log")
+        self.offset = 0
+        self.decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+
+    def flush(self, final=False):
+        try:
+            f = open(self.path, "rb")
+        except FileNotFoundError:
+            # xy-job hasn't redirected its output yet.
+            return
+        with f:
+            f.seek(self.offset)
+            while chunk := f.read(65536):
+                print(self.decoder.decode(chunk), end="", flush=True)
+            self.offset = f.tell()
+        if final:
+            print(self.decoder.decode(b"", final=True), end="", flush=True)
+
+
 def stitch_local(image_dir,
                  scan_dir=None,
                  name=None,
@@ -265,7 +289,8 @@ def stitch_local(image_dir,
                  options=None,
                  lazy=True,
                  log=print,
-                 poll=2.0):
+                 poll=2.0,
+                 verbose=False):
     """
     Stitch image_dir with xy-job into <scan_dir>/xystitch/
     Returns the final status.json. Raises XystitchError unless done
@@ -292,18 +317,21 @@ def stitch_local(image_dir,
             )
 
     log(f"xystitch: stitching {image_dir} (log: {job_dir}/log/stitch.log)")
+    output = LiveStitchLog(job_dir) if verbose else None
     popen = subprocess.Popen([xy_job, "run", job_dir])
     last = None
     with stop_with_us(popen):
         while True:
             rc = popen.poll()
+            if output:
+                output.flush(final=rc is not None)
             status = local_status(scan_dir) or {}
             if status and describe(status) != last:
                 last = describe(status)
                 log("xystitch: " + last)
             if rc is not None:
                 break
-            time.sleep(poll)
+            time.sleep(min(poll, 0.25) if output else poll)
     # Left if it was killed, can be many GB
     for name in SCRATCH_DIRS:
         shutil.rmtree(os.path.join(job_dir, name), ignore_errors=True)

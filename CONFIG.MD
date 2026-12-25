@@ -49,6 +49,8 @@ The first command uses the settings saved at acquisition. Explicit options overr
 
 Completed stages are reused. `--stitch-only` uses existing processed tiles and defaults to local xystitch when no engine was selected. Combine it with `--force` to replace the stitch without rebuilding the tiles. A normal invocation runs in the foreground, claims matching queued work and follows an active job. `--queue` defers the entire request until Argus or a queue drain runs it.
 
+Local xystitch output streams to the terminal and stays in `SCAN/xystitch/log/stitch.log`. Use `--no-verbose` for stage summaries.
+
 ### Queue administration
 
     utils/stitch_queue.py list

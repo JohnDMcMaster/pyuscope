@@ -189,17 +189,18 @@ def follow_result(directory):
     return not any(s["state"] == "failed" for s in statuses.values())
 
 
-def follow(directory):
+def follow(directory, verbose=True):
     print("Already running. Following progress...", flush=True)
     offsets = {}
     while running(directory):
-        show_progress(directory, offsets)
+        if verbose:
+            show_progress(directory, offsets)
         time.sleep(0.5)
     return follow_result(directory)
 
 
 @contextlib.contextmanager
-def processing_lock(directory, wait=True):
+def processing_lock(directory, wait=True, verbose=True):
     """Serialize changes to a scan, independently of the short stitch.json lock."""
     try:
         import fcntl
@@ -219,12 +220,13 @@ def processing_lock(directory, wait=True):
                 if not followed:
                     print("Already processing. Following progress...", flush=True)
                 followed = True
-                show_progress(directory, offsets)
+                if verbose:
+                    show_progress(directory, offsets)
                 time.sleep(0.5)
         yield followed
 
 
-def run_queued(fn, log=print):
+def run_queued(fn, log=print, verbose=False):
     """Argus and the administrative drain serialize background jobs."""
     with queue_lock(os.path.dirname(fn), log=log):
         job = xystitch.read_json(fn)
@@ -236,10 +238,10 @@ def run_queued(fn, log=print):
             queue_remove(fn)
             return EXIT_FAILED
         with processing_lock(directory):
-            return run_job(fn, job, log)
+            return run_job(fn, job, log, verbose=verbose)
 
 
-def run_job(fn, job, log=print):
+def run_job(fn, job, log=print, verbose=False):
     """Caller holds the scan lock. Recheck after a competing claim/cancel."""
     if not os.path.exists(fn):
         return EXIT_GONE
@@ -253,7 +255,7 @@ def run_job(fn, job, log=print):
         else:
             stitch.run(stitch.get_engine(job["engine"]), job["image_dir"],
                        directory, name=job["name"], lazy=job["lazy"],
-                       log=log, job=fn)
+                       log=log, job=fn, verbose=verbose)
         log(f"Finished {describe(job)} in {format_elapsed(time.time() - tstart)}")
         ret = 0
     except Exception as e:

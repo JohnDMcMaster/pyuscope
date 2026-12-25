@@ -50,6 +50,10 @@ def event(s):
         f.write(s + "\\n")
 with open(os.path.join(tmp, name + ".pid"), "w") as f:
     f.write(str(os.getpid()))
+os.makedirs(os.path.join(job_dir, "log"), exist_ok=True)
+log_path = os.path.join(job_dir, "log", "stitch.log")
+with open(log_path, "w") as f:
+    f.write("feature matching started\\n")
 event("start %%s %%u" %% (name, os.nice(0)))
 while not os.path.exists(os.path.join(tmp, name + ".go")):
     time.sleep(0.02)
@@ -58,6 +62,8 @@ json.dump({"state": "failed", "error": "boom"} if fail else {"state": "done"},
           open(os.path.join(job_dir, "status.json"), "w"))
 if not fail:
     os.makedirs(os.path.join(job_dir, "out"), exist_ok=True)
+with open(log_path, "a") as f:
+    f.write("complete 1/1\\n")
 event("end " + name)
 sys.exit(1 if fail else 0)
 """ % (sys.executable, )
@@ -810,12 +816,26 @@ class TestCli(LocalStitchTestCase):
         stitch.record(a, "xystitch-local", "running", job=fn)
         self.go("a")
         with mock.patch.object(stitch, "owner_alive", return_value=False):
-            self.assertEqual(self.process("--xystitch", a)[0], 0)
+            rc, out = self.process("--xystitch", a)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out.count("feature matching started"), 1)
+        self.assertEqual(out.count("complete 1/1"), 1)
         self.assertEqual(self.events(), ["start a", "end a"])
         self.assertFalse(os.path.exists(fn))
         self.assertTrue(os.path.exists(other))
         self.assertEqual(self.main("cancel", os.path.basename(other))[0], 0)
         self.assertEqual(self.state("b"), "removed")
+
+    def test_no_verbose(self):
+        a = self.make_scan("a", processed=True)
+        self.go("a")
+        rc, out = self.process("--xystitch", "--no-verbose", a)
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("feature matching started", out)
+        self.assertNotIn("complete 1/1", out)
+        self.assertIn("xystitch: done", out)
+        with open(stitch.find_log(a, "xystitch-local")) as f:
+            self.assertIn("complete 1/1", f.read())
 
     def test_follow(self):
         a = self.make_scan("a", processed=True)

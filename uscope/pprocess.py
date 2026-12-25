@@ -22,7 +22,10 @@ def parser():
     p = argparse.ArgumentParser(
         description="Process scans using their saved settings. Run here by "
         "default, including matching queued jobs. Skip completed work.")
-    add_bool_arg(p, "--verbose", default=True)
+    p.add_argument("--verbose", action="store_true", default=True,
+                   help="Stream full local xystitch output (default)")
+    p.add_argument("--no-verbose", dest="verbose", action="store_false",
+                   help="Show stage summaries instead of full xystitch output")
     add_bool_arg(p, "--fix", default=False)
     p.add_argument("--lazy", action="store_true", default=True, help=argparse.SUPPRESS)
     p.add_argument("--no-lazy", dest="lazy", action="store_false",
@@ -137,7 +140,8 @@ def execute_stages(directory, plan, log):
                     name, directory, lazy=not redo))
             else:
                 log(f"Starting {engine.title}")
-                stitch.run(engine, None, directory, lazy=not redo, log=log)
+                stitch.run(engine, None, directory, lazy=not redo, log=log,
+                           verbose=plan["options"]["verbose"])
     for name in ok:
         status = stitch.get_engine(name).status(directory)
         if status:
@@ -191,7 +195,7 @@ def claim(directory, jobs, plan, args):
             job = process_job(directory, plan)
         elif plan["redo"] or plan["refresh"]:
             job = process_job(directory, dict(plan, engines=[job["engine"]]))
-        if stitch_queue.run_job(fn, job) != 0:
+        if stitch_queue.run_job(fn, job, verbose=args.verbose) != 0:
             success = False
     return success
 
@@ -206,8 +210,8 @@ def run_scan(directory, args):
     # Argus marks a scan pending before launching its own child process.
     owner = os.environ.get("PYUSCOPE_PROCESS_OWNER")
     if stitch_queue.running(directory, pending_owner=owner):
-        return stitch_queue.follow(directory)
-    with stitch_queue.processing_lock(directory) as followed:
+        return stitch_queue.follow(directory, verbose=args.verbose)
+    with stitch_queue.processing_lock(directory, verbose=args.verbose) as followed:
         jobs = [(fn, job) for fn, job in stitch_queue.queue_jobs(queue)
                 if os.path.realpath(job["scan_dir"]) == os.path.realpath(directory)]
         if jobs:
