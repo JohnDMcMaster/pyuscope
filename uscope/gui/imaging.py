@@ -1583,7 +1583,7 @@ class PanoramaScanWidget(AWidget):
         ippj["keep_intermediates"] = self.keep_intermediate_cb.isChecked()
 
     def _update_pconfig(self, pconfig):
-        # Serialized into process_scan.py CLI option
+        # Serialized into pprocess.py CLI option
         ippj = pconfig.setdefault("ipp", {})
         self.update_ippj(ippj)
         # Was the scan marked for stitching? See uscope/stitch.py

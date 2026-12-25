@@ -343,6 +343,19 @@ class TestArgusGui(unittest.TestCase):
         self.assertEqual(tab.selected_job()["engine"], "fiji")
         self.assertEqual(tab.selected_job()["name"], "a")
 
+    def test_stitch_log_resize(self):
+        tab = self.mw.show_tab("Stitching")
+        app.processEvents()
+        table_height = tab.table.height()
+        log_height = tab.log_te.height()
+        handle = tab.splitter.handle(1)
+        self.assertTrue(handle.isVisible())
+        tab.splitter.moveSplitter(handle.y() - 80, 1)
+        app.processEvents()
+        self.assertGreater(tab.log_te.height(), log_height)
+        self.assertLess(tab.table.height(), table_height)
+        self.assertTrue(tab.stitch_pb.isVisible())
+
     def test_stitch_verbose_log(self):
         scan = self.make_scan("verbose", {"xystitch": "local"})
         stitch.record(scan, "xystitch-local", "running", started=stitch.now())
@@ -757,20 +770,31 @@ class TestArgusGui(unittest.TestCase):
             ac.stitch_add(d, ippj)
             self.assertEqual(add.call_count, 2)
 
-    def try_close(self, unfinished, answer=None, window=None):
+    def try_close(self, unfinished, answer=None, window=None, keep=False):
         """Returns (closed, shut down, dialog text or None)"""
         from unittest.mock import patch
         from PyQt5.QtWidgets import QMessageBox
+        texts = []
+
+        def respond(dialog):
+            texts.append(dialog.text())
+            self.assertEqual(dialog.defaultButton(), dialog.button(QMessageBox.Cancel))
+            if unfinished[0]:
+                self.assertFalse(dialog.checkBox().isChecked())
+                dialog.checkBox().setChecked(keep)
+            else:
+                self.assertIsNone(dialog.checkBox())
+            return answer
+
         with patch.object(self.mw.ac.local_stitch_thread, "unfinished",
                           return_value=unfinished), \
-             patch.object(QMessageBox, "question",
-                          return_value=answer) as question, \
+             patch.object(QMessageBox, "exec_", respond), \
              patch.object(self.mw, "shutdown") as shutdown:
             try:
                 closed = (window or self.mw).close()
             finally:
                 self.mw.show()
-        text = question.call_args[0][2] if question.called else None
+        text = texts[0] if texts else None
         return closed, shutdown.called, text
 
     def test_close_confirmation(self):
@@ -786,13 +810,24 @@ class TestArgusGui(unittest.TestCase):
         self.assertIn("1 local stitch in progress (a)", text)
         self.assertIn("2 local stitches queued", text)
         self.assertIn("will stop and retry when Argus restarts", text)
-        self.assertIn("utils/stitch.py queue --run", text)
+        self.assertIn("utils/stitch_queue.py drain", text)
 
         closed, shutdown, text = self.try_close((None, [b]), QMessageBox.Yes)
         self.assertTrue(closed)
         self.assertTrue(shutdown)
         self.assertNotIn("in progress", text)
         self.assertIn("1 local stitch queued", text)
+
+    def test_close_keep_stitching(self):
+        job = {"name": "a"}
+        with patch.object(self.mw.ac.local_stitch_thread, "keep_on_exit") as keep:
+            self.assertFalse(self.try_close((job, []), QMessageBox.Cancel,
+                                            keep=True)[0])
+            self.assertTrue(self.try_close((job, []), QMessageBox.Yes)[0])
+            keep.assert_not_called()
+            self.assertTrue(self.try_close((job, []), QMessageBox.Yes,
+                                           keep=True)[0])
+            keep.assert_called_once_with(job)
 
     def test_close_confirmation_fullscreen(self):
         """Closing the full screen video closes Argus"""

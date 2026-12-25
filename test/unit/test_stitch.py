@@ -28,7 +28,7 @@ from PyQt5.QtCore import QCoreApplication, Qt
 
 from uscope import config
 from uscope import stitch
-from uscope import stitch_cli
+from uscope import stitch_cli, pprocess
 from uscope import stitch_queue
 from uscope import xystitch
 from uscope.app.argus.threads import StitcherThread
@@ -63,7 +63,7 @@ sys.exit(1 if fail else 0)
 """ % (sys.executable, )
 
 PROCESS_SCAN = """#!/bin/sh
-exec "%s" "%s/utils/process_scan.py" --threads 1 "$@"
+exec "%s" "%s/utils/pprocess.py" --threads 1 "$@"
 """ % (sys.executable, ROOT)
 
 
@@ -241,9 +241,12 @@ class TestQueue(LocalStitchTestCase):
         return [engine, engine.parent()]
 
     def wait_stopped(self, workers):
-        self.wait(lambda: all(not p.is_running() or
-                              p.status() == psutil.STATUS_ZOMBIE
-                              for p in workers), "workers stopped", timeout=5)
+        def stopped(p):
+            try:
+                return p.status() == psutil.STATUS_ZOMBIE
+            except psutil.NoSuchProcess:
+                return True
+        self.wait(lambda: all(map(stopped, workers)), "workers stopped", timeout=5)
 
     def test_shutdown(self):
         thread = self.start()
@@ -281,6 +284,53 @@ class TestQueue(LocalStitchTestCase):
         self.wait_stopped(workers)
         self.assertTrue(os.path.exists(fn))
         self.assertEqual(self.events(), ["start a"])
+
+    def test_keep_on_exit(self):
+        fn = self.add("a")
+        self.add("b")
+        # Run the actual queue in a separate parent so the watchdog sees
+        # Argus disappear after a confirmed quit.
+        parent = subprocess.Popen([
+            sys.executable, "-c", """
+import os, sys, time
+from uscope.stitch_queue import LocalStitchThread, ShutdownPhase
+thread = LocalStitchThread(sys.argv[1])
+thread.start()
+while not os.path.exists(sys.argv[2]):
+    time.sleep(0.02)
+thread.keep_on_exit(thread.unfinished()[0])
+thread.shutdown_request(ShutdownPhase.FINAL)
+thread.shutdown_join()
+""", self.queue_dir, os.path.join(self.tmp, "quit.go")
+        ], env=stitch_queue.module_env())
+        try:
+            self.wait_event("start a")
+            workers = self.workers("a")
+            self.go("quit")
+            self.assertEqual(parent.wait(timeout=10), 0)
+            time.sleep(0.6)
+            self.go("a")
+            self.wait(lambda: not os.path.exists(fn), "approved job finished", 10)
+            self.wait_stopped(workers)
+            self.assertEqual(self.events(), ["start a", "end a"])
+            self.assertEqual(self.state("b"), "queued")
+        finally:
+            parent.kill()
+            parent.wait()
+            self.go("a", "b")
+
+    def test_keep_stale_approval(self):
+        thread = self.start()
+        self.add("a")
+        self.add("b")
+        self.wait_event("start a")
+        old_job = thread.unfinished()[0]
+        self.go("a")
+        self.wait_event("start b")
+        workers = self.workers("b")
+        thread.keep_on_exit(old_job)
+        self.stop(thread)
+        self.wait_stopped(workers)
 
     def test_states(self):
         thread = self.start()
@@ -337,7 +387,7 @@ class TestQueue(LocalStitchTestCase):
 
 
 class TestProcessing(LocalStitchTestCase):
-    """Scans through Argus' post-processing thread and the real process_scan"""
+    """Scans through Argus' post-processing thread and the real pprocess"""
 
     IPP = {
         "xystitch": "local",
@@ -347,7 +397,7 @@ class TestProcessing(LocalStitchTestCase):
     def make_stitcher(self, stitch_cli=None):
         bc = types.SimpleNamespace(
             stress_test=lambda: False,
-            argus_process_scan_path=lambda: self.script("process_scan", PROCESS_SCAN),
+            argus_process_scan_path=lambda: self.script("pprocess", PROCESS_SCAN),
             argus_stitch_cli=lambda: stitch_cli)
         stitcher = StitcherThread(types.SimpleNamespace(bc=bc),
                                   stitch_queue_dir=self.queue_dir)
@@ -442,7 +492,7 @@ test -f "$1/xystitch/status.json" && touch "$1/stitched_before_cli"
             })
         self.assertTrue(self.processed("a"))
         self.assertEqual(self.state("a"), "queued")
-        queue_dir = os.path.join(self.tmp, "stitch")
+        queue_dir = self.queue_dir
         (fn, _job), = stitch_queue.queue_jobs(queue_dir)
         self.assertEqual(stitch_queue.run_queued(fn), 0)
         self.assertEqual(self.state("a"), "done")
@@ -677,14 +727,17 @@ class TestPluginEngines(unittest.TestCase):
 
 class TestCli(LocalStitchTestCase):
 
-    def main(self, *args):
+    def process(self, *args):
+        return self.main("--threads", "1", *args, command=pprocess.main)
+
+    def main(self, *args, command=stitch_cli.main):
         bc = config.get_bc()
         out = io.StringIO()
         with mock.patch.object(stitch_queue, "NICE", 0), \
              mock.patch.object(bc, "get_data_dir", return_value=self.tmp), \
              mock.patch.object(bc, "get_scan_dir", return_value=self.tmp), \
              contextlib.redirect_stdout(out):
-            rc = stitch_cli.main(list(args))
+            rc = command(list(args))
         return rc, out.getvalue()
 
     def test_run(self):
@@ -696,62 +749,112 @@ class TestCli(LocalStitchTestCase):
         self.assertIn(a + "\n  xystitch-local: requested", out)
         self.assertNotIn(b, out)
         self.assertIn(b, self.main("list", "--all")[1])
-
-        # What it was marked for
-        self.assertEqual(self.main("run", a + "/")[0], 0)
+        self.assertEqual(self.process(a + "/")[0], 0)
         self.assertEqual(self.events(), ["start a", "end a"])
         self.assertIn("xystitch-local: done in 0:", self.main("list", a)[1])
-        rc, out = self.main("run", a)
-        self.assertEqual(rc, 0)
-        self.assertIn("use --again", out)
+        self.assertEqual(self.process(a)[0], 0)
         self.assertEqual(self.events().count("start a"), 1)
-        self.assertEqual(self.main("run", "--again", a)[0], 0)
+        self.assertEqual(self.process("--force", "--stitch-only", a)[0], 0)
         self.assertEqual(self.events().count("start a"), 2)
-
-        rc, out = self.main("run", b)
-        self.assertEqual(rc, 1)
-        self.assertIn("use --engine", out)
+        self.assertEqual(self.process(b)[0], 0)
+        self.assertNotIn("start b", self.events())
 
     def test_queue(self):
         self.go("a", "bad")
         a = self.make_scan("a", processed=True)
         bad = self.make_scan("bad", processed=True)
-        self.assertIn("Nothing queued", self.main("queue")[1])
-        self.assertEqual(
-            self.main("run", "--queue", "--engine", "xystitch-local", a,
-                      bad)[0], 0)
+        self.assertIn("Nothing queued", self.main("status")[1])
+        self.assertEqual(self.process("--queue", "--xystitch", a, bad)[0], 0)
         self.assertEqual(self.events(), [])
-        rc, out = self.main("run", "--engine", "xystitch-local", a)
-        self.assertEqual(rc, 1)
-        self.assertIn("running or queued", out)
-        self.assertIn("queued: a (xystitch)", self.main("queue")[1])
-        self.assertEqual(self.main("queue", "--run")[0], 1)
-        self.assertEqual((self.state("a"), self.state("bad")),
-                         ("done", "failed"))
-        self.assertIn("Nothing queued", self.main("queue")[1])
+        self.assertIn("queued: a (Processing)", self.main("status")[1])
+        self.assertEqual(self.process(a)[0], 0)
+        self.assertEqual(self.events(), ["start a", "end a"])
+        self.assertEqual(self.main("drain")[0], 1)
+        self.assertEqual((self.state("a"), self.state("bad")), ("done", "failed"))
+        self.assertIn("Nothing queued", self.main("status")[1])
+        self.assertEqual(self.main("retry", bad)[0], 0)
+        self.assertIn("bad (Processing)", self.main("status")[1])
+        self.assertEqual(self.main("clear")[0], 0)
+        self.assertIn("Nothing queued", self.main("status")[1])
+
+    def test_scan_options(self):
+        a = self.make_scan("a", {"xystitch": "remote", "write_quick_pano": True})
+        for flags, engines in (([], ["xystitch-remote"]),
+                               (["--xystitch"], ["xystitch-local"]),
+                               (["--no-stitch"], [])):
+            args = pprocess.parser().parse_args(flags + [a])
+            plan = pprocess.request(a, args)
+            self.assertEqual(plan["engines"], engines)
+            self.assertTrue(plan["ipp"]["write_quick_pano"])
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            pprocess.main(["--xystitch", "--xystitch-remote", a])
+
+    def test_queue_raw(self):
+        a = self.make_scan("a", {"write_html_viewer": False, "xystitch": "local"})
+        marker = os.path.join(a, "processing.json")
+        self.assertEqual(self.process("--queue", "--no-stitch", a)[0], 0)
+        self.assertFalse(os.path.exists(marker))
+        self.assertEqual(self.main("drain")[0], 0)
+        self.assertTrue(os.path.exists(marker))
+        self.assertEqual(self.events(), [])
+        self.go("a")
+        self.assertEqual(self.process("--stitch-only", a)[0], 0)
+        self.assertEqual(self.events(), ["start a", "end a"])
+
+    def test_queue_interrupted(self):
+        a = self.make_scan("a", {"xystitch": "local"}, processed=True)
+        b = self.make_scan("b", processed=True)
+        queue = os.path.join(self.tmp, "stitch")
+        fn, other = [stitch_queue.queue_add(queue, stitch_queue.make_job(
+            "xystitch-local", d, lazy=False)) for d in (a, b)]
+        stitch.record(a, "xystitch-local", "running", job=fn)
+        self.go("a")
+        with mock.patch.object(stitch, "owner_alive", return_value=False):
+            self.assertEqual(self.process("--xystitch", a)[0], 0)
+        self.assertEqual(self.events(), ["start a", "end a"])
+        self.assertFalse(os.path.exists(fn))
+        self.assertTrue(os.path.exists(other))
+        self.assertEqual(self.main("cancel", os.path.basename(other))[0], 0)
+        self.assertEqual(self.state("b"), "removed")
+
+    def test_follow(self):
+        a = self.make_scan("a", processed=True)
+        env = dict(stitch_queue.module_env(), PYUSCOPE_DATA_DIR=self.tmp)
+        worker = subprocess.Popen([sys.executable, "-m", "uscope.pprocess",
+                                   "--xystitch", a], env=env)
+        try:
+            self.wait_event("start a")
+            with mock.patch.object(stitch_queue, "show_progress",
+                                   side_effect=lambda *_: self.go("a")):
+                rc, out = self.process("--xystitch", a)
+            self.assertEqual(rc, 0, out)
+            self.assertIn("Following", out)
+            self.assertEqual(self.events(), ["start a", "end a"])
+        finally:
+            self.go("a")
+            worker.wait(timeout=10)
 
     def test_remote(self):
-        """Submits and returns"""
-        a = self.make_scan("a", {"xystitch": "remote"}, processed=True)
+        a = self.make_scan("a", {"xystitch": "local"}, processed=True)
+        b = self.make_scan("b", {"xystitch": "remote"}, processed=True)
+        self.go("b")
         with mock.patch.object(stitch.xystitch, "remote_unavailable_reason",
                                return_value=None), \
              mock.patch.object(stitch.xystitch, "submit_remote") as submit:
-            rc, out = self.main("run", a)
-        self.assertEqual(rc, 0, out)
+            self.assertEqual(self.process("--xystitch-remote", a)[0], 0)
+            self.assertEqual(self.process("--xystitch", b)[0], 0)
+        submit.assert_called_once()
         self.assertEqual(submit.call_args[1]["scan_dir"], a)
         self.assertEqual(self.state("a", "xystitch-remote"), "submitted")
+        self.assertEqual(self.events(), ["start b", "end b"])
 
     def test_script(self):
-        ret = subprocess.run([
-            sys.executable,
-            os.path.join(ROOT, "utils", "stitch.py"), "run", "--help"
-        ],
-                             env=stitch_queue.module_env(),
-                             capture_output=True,
-                             text=True,
-                             check=True)
-        for name in stitch.ENGINES:
-            self.assertIn(name, ret.stdout)
+        for script, option in (("pprocess.py", "--xystitch-remote"),
+                               ("stitch_queue.py", "drain")):
+            ret = subprocess.run([sys.executable, os.path.join(ROOT, "utils", script),
+                                  "--help"], env=stitch_queue.module_env(),
+                                 capture_output=True, text=True, check=True)
+            self.assertIn(option, ret.stdout)
 
 
 if __name__ == "__main__":

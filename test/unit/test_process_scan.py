@@ -36,7 +36,7 @@ class TestCommon(unittest.TestCase):
         subprocess.check_call(f"rm -rf {directory}/hdr", shell=True)
         subprocess.check_call(f"rm -rf {directory}/stack", shell=True)
         subprocess.check_call(f"rm -rf {directory}/correct", shell=True)
-        subprocess.check_call(f"./utils/process_scan.py {directory}",
+        subprocess.check_call(f"./utils/pprocess.py {directory}",
                               shell=True)
         subprocess.check_call(f"rm -rf {directory}/hdr", shell=True)
         subprocess.check_call(f"rm -rf {directory}/correct", shell=True)

@@ -5,8 +5,8 @@ Needs no other software, so it works on any scan right away
 To use: add this directory's parent to script_dirs in ~/.pyuscope
     script_dirs: {examples: "/path/to/pyuscope/examples"},
 or copy the file to <your script dir>/stitch_engines/. Then
-    ./utils/stitch.py engines
-    ./utils/stitch.py run --engine quick-pano <scan>
+    ./utils/stitch_queue.py engines
+    ./utils/pprocess.py --engine quick-pano <scan>
 and it is in Argus' scan options, Stitching tab and the web app
 """
 

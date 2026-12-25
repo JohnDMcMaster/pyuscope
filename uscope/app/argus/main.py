@@ -243,17 +243,26 @@ class MainWindow(AMainWindow):
         notes = []
         if running:
             counts.append("1 local stitch in progress (%s)" % running["name"])
-            notes.append("The running stitch will stop and retry when Argus restarts.")
+            notes.append("By default, the running stitch will stop and retry "
+                         "when Argus restarts.")
         if queued:
             counts.append("%u local stitch%s queued" %
                           (len(queued), "" if len(queued) == 1 else "es"))
             notes.append("Queued stitches resume when Argus is started again "
                          "(or run %s)." % stitch_queue.RERUN_CLI)
-        ret = QMessageBox.question(
-            self, "Quit?", "%s.\n\n%s\n\nQuit anyway?" %
-            ("\n".join(counts), "\n".join(notes)),
-            QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel)
-        return ret == QMessageBox.Yes
+        dialog = QMessageBox(QMessageBox.Question, "Quit?",
+                             "%s.\n\n%s" % ("\n".join(counts), "\n".join(notes)),
+                             QMessageBox.Yes | QMessageBox.Cancel, self)
+        dialog.button(QMessageBox.Yes).setText("Quit")
+        dialog.setDefaultButton(QMessageBox.Cancel)
+        if running:
+            keep = QCheckBox("Keep stitching after Argus quits (current job only)")
+            dialog.setCheckBox(keep)
+        if dialog.exec_() != QMessageBox.Yes:
+            return False
+        if running and keep.isChecked():
+            thread.keep_on_exit(running)
+        return True
 
     def ensure_maximized(self):
         if self.isMaximized() or self.isFullScreen():

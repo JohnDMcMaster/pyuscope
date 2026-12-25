@@ -5,14 +5,14 @@ up the post-processing of later scans
 The queue is a scratch directory (<data dir>/stitch/) with one .json file per
 stitch, oldest first. What became of a stitch is in the scan directory, see
 uscope/stitch.py
--Scan processing (process_scan) adds a job once the scan's final images are in place
+-Scan processing (pprocess) adds a job once the scan's final images are in place
 -LocalStitchThread (Argus) runs the jobs one at a time, each in its own low
 priority process
 -That process records the result in the scan directory and removes the job
 
-Argus stops its local workers on exit, including after a crash.
+Local workers stop on exit or crash unless explicitly released at quit.
 Interrupted and queued jobs stay on disk until Argus is started again (or
-utils/stitch.py queue --run)
+utils/stitch_queue.py drain)
 """
 
 from uscope import stitch
@@ -31,8 +31,9 @@ import traceback
 QUEUE_DIR = "stitch"
 # Below scan processing (10), which is below capture and the GUI (0)
 NICE = 15
-RERUN_CLI = "utils/stitch.py queue --run"
+RERUN_CLI = "utils/stitch_queue.py drain"
 
+KEEP_RUNNING = b"K"
 EXIT_FAILED = 1
 # Another process (ex: started before Argus was restarted) had the job
 EXIT_GONE = 3
@@ -57,7 +58,9 @@ def make_job(engine, scan_dir, image_dir=None, name=None, lazy=True):
 
 
 def describe(job):
-    return f"{job['name']} ({stitch.ENGINES[job['engine']].title})"
+    title = ("Processing" if job["type"] == "process" else
+             stitch.ENGINES[job["engine"]].title)
+    return f"{job['name']} ({title})"
 
 
 def format_elapsed(seconds):
@@ -96,7 +99,8 @@ def queue_jobs(queue_dir):
             fn = os.path.join(queue_dir, name)
             job = xystitch.read_json(fn)
             # None: finished since listdir()
-            if job and job.get("engine") in stitch.ENGINES:
+            if job and (job.get("engine") in stitch.ENGINES or
+                        job.get("type") == "process"):
                 ret.append((fn, job))
     return ret
 
@@ -139,37 +143,126 @@ def low_priority():
         os.nice(max(0, NICE - os.nice(0)))
 
 
+def running(directory, pending_owner=None):
+    """Live work only. An interrupted worker with a queue file is retryable."""
+    entries = stitch.read_record(directory)
+    for name in sorted(entries, key=lambda name: name == "processing"):
+        entry = entries[name]
+        if entry.get("state") not in ("pending", "running"):
+            continue
+        if (pending_owner and entry["state"] == "pending" and
+                str(entry.get("pid")) == pending_owner):
+            continue
+        if stitch.owner_alive(entry):
+            return name
+    for engine in stitch.ENGINES.values():
+        if engine.local:
+            status = engine.receipt_status(directory)
+            if status and status["state"] == "running":
+                return engine.name
+
+
+def show_progress(directory, offsets):
+    name = running(directory)
+    fn = stitch.find_log(directory, name) if name in stitch.ENGINES else os.path.join(
+        directory, stitch.LOG_FN)
+    if not fn:
+        return
+    try:
+        with open(fn, "rb") as f:
+            st = os.fstat(f.fileno())
+            key = (fn, st.st_ino)
+            offset = offsets.get(key, max(0, st.st_size - 4096))
+            f.seek(offset if offset <= st.st_size else 0)
+            text = f.read(65536).decode(errors="replace")
+            offsets[key] = f.tell()
+    except OSError:
+        return
+    if text:
+        print(text, end="", flush=True)
+
+
+def follow_result(directory):
+    statuses = stitch.scan_status(directory)
+    for name, status in statuses.items():
+        print(f"{name}: {status['state']} {status['error'] or status['output'] or ''}")
+    return not any(s["state"] == "failed" for s in statuses.values())
+
+
+def follow(directory):
+    print("Already running. Following progress...", flush=True)
+    offsets = {}
+    while running(directory):
+        show_progress(directory, offsets)
+        time.sleep(0.5)
+    return follow_result(directory)
+
+
+@contextlib.contextmanager
+def processing_lock(directory, wait=True):
+    """Serialize changes to a scan, independently of the short stitch.json lock."""
+    try:
+        import fcntl
+    except ImportError:
+        yield False
+        return
+    with open(os.path.join(directory, ".processing.lock"), "a") as f:
+        offsets = {}
+        followed = False
+        while True:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if not wait:
+                    raise
+                if not followed:
+                    print("Already processing. Following progress...", flush=True)
+                followed = True
+                show_progress(directory, offsets)
+                time.sleep(0.5)
+        yield followed
+
+
 def run_queued(fn, log=print):
-    """
-    Run a queued job in this process and remove it from the queue
-    If interrupted (ex: host shut down) it stays queued
-    Returns an exit code
-    """
+    """Argus and the administrative drain serialize background jobs."""
     with queue_lock(os.path.dirname(fn), log=log):
         job = xystitch.read_json(fn)
-        if job is None:
-            log(f"Local stitch: {fn} is no longer queued")
+        if not job:
             return EXIT_GONE
+        directory = job["scan_dir"]
+        if not os.path.isdir(directory):
+            log(f"ERROR: missing scan: {directory}")
+            queue_remove(fn)
+            return EXIT_FAILED
+        with processing_lock(directory):
+            return run_job(fn, job, log)
+
+
+def run_job(fn, job, log=print):
+    """Caller holds the scan lock. Recheck after a competing claim/cancel."""
+    if not os.path.exists(fn):
+        return EXIT_GONE
+    directory = job["scan_dir"]
+    tstart = time.time()
+    log(f"Starting {describe(job)}")
+    try:
+        if job["type"] == "process":
+            from uscope.pprocess import execute
+            execute(directory, job["plan"], log=log, job=fn)
+        else:
+            stitch.run(stitch.get_engine(job["engine"]), job["image_dir"],
+                       directory, name=job["name"], lazy=job["lazy"],
+                       log=log, job=fn)
+        log(f"Finished {describe(job)} in {format_elapsed(time.time() - tstart)}")
         ret = 0
-        tstart = time.time()
-        log(f"Local stitch: {utcnow().isoformat()}: starting {describe(job)}")
-        try:
-            stitch.run(stitch.get_engine(job["engine"]),
-                       job["image_dir"],
-                       job["scan_dir"],
-                       name=job["name"],
-                       lazy=job["lazy"],
-                       log=log,
-                       job=fn)
-            log(f"Local stitch: finished {describe(job)} in {format_elapsed(time.time() - tstart)}"
-                )
-        except Exception as e:
+    except Exception as e:
+        if not isinstance(e, (ValueError, RuntimeError)):
             traceback.print_exc()
-            # Last line: shown by LocalStitchThread
-            log(f"ERROR: {e}")
-            ret = EXIT_FAILED
-        queue_remove(fn)
-        return ret
+        log(f"ERROR: {e}")
+        ret = EXIT_FAILED
+    queue_remove(fn)
+    return ret
 
 
 def last_line(fn):
@@ -200,6 +293,7 @@ class LocalStitchThread(SimpleThread):
         self.stopping = False
         # (file name, job, start time)
         self.current = None
+        self.keep_job = None
         # current vs cancel()
         self.lock = threading.Lock()
         self.seen = set()
@@ -215,10 +309,16 @@ class LocalStitchThread(SimpleThread):
         queued = []
         for fn, job in queue_jobs(self.queue_dir):
             if current and fn == current[0]:
-                running = job
+                # Preserve identity across the quit dialog, even if a new
+                # job starts for the same scan while the dialog is open.
+                running = current[1]
             else:
                 queued.append(job)
         return running, queued
+
+    def keep_on_exit(self, job):
+        """Approval is for this particular invocation, never the next job."""
+        self.keep_job = job
 
     def cancel(self, fn):
         """Remove a queued job. Returns False if it is running or gone"""
@@ -228,12 +328,17 @@ class LocalStitchThread(SimpleThread):
             job = xystitch.read_json(fn)
             if job is None:
                 return False
-            entry = stitch.read_record(job["scan_dir"]).get(job["engine"], {})
-            if entry.get("state") == "running" and stitch.owner_alive(entry):
-                # By another process (ex: left from last time)
+            directory = job["scan_dir"]
+            try:
+                with processing_lock(directory, wait=False):
+                    if not os.path.exists(fn) or running(directory):
+                        return False
+                    queue_remove(fn)
+                    stitch.record(directory, job["engine"], "removed")
+            except BlockingIOError:
                 return False
-            queue_remove(fn)
-            stitch.record(job["scan_dir"], job["engine"], "removed")
+            except FileNotFoundError:
+                queue_remove(fn)
         self.log(f"Local stitch: removed {describe(job)} from the queue")
         return True
 
@@ -241,7 +346,10 @@ class LocalStitchThread(SimpleThread):
         """Lines on what happens to the unfinished stitches"""
         running, queued = self.unfinished()
         ret = []
-        if running:
+        if running and running is self.keep_job:
+            ret.append(f"Local stitch: {describe(running)} continuing, "
+                       f"log: {self.log_fn(running)}")
+        elif running:
             ret.append(
                 f"Local stitch: {describe(running)} stopping, will retry when Argus restarts"
             )
@@ -308,6 +416,7 @@ class LocalStitchThread(SimpleThread):
         tstart = time.time()
         interrupted = False
         popen = None
+        released = False
         try:
             with self.lock:
                 if self.stopping or not os.path.exists(fn):
@@ -320,6 +429,12 @@ class LocalStitchThread(SimpleThread):
             while popen.poll() is None:
                 if self.stopping:
                     interrupted = True
+                    if job is self.keep_job:
+                        # A private pipe per worker. Only an explicit byte
+                        # lets it survive Argus going away.
+                        with contextlib.suppress(BrokenPipeError):
+                            popen.stdin.write(KEEP_RUNNING)
+                            released = True
                     return
                 self.poll_queue()
                 time.sleep(self.POLL)
@@ -333,8 +448,10 @@ class LocalStitchThread(SimpleThread):
             traceback.print_exc()
             self.record_failed(job, str(e))
         finally:
-            if popen is not None and popen.poll() is None:
-                stop_worker(popen)
+            if popen is not None:
+                if not released and popen.poll() is None:
+                    stop_worker(popen)
+                popen.stdin.close()
             self.current = None
             if not interrupted:
                 # Normally gone. If the process was killed (ex: out of
@@ -364,7 +481,8 @@ class LocalStitchThread(SimpleThread):
             logf = open(os.devnull, "w")
         with logf:
             return subprocess.Popen(self.command(fn),
-                                    stdin=subprocess.DEVNULL,
+                                    stdin=subprocess.PIPE,
+                                    bufsize=0,
                                     stdout=logf,
                                     stderr=subprocess.STDOUT,
                                     env=module_env(),
@@ -401,12 +519,14 @@ def stop_worker(proc):
     proc.wait()
 
 
-def watch_parent(parent_pid):
-    # Use the launcher's PID, not the parent at import time: Argus may
-    # already have died. Only ever signal our own private process group.
-    while os.getppid() == parent_pid:
-        time.sleep(0.2)
-    os.killpg(os.getpid(), signal.SIGKILL)
+def watch_parent(parent_pid, control):
+    # Check the launcher's PID even if Argus died during worker startup.
+    # A forked sibling could still hold the pipe open, so never wait for EOF.
+    with control:
+        while os.getppid() == parent_pid:
+            time.sleep(0.2)
+        if control.read(1) != KEEP_RUNNING:
+            os.killpg(os.getpid(), signal.SIGKILL)
 
 
 def main():
@@ -415,10 +535,18 @@ def main():
         if os.getpgrp() != os.getpid():
             raise RuntimeError("Expected a private stitch process group")
         parent_pid = int(sys.argv[2])
+        # Keep the approval channel private. Engines still get /dev/null.
+        control = os.fdopen(os.dup(0), "rb", buffering=0)
+        os.set_blocking(control.fileno(), False)
+        with open(os.devnull, "rb") as null:
+            os.dup2(null.fileno(), 0)
         if os.getppid() != parent_pid:
-            return EXIT_GONE
-        threading.Thread(target=watch_parent, args=(parent_pid,),
-                         daemon=True).start()
+            with control:
+                if control.read(1) != KEEP_RUNNING:
+                    return EXIT_GONE
+        else:
+            threading.Thread(target=watch_parent, args=(parent_pid, control),
+                             daemon=True).start()
     low_priority()
     return run_queued(os.path.abspath(sys.argv[1]))
 

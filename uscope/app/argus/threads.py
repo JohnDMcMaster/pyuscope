@@ -71,10 +71,13 @@ class StitcherThread(CommandThreadBase, ArgusThread):
     def _stitch(self, j):
         directory = j["directory"]
         # Own process: uploads and processing can take a while
-        args = [sys.executable, "-m", "uscope.stitch_cli", "run", "--checked"]
+        args = [sys.executable, "-m", "uscope.pprocess", "--force"]
+        if not stitch.needs_processing(directory):
+            args.append("--stitch-only")
         for name in j["engines"]:
             args += ["--engine", name]
-        args += ["--queue", directory]
+        ipp = {"stitch_queue": self.stitch_queue_dir}
+        args += ["--json", json.dumps(ipp), directory]
         env = stitch_queue.module_env()
         error = "failed to launch"
         try:
@@ -97,7 +100,10 @@ class StitcherThread(CommandThreadBase, ArgusThread):
         print("")
         print("")
         print(f"Process scan ({variant}): starting {directory_comment}")
-        # subprocess.check_call(args)
+        # A launcher such as uv can sit between us and the processor.
+        # Let that child recognize the pending reservation we made for it.
+        env = dict(os.environ if env is None else env)
+        env["PYUSCOPE_PROCESS_OWNER"] = str(os.getpid())
         popen = subprocess.Popen(args,
                                  stdout=subprocess.PIPE,
                                  stderr=subprocess.STDOUT,
@@ -146,7 +152,7 @@ class StitcherThread(CommandThreadBase, ArgusThread):
             args.append(j["directory"])
             args.append("--json")
             args.append(json.dumps(ipp))
-            ok = ok and self.process_run(args, "process_scan", j['directory'])
+            ok = ok and self.process_run(args, "pprocess", j['directory'])
 
         if ok and simple_cli:
             args = [

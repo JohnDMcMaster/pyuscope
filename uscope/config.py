@@ -1982,7 +1982,7 @@ class BaseConfig:
         argus_cs_auto: name before utils/cs_auto.py was renamed
         """
         return self.j.get("argus_process_scan") or self.j.get(
-            "argus_cs_auto") or "./utils/process_scan.py"
+            "argus_cs_auto") or "./utils/pprocess.py"
 
     def dev_mode(self):
         """

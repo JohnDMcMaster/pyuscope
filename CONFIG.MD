@@ -33,17 +33,33 @@ Stitch options for both (see xystitch remote.md):
         }
     }
 
-## Stitching scans
+## Processing and stitching scans
 
-Post-processing stitches a scan with the engines selected when it was taken. To stitch it later, or again: Panorama => Stitching, or
+Use `utils/pprocess.py` for manual post-processing. Pass one or more scan directories. With no directory, the default command looks for unprocessed scans.
 
-    utils/stitch.py list
-    utils/stitch.py run [--engine fiji|xystitch-local|xystitch-remote] [--again] [--now|--queue] SCAN...
-    utils/stitch.py queue [--run]
+    utils/pprocess.py SCAN
+    utils/pprocess.py --xystitch SCAN
+    utils/pprocess.py --xystitch-remote SCAN
+    utils/pprocess.py --no-stitch SCAN
+    utils/pprocess.py --stitch-only SCAN
+    utils/pprocess.py --force SCAN
+    utils/pprocess.py --queue SCAN
 
-`list` shows recent scans marked for stitching and the state of each engine. `run` uses the engines the scan was marked for unless given, local ones are run right away or left to Argus (`--queue`). `queue --run` runs what Argus still had queued
+The first command uses the settings saved at acquisition. Explicit options override saved settings. `--xystitch` runs locally. `--xystitch-remote` uploads to the configured server and returns after submission. A scan originally configured for remote stitching retains that setting unless overridden. Use `--no-stitch` to process images only. For plugins use `--engine NAME`.
 
-Results, log (`stitch.log`) and the state of each engine (`stitch.json`) are in the scan directory. `<data dir>/stitch/` is only the queue of local stitches: nothing else is lost if it is deleted
+Completed stages are reused. `--stitch-only` uses existing processed tiles and defaults to local xystitch when no engine was selected. Combine it with `--force` to replace the stitch without rebuilding the tiles. A normal invocation runs in the foreground, claims matching queued work and follows an active job. `--queue` defers the entire request until Argus or a queue drain runs it.
+
+### Queue administration
+
+    utils/stitch_queue.py list
+    utils/stitch_queue.py engines
+    utils/stitch_queue.py status
+    utils/stitch_queue.py drain
+    utils/stitch_queue.py cancel JOB
+    utils/stitch_queue.py retry SCAN
+    utils/stitch_queue.py clear
+
+`list` shows recent scans and engine results. `status` shows queue IDs for `cancel`. `drain` runs the jobs currently queued. `retry` requeues failed work. `clear` removes all waiting jobs and leaves running work alone. Results, logs and `stitch.json` stay in the scan directory. Queue entries live under `<data dir>/stitch/`.
 
 ## Write local image viewer
 
@@ -119,7 +135,7 @@ This installs to `/opt/shinestacker`, which is found automatically. Installed el
 
 Restart Argus and select it: Imager => Stacking => Stack with. Snapshots and scans both use it, and it's saved with each scan. For a scan taken earlier:
 
-    utils/process_scan.py --stacker shinestacker --no-lazy SCAN
+    utils/pprocess.py --stacker shinestacker --no-lazy SCAN
 
 Optional, in microscope.j5: the default until something is selected (more options: see `uscope/imagep/shinestacker.py`)
 

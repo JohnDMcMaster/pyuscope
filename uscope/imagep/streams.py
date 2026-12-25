@@ -144,7 +144,8 @@ class DirCSIP:
                  ewf=None,
                  configj={},
                  microscope=None,
-                 verbose=True):
+                 verbose=True,
+                 engines=None):
         self.csip = csip
         self.microscope = microscope
         self.log = csip.log
@@ -155,6 +156,7 @@ class DirCSIP:
         # self.ewf = ewf
         self.best_effort = best_effort
         self.ipp_config = IPPConfigJ(configj)
+        self.engines = engines
         self.verbose = verbose
 
     def run_n_to_1(self,
@@ -286,6 +288,8 @@ class DirCSIP:
         Spins off processing to workers where possible
         """
 
+        engines = (self.engines if self.engines is not None else
+                   self.ipp_config.stitch_engines())
         self.log("Reading metadata...")
         working_iindex = index_scan_images(self.directory)
         capture_corrections = scan_capture_corrections(self.directory)
@@ -306,7 +310,7 @@ class DirCSIP:
                  self.ipp_config.snapshot_correction())
         self.log("  Stack with: %s" % (self.stack_plugin(), ))
         self.log("  Stitch: %s" %
-                 (", ".join(self.ipp_config.stitch_engines()) or "no", ))
+                 (", ".join(engines) or "no", ))
 
         self.log("")
 
@@ -477,7 +481,7 @@ class DirCSIP:
                 )
                 working_iindex = index_scan_images(self.directory)
 
-        for name in self.ipp_config.stitch_engines():
+        for name in engines:
             title = stitch.get_engine(name).title
             why = None
             if not healthy:

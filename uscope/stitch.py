@@ -14,7 +14,7 @@ scan was sent
 
 More engines: a .py file in <script dir>/stitch_engines/ (bc script_dirs, same
 as scripts and GUI plugins) with ENGINES = [MyEngine()], Engine subclasses.
-They show up in Argus and utils/stitch.py like the built in
+They show up in Argus and utils/stitch_queue.py like the built in
 ones. See examples/stitch_engines/
 """
 
@@ -122,7 +122,7 @@ def read_record(scan_dir):
 
 @contextlib.contextmanager
 def scan_lock(scan_dir):
-    """Argus, process_scan and a stitch may record something at the same time"""
+    """Argus, pprocess and a stitch may record something at the same time"""
     fd = None
     try:
         try:
@@ -512,7 +512,8 @@ def scan_name(scan_dir):
 
 
 def describe(scan_dir, name):
-    return f"{scan_name(scan_dir)} ({ENGINES[name].title})"
+    title = "Processing" if name == "processing" else ENGINES[name].title
+    return f"{scan_name(scan_dir)} ({title})"
 
 
 def scan_image_dirs(scan_dir):
@@ -569,6 +570,10 @@ def scan_status(scan_dir, marked=None):
     if marked is None:
         marked = marked_engines(scan_dir, recorded=recorded)
     ret = OrderedDict()
+    if "processing" in recorded:
+        status = recorded_status(scan_dir, recorded["processing"])
+        if status and status["state"] in ACTIVE_STATES + ("failed",):
+            ret["processing"] = status
     for name, engine in ENGINES.items():
         status = engine.status(scan_dir, recorded)
         if status is None and name in marked:
@@ -595,6 +600,9 @@ def active(scan_dir):
 
 def find_log(scan_dir, name):
     """Prefer the engine's verbose output to the local launcher's summary."""
+    if name == "processing":
+        fn = os.path.join(scan_dir, LOG_FN)
+        return fn if os.path.isfile(fn) else None
     engine = ENGINES[name]
     detail = engine.log_fn(scan_dir)
     summary = os.path.join(scan_dir, LOG_FN)
@@ -702,19 +710,6 @@ def needs_processing(scan_dir):
     """HDR, stacking etc wasn't done (ex: post-processing was off)"""
     return (os.path.exists(os.path.join(scan_dir, "uscan.json"))
             and not os.path.exists(os.path.join(scan_dir, "processing.json")))
-
-
-def process_scan(scan_dir, log=print, nthreads=None):
-    """
-    Post-process a scan with the options it was taken with, without
-    stitching it. Returns the scan directory: may have been renamed (QR code)
-    """
-    from uscope.imagep.pipeline import process_dir
-    ippj = {"write_html_viewer": False}
-    ippj.update(scan_ippj(read_uscan(scan_dir)))
-    ippj.update(fiji_stitch=False, xystitch=None)
-    log(f"Stitch: processing {scan_dir}")
-    return process_dir(scan_dir, nthreads=nthreads, configj=ippj)
 
 
 def check(scan_dir, names, busy=None):
@@ -835,6 +830,6 @@ def clear_pending(scan_dir, error=None):
                    error=error)
 
 
-# In every process that uses engines (Argus, queue, process_scan.py), so after
+# In every process that uses engines (Argus, queue, pprocess.py), so after
 # everything plugins need is defined
 load_plugin_engines(config.get_bc().script_dirs())

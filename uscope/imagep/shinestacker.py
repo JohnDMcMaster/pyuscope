@@ -9,7 +9,7 @@ isn't a pyuscope dependency. Install it in an environment of its own:
 or PYUSCOPE_SHINESTACKER_PYTHON
 
 Then select it in Argus: Imager => Stacking => Stack with, or
-    utils/process_scan.py --stacker shinestacker SCAN
+    utils/pprocess.py --stacker shinestacker SCAN
 
 Options, and the default of a microscope (microscope.j5):
     ipp: {

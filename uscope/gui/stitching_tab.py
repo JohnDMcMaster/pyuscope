@@ -119,7 +119,16 @@ class LocalStitchTab(ArgusTab):
         self.lister = StitchLister(self.ac, self.signals)
 
     def _initUI(self):
-        layout = QVBoxLayout()
+        self.splitter = QSplitter(Qt.Vertical)
+        self.splitter.setChildrenCollapsible(False)
+        self.splitter.setHandleWidth(8)
+        self.splitter.setStyleSheet("""
+            QSplitter::handle:vertical { background: palette(mid); }
+            QSplitter::handle:vertical:hover { background: palette(highlight); }
+        """)
+        scans = QWidget()
+        layout = QVBoxLayout(scans)
+        layout.setContentsMargins(0, 0, 0, 0)
 
         self.summary_label = QLabel("")
         layout.addWidget(self.summary_label)
@@ -138,7 +147,7 @@ class LocalStitchTab(ArgusTab):
         header.setSectionResizeMode(QHeaderView.ResizeToContents)
         header.setStretchLastSection(True)
         self.table.itemSelectionChanged.connect(self.selection_changed)
-        layout.addWidget(self.table, 2)
+        layout.addWidget(self.table, 1)
 
         row = QHBoxLayout()
         self.job_buttons = {}
@@ -186,9 +195,13 @@ class LocalStitchTab(ArgusTab):
         self.log_te.setReadOnly(True)
         self.log_te.setLineWrapMode(QPlainTextEdit.NoWrap)
         self.log_te.setPlaceholderText("Select a stitch and Show log")
-        layout.addWidget(self.log_te, 1)
+        self.splitter.addWidget(scans)
+        self.splitter.addWidget(self.log_te)
+        self.splitter.handle(1).setToolTip("Drag to resize the stitch log")
+        self.splitter.setSizes([700, 300])
 
-        self.setLayout(layout)
+        outer = QVBoxLayout(self)
+        outer.addWidget(self.splitter)
         self.selection_changed()
 
     def update_engines(self):
@@ -244,7 +257,9 @@ class LocalStitchTab(ArgusTab):
         state = self.STATES[job["state"]]
         if job.get("aborted"):
             state += "\nAborted scan"
-        return (job["name"], stitch.ENGINES[job["engine"]].title, state,
+        title = ("Processing" if job["engine"] == "processing" else
+                 stitch.ENGINES[job["engine"]].title)
+        return (job["name"], title, state,
                 "" if elapsed is None else
                 stitch_queue.format_elapsed(elapsed))
 
@@ -314,7 +329,8 @@ class LocalStitchTab(ArgusTab):
         }
         for label, pb in self.job_buttons.items():
             pb.setEnabled(enabled[label])
-        self.stitch_pb.setEnabled(bool(self.selected_jobs()))
+        self.stitch_pb.setEnabled(any(j["engine"] != "processing"
+                                      for j in self.selected_jobs()))
 
     def show_log_clicked(self):
         job = self.selected_job()
@@ -368,6 +384,8 @@ class LocalStitchTab(ArgusTab):
     def stitch_clicked(self):
         scans = {}
         for job in self.selected_jobs():
+            if job["engine"] == "processing":
+                continue
             names = scans.setdefault(job["scan_dir"], [])
             name = self.engine_cb.currentData() or job["engine"]
             if name not in names:
