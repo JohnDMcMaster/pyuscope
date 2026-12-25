@@ -6,6 +6,10 @@ A Qt view over the imager property model (see uscope/imager/properties.py)
 
 import math
 
+from uscope.cal.analysis.color import effective_gains
+from uscope.cal.params import SoftwareGainParam
+from uscope.cal.store import CalEntry
+
 from PyQt5 import Qt
 from PyQt5.QtGui import *
 from PyQt5.QtCore import *
@@ -403,12 +407,69 @@ class ImagerControlScroll(QScrollArea):
 
         return layout
 
+    def add_gain_control(self, controls):
+        param = SoftwareGainParam
+        self.gain_spin = QDoubleSpinBox()
+        self.gain_spin.setDecimals(param.decimals)
+        self.gain_spin.setRange(1.0, 10.0)
+        self.gain_spin.setSuffix("×")
+        self.gain_spin.setSingleStep(.1)
+        self.gain_spin.setKeyboardTracking(False)
+        self.gain_reset = QPushButton("Reset 1×")
+        # LogSlider takes integers. Use thousandths to match the spin box.
+        self.gain_slider = LogSlider(1000, 10000,
+                                     lambda v: f"{v / 1000:g}×")
+        self.gain_slider.valueChanged.connect(
+            lambda v: self.gain_spin.setValue(v / 1000))
+        self.gain_slider.slider.sliderReleased.connect(self.save_gain)
+        self.gain_spin.valueChanged.connect(self.gain_changed)
+        self.gain_reset.clicked.connect(lambda: self.gain_spin.setValue(1.0))
+        label = QLabel(param.title)
+        label.setBuddy(self.gain_spin)
+        for widget in (label, self.gain_spin, self.gain_slider, self.gain_reset):
+            widget.setToolTip(
+                "Multiplies live preview and processed snapshots and scan tiles. "
+                "High gain can clip highlights. Raw frames and video recordings "
+                "are unchanged.")
+        row = QHBoxLayout()
+        row.addWidget(label)
+        row.addStretch()
+        row.addWidget(self.gain_spin)
+        row.addWidget(self.gain_reset)
+        controls.addLayout(row, controls.rowCount(), 0, 1, 3)
+        controls.addWidget(self.gain_slider, controls.rowCount(), 0, 1, 3)
+
+    def gain_changed(self, value):
+        if self.gain_slider.slider.isSliderDown():
+            self.refresh_live_wb()
+        else:
+            self.save_gain()
+
+    def save_gain(self):
+        gain = self.gain_spin.value()
+        if gain != self.ac.usc.imager.software_gain():
+            try:
+                self.ac.microscope.cal_store.set(
+                    CalEntry(key=SoftwareGainParam.key, value=gain))
+            except OSError as exc:
+                self.ac.log(f"Could not save software gain: {exc}")
+                self.refresh_live_wb()
+
     def refresh_live_wb(self):
         if not hasattr(self.ac.vidpip, "set_live_white_balance"):
             return
+        gain = self.ac.usc.imager.software_gain()
+        if hasattr(self, "gain_spin"):
+            if self.gain_slider.slider.isSliderDown():
+                gain = self.gain_spin.value()
+            else:
+                with QSignalBlocker(self.gain_spin), QSignalBlocker(self.gain_slider):
+                    self.gain_spin.setValue(gain)
+                    self.gain_slider.setValue(round(gain * 1000))
         gains = self.ac.usc.imager.white_balance_gains()
         active = self.live_wb_cb.isChecked()
-        self.ac.vidpip.set_live_white_balance(gains if active else None)
+        self.ac.vidpip.set_live_white_balance(
+            effective_gains(gains if active else None, gain))
         if not active:
             text = ""
         elif gains is None:
@@ -448,12 +509,13 @@ class ImagerControlScroll(QScrollArea):
                     element.setVisible(dev_mode)
                 self.disp2element[prop["disp_name"]] = element
 
-        # Preview controls are not camera properties or part of scan state.
+        # Software corrections live outside the camera property model.
         if hasattr(self.ac.vidpip, "set_live_white_balance"):
             if controls is None:
                 groupbox = QGroupBox("Controls")
                 controls = QGridLayout(groupbox)
                 self.layout.addWidget(groupbox)
+            self.add_gain_control(controls)
             controls.addWidget(self.live_wb_cb, controls.rowCount(), 0, 1, 3)
             controls.addWidget(self.live_wb_label, controls.rowCount(), 0, 1, 3)
             self.ac.objectiveChanged.connect(self.refresh_live_wb)
@@ -485,5 +547,8 @@ class ImagerControlScroll(QScrollArea):
         Controls disabled during imaging runs
         Only re-enables those the user owns
         """
+        if hasattr(self, "gain_spin"):
+            for widget in (self.gain_spin, self.gain_slider, self.gain_reset):
+                widget.setEnabled(enabled)
         for disp_name, element in self.disp2element.items():
             element.setEnabled(enabled and self.model.is_gui_driven(disp_name))

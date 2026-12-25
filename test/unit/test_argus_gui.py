@@ -500,6 +500,46 @@ class TestArgusGui(unittest.TestCase):
                          ["Controls", "HDR", "Stacking", "Misc"])
         self.assertIs(tabs.widget(0), self.mw.ac.control_scroll)
 
+    def test_software_gain(self):
+        from uscope.cal.store import CalEntry
+        ac = self.mw.ac
+        controls = ac.control_scroll
+        store = ac.microscope.cal_store
+        key = "imager.software_gain"
+        original = store.find_exact(key)
+        wb = controls.live_wb_cb.isChecked()
+        try:
+            with patch.object(ac.usc.imager, "white_balance_gains",
+                              return_value=[2, 1, .5]):
+                controls.live_wb_cb.setChecked(False)
+                self.assertEqual(controls.gain_spin.minimum(), 1.)
+                self.assertEqual(controls.gain_spin.maximum(), 10.)
+                controls.gain_spin.setValue(2.5)
+                self.assertEqual(ac.usc.imager.software_gain(), 2.5)
+                self.assertEqual(ac.vidpip.live_wb_gains, [2.5]*3)
+                controls.live_wb_cb.setChecked(True)
+                self.assertEqual(ac.vidpip.live_wb_gains, [5, 2.5, 1.25])
+                slider = controls.gain_slider
+                slider.slider.setSliderDown(True)
+                slider.setValue(10000)
+                self.assertEqual(ac.vidpip.live_wb_gains, [20, 10, 5])
+                self.assertEqual(ac.usc.imager.software_gain(), 2.5)
+                slider.slider.setSliderDown(False)
+                self.assertEqual(ac.usc.imager.software_gain(), 10.)
+                store.set(CalEntry(key=key, value=1.5))
+                self.assertEqual(controls.gain_spin.value(), 1.5)
+                controls.gain_reset.click()
+                self.assertEqual(ac.usc.imager.software_gain(), 1.)
+                self.assertEqual(ac.vidpip.live_wb_gains, [2, 1, .5])
+                controls.live_wb_cb.setChecked(False)
+                self.assertIsNone(ac.vidpip.live_wb_gains)
+        finally:
+            controls.live_wb_cb.setChecked(wb)
+            if original is None:
+                store.delete(key)
+            else:
+                store.set(original)
+
     def test_capture_modifiers(self):
         ac = self.mw.ac
         self.assertEqual(sorted(ac.capture_modifiers),
