@@ -22,6 +22,7 @@ _TMP = tempfile.mkdtemp(prefix="pyuscope-local-stitch-")
 os.environ["PYUSCOPE_DATA_DIR"] = _TMP
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+import psutil
 from PIL import Image
 from PyQt5.QtCore import QCoreApplication, Qt
 
@@ -47,6 +48,8 @@ tmp = os.environ["FAKE_XY_JOB_DIR"]
 def event(s):
     with open(os.path.join(tmp, "events"), "a") as f:
         f.write(s + "\\n")
+with open(os.path.join(tmp, name + ".pid"), "w") as f:
+    f.write(str(os.getpid()))
 event("start %%s %%u" %% (name, os.nice(0)))
 while not os.path.exists(os.path.join(tmp, name + ".go")):
     time.sleep(0.02)
@@ -232,45 +235,52 @@ class TestQueue(LocalStitchTestCase):
                          ("failed", "stitch process was killed (signal 9), "
                           "probably out of memory"))
 
+    def workers(self, name):
+        with open(os.path.join(self.tmp, name + ".pid")) as f:
+            engine = psutil.Process(int(f.read()))
+        return [engine, engine.parent()]
+
+    def wait_stopped(self, workers):
+        self.wait(lambda: all(not p.is_running() or
+                              p.status() == psutil.STATUS_ZOMBIE
+                              for p in workers), "workers stopped", timeout=5)
+
     def test_shutdown(self):
-        """The running one completes on its own, the queued one is kept"""
         thread = self.start()
         self.add("a")
         self.add("b")
         self.wait_event("start a")
-        tstart = time.time()
-        self.stop(thread)
-        self.assertLess(time.time() - tstart, 2.0)
+        workers = self.workers("a")
         summary = "\n".join(thread.shutdown_summary())
-        self.assertIn("a (xystitch) continues in the background",
-                      summary)
+        self.assertIn("a (xystitch) stopping", summary)
         self.assertIn("still queued: b (xystitch)", summary)
         self.assertIn(stitch_queue.RERUN_CLI, summary)
-
-        # Argus started again while the first is still running
-        thread = self.start()
-        self.wait(lambda: any("left from last time" in s for s in self.logs),
-                  "resume")
-        self.go("b")
-        time.sleep(0.5)
-        self.assertEqual(self.events(), ["start a"])
-        self.go("a")
+        self.stop(thread)
+        self.wait_stopped(workers)
+        self.assertEqual(self.state("a"), "queued")
+        self.go("a", "b")
+        self.start()
         self.wait_empty()
         self.assertEqual(self.events(),
-                         ["start a", "end a", "start b", "end b"])
-        self.assertEqual(
-            xystitch.local_status(os.path.join(self.tmp, "a"))["state"],
-            "done")
+                         ["start a", "start a", "end a", "start b", "end b"])
 
-    def test_shutdown_nothing_restarted(self):
-        thread = self.start()
-        self.add("a")
-        self.wait_event("start a")
-        self.stop(thread)
-        self.go("a")
-        # Finished and removed without any LocalStitchThread
-        self.wait_empty()
-        self.assertEqual(self.events(), ["start a", "end a"])
+    @unittest.skipUnless(os.name == "posix", "POSIX process groups")
+    def test_parent_killed(self):
+        fn = self.add("a")
+        parent = subprocess.Popen([
+            sys.executable, "-c",
+            "import sys; from uscope.stitch_queue import LocalStitchThread; "
+            "LocalStitchThread(sys.argv[1]).run()", self.queue_dir
+        ], env=stitch_queue.module_env())
+        try:
+            self.wait_event("start a")
+            workers = self.workers("a")
+        finally:
+            parent.kill()
+            parent.wait()
+        self.wait_stopped(workers)
+        self.assertTrue(os.path.exists(fn))
+        self.assertEqual(self.events(), ["start a"])
 
     def test_states(self):
         thread = self.start()

@@ -594,18 +594,20 @@ def active(scan_dir):
 
 
 def find_log(scan_dir, name):
-    """Log to show for a stitch, None if there is none"""
-    fns = [os.path.join(scan_dir, LOG_FN)]
-    fns.append(ENGINES[name].log_fn(scan_dir))
-    if name not in read_record(scan_dir):
-        # Stitched by hand: the engine's is more specific
-        fns.reverse()
-    if not ENGINES[name].local:
-        fns = [ENGINES[name].log_fn(scan_dir)]
-    for fn in fns:
-        if fn and os.path.exists(fn):
-            return fn
-    return None
+    """Prefer the engine's verbose output to the local launcher's summary."""
+    engine = ENGINES[name]
+    detail = engine.log_fn(scan_dir)
+    summary = os.path.join(scan_dir, LOG_FN)
+    if detail and os.path.isfile(detail):
+        try:
+            if os.path.getsize(detail) or not engine.local:
+                return detail
+        except OSError:
+            # Jobs can replace their output directory during a retry.
+            pass
+    if engine.local and os.path.isfile(summary):
+        return summary
+    return detail if detail and os.path.isfile(detail) else None
 
 
 class ScanLister:

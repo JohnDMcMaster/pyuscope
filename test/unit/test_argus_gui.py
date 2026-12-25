@@ -343,6 +343,38 @@ class TestArgusGui(unittest.TestCase):
         self.assertEqual(tab.selected_job()["engine"], "fiji")
         self.assertEqual(tab.selected_job()["name"], "a")
 
+    def test_stitch_verbose_log(self):
+        scan = self.make_scan("verbose", {"xystitch": "local"})
+        stitch.record(scan, "xystitch-local", "running", started=stitch.now())
+        with open(os.path.join(scan, stitch.LOG_FN), "w") as f:
+            f.write("launching xy-job")
+        tab = self.mw.show_tab("Stitching")
+        self.stitch_rows(lambda rows: ("verbose", "xystitch-local") in rows)
+        self.select_stitch(("verbose", "xystitch-local"))
+        tab.job_buttons["Show log"].click()
+        self.assertIn("launching", tab.log_te.toPlainText())
+        detail = os.path.join(scan, "xystitch", "log", "stitch.log")
+        os.makedirs(os.path.dirname(detail))
+        with open(os.path.join(scan, "xystitch", "job.json"), "w") as f:
+            f.write("{}")
+        with open(detail, "w") as f:
+            f.write("matching image pair\n" * 4000 + "complete 45/283\n")
+        tab.update_log()
+        self.assertIn("complete 45/283", tab.log_te.toPlainText())
+        self.assertLessEqual(len(tab.log_te.toPlainText()), tab.LOG_TAIL)
+        with patch("uscope.gui.stitching_tab.QDesktopServices") as desktop:
+            tab.job_buttons["Open full log"].click()
+            self.assertEqual(desktop.openUrl.call_args.args[0].toLocalFile(), detail)
+        scroll = tab.log_te.verticalScrollBar()
+        scroll.setValue(0)
+        with open(detail, "a") as f:
+            f.write("complete 46/283\n")
+        tab.update_log()
+        self.assertNotIn("complete 46/283", tab.log_te.toPlainText())
+        scroll.setValue(scroll.maximum())
+        tab.update_log()
+        self.assertIn("complete 46/283", tab.log_te.toPlainText())
+
     def test_stitching_tab_launch(self):
         """Local stitches of processed scans are queued right away"""
         ac = self.mw.ac
@@ -499,6 +531,24 @@ class TestArgusGui(unittest.TestCase):
         self.assertEqual(self.shown_tabs("Imager"),
                          ["Controls", "HDR", "Stacking", "Misc"])
         self.assertIs(tabs.widget(0), self.mw.ac.control_scroll)
+
+    def test_corrupt_frame_counter(self):
+        ac = self.mw.ac
+        controls = ac.control_scroll
+        label = controls.corrupt_frames_label
+        plugin = ac.vidpip.imager_aplugin
+        with patch.object(plugin, "frame_counts", (0, 20), create=True):
+            controls.refresh_frame_counts()
+            self.assertTrue(label.isHidden())
+            plugin.frame_counts = (1, 21)
+            controls.refresh_frame_counts()
+            self.assertFalse(label.isHidden())
+            self.assertEqual(label.text(), "Corrupt frames 1 of 21")
+            plugin.frame_counts = (1, 25)
+            controls.refresh_frame_counts()
+            self.assertEqual(label.text(), "Corrupt frames 1 of 25")
+        controls.refresh_frame_counts()
+        self.assertTrue(label.isHidden())
 
     def test_software_gain(self):
         from uscope.cal.store import CalEntry
@@ -735,7 +785,7 @@ class TestArgusGui(unittest.TestCase):
         self.assertTrue(self.mw.isVisible())
         self.assertIn("1 local stitch in progress (a)", text)
         self.assertIn("2 local stitches queued", text)
-        self.assertIn("continues in the background", text)
+        self.assertIn("will stop and retry when Argus restarts", text)
         self.assertIn("utils/stitch.py queue --run", text)
 
         closed, shutdown, text = self.try_close((None, [b]), QMessageBox.Yes)

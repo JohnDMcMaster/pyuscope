@@ -215,7 +215,7 @@ def exit_error(rc, what="xy-job"):
     """Why a process that didn't tell itself exited"""
     if rc < 0:
         ret = f"{what} was killed (signal {-rc})"
-        if -rc in (signal.SIGKILL, signal.SIGTERM):
+        if -rc == signal.SIGKILL:
             # The kernel, earlyoom, systemd-oomd
             ret += ", probably out of memory"
         return ret

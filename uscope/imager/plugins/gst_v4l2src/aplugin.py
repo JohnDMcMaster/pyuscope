@@ -58,6 +58,17 @@ class V4L2ResolutionSelector(ResolutionSelector):
 
 
 class Plugin(GstImagerPlugin):
+    # One streaming thread publishes a consistent (corrupt, total) pair.
+    # Keep session totals across source restarts and encoding changes.
+    frame_counts = (0, 0)
+
+    def _count_frame(self, pad, info):
+        corrupt, total = self.frame_counts
+        if info.get_buffer().has_flags(Gst.BufferFlags.CORRUPTED):
+            corrupt += 1
+        self.frame_counts = (corrupt, total + 1)
+        return Gst.PadProbeReturn.OK
+
     def name(self):
         return "gst-v4l2src"
 
@@ -190,6 +201,8 @@ class Plugin(GstImagerPlugin):
         guard = Gst.ElementFactory.make("identity")
         guard.set_property("drop-buffer-flags", Gst.BufferFlags.CORRUPTED)
         guard.set_property("signal-handoffs", False)
+        guard.get_static_pad("sink").add_probe(Gst.PadProbeType.BUFFER,
+                                                self._count_frame)
         ret = [guard]
         selector = self.encoding_selector()
         if selector is None:

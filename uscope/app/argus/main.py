@@ -243,7 +243,7 @@ class MainWindow(AMainWindow):
         notes = []
         if running:
             counts.append("1 local stitch in progress (%s)" % running["name"])
-            notes.append("The running stitch continues in the background.")
+            notes.append("The running stitch will stop and retry when Argus restarts.")
         if queued:
             counts.append("%u local stitch%s queued" %
                           (len(queued), "" if len(queued) == 1 else "es"))

@@ -10,8 +10,8 @@ uscope/stitch.py
 priority process
 -That process records the result in the scan directory and removes the job
 
-A running stitch isn't tied to Argus: it completes if Argus is closed
-Queued ones stay on disk until Argus is started again (or
+Argus stops its local workers on exit, including after a crash.
+Interrupted and queued jobs stay on disk until Argus is started again (or
 utils/stitch.py queue --run)
 """
 
@@ -21,6 +21,7 @@ from uscope.threads import ShutdownPhase, SimpleThread
 from uscope.util import utcnow
 import contextlib
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -242,7 +243,7 @@ class LocalStitchThread(SimpleThread):
         ret = []
         if running:
             ret.append(
-                f"Local stitch: {describe(running)} continues in the background, log: {self.log_fn(running)}"
+                f"Local stitch: {describe(running)} stopping, will retry when Argus restarts"
             )
         for job in queued:
             ret.append(f"Local stitch: still queued: {describe(job)}")
@@ -256,7 +257,8 @@ class LocalStitchThread(SimpleThread):
         return os.path.join(job["scan_dir"], stitch.LOG_FN)
 
     def command(self, fn):
-        return [sys.executable, "-m", "uscope.stitch_queue", fn]
+        return [sys.executable, "-m", "uscope.stitch_queue", fn,
+                str(os.getpid())]
 
     def run(self):
         first = True
@@ -304,18 +306,20 @@ class LocalStitchThread(SimpleThread):
 
     def run_one(self, fn, job):
         tstart = time.time()
-        detached = False
+        interrupted = False
+        popen = None
         try:
             with self.lock:
-                if not os.path.exists(fn):
-                    # cancel()
+                if self.stopping or not os.path.exists(fn):
+                    interrupted = True
+                    # Shutdown or cancel()
                     return
                 self.current = (fn, job, tstart)
             self.log(f"Local stitch: starting {describe(job)}")
             popen = self.popen(fn, job)
             while popen.poll() is None:
                 if self.stopping:
-                    detached = True
+                    interrupted = True
                     return
                 self.poll_queue()
                 time.sleep(self.POLL)
@@ -329,8 +333,10 @@ class LocalStitchThread(SimpleThread):
             traceback.print_exc()
             self.record_failed(job, str(e))
         finally:
-            if not detached:
-                self.current = None
+            if popen is not None and popen.poll() is None:
+                stop_worker(popen)
+            self.current = None
+            if not interrupted:
                 # Normally gone. If the process was killed (ex: out of
                 # memory) don't try forever
                 queue_remove(fn)
@@ -351,7 +357,7 @@ class LocalStitchThread(SimpleThread):
                       error=error)
 
     def popen(self, fn, job):
-        # Not our stdout, session: must survive Argus and its terminal
+        # Isolate the group so stopping it cannot signal Argus itself.
         try:
             logf = open(self.log_fn(job), "a")
         except OSError:
@@ -380,8 +386,39 @@ class LocalStitchThread(SimpleThread):
             )
 
 
+def stop_worker(proc):
+    """Give the engine time to clean up, then stop any remaining helpers."""
+    if os.name != "posix":
+        proc.kill()
+        proc.wait()
+        return
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(proc.pid, signal.SIGTERM)
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=1)
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(proc.pid, signal.SIGKILL)
+    proc.wait()
+
+
+def watch_parent(parent_pid):
+    # Use the launcher's PID, not the parent at import time: Argus may
+    # already have died. Only ever signal our own private process group.
+    while os.getppid() == parent_pid:
+        time.sleep(0.2)
+    os.killpg(os.getpid(), signal.SIGKILL)
+
+
 def main():
     """One queued job, for LocalStitchThread"""
+    if len(sys.argv) > 2 and os.name == "posix":
+        if os.getpgrp() != os.getpid():
+            raise RuntimeError("Expected a private stitch process group")
+        parent_pid = int(sys.argv[2])
+        if os.getppid() != parent_pid:
+            return EXIT_GONE
+        threading.Thread(target=watch_parent, args=(parent_pid,),
+                         daemon=True).start()
     low_priority()
     return run_queued(os.path.abspath(sys.argv[1]))
 

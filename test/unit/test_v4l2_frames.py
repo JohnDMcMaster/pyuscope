@@ -9,7 +9,7 @@ from uscope.imager.plugins.gst_v4l2src_hy800b.aplugin import Gst, Plugin
 class TestV4L2Frames(unittest.TestCase):
     def test_corrupt_between_good_frames(self):
         plugin = Plugin(Mock())
-        for mode in (None, "raw", "mjpeg"):
+        for run, mode in enumerate((None, "raw", "mjpeg"), 1):
             with self.subTest(mode=mode):
                 if mode:
                     plugin._encoding_selector = Mock()
@@ -39,5 +39,6 @@ class TestV4L2Frames(unittest.TestCase):
                         self.assertEqual(sample.get_buffer().extract_dup(0, 1),
                                          bytes([n]))
                     self.assertIsNone(sink.emit("try-pull-sample", Gst.SECOND))
+                    self.assertEqual(plugin.frame_counts, (run, 3 * run))
                 finally:
                     pipeline.set_state(Gst.State.NULL)

@@ -111,8 +111,8 @@ class LocalStitchTab(ArgusTab):
         super().__init__(*args, **kwargs)
         self.jobs = []
         self.last_refresh = 0
-        # Shown log: file name, (size, mtime)
-        self.log_fn = None
+        # Follow this job even if rows reorder or the engine starts later.
+        self.log_job = None
         self.log_stat = None
         self.signals = StitchListSignals()
         self.signals.changed.connect(self.set_jobs)
@@ -143,7 +143,10 @@ class LocalStitchTab(ArgusTab):
         row = QHBoxLayout()
         self.job_buttons = {}
         for label, slot, tip in (
-            ("Show log", self.show_log_clicked, "Stitch log, below"),
+            ("Show log", self.show_log_clicked,
+             "Follow the latest 64 KiB of stitch output below. Scroll up to pause."),
+            ("Open full log", self.open_log_clicked,
+             "Open the complete stitch log in the default text viewer"),
             ("Open scan", self.open_scan_clicked, "Open the scan directory"),
             ("Open result", self.open_result_clicked,
              "Open the stitched image / directory"),
@@ -227,7 +230,7 @@ class LocalStitchTab(ArgusTab):
             self.last_refresh = time.monotonic()
             if any(job["state"] == "running" for job in self.jobs):
                 self.set_jobs(self.jobs)
-            if self.log_fn:
+            if self.log_job:
                 self.update_log()
 
     def refresh(self):
@@ -301,8 +304,10 @@ class LocalStitchTab(ArgusTab):
     def selection_changed(self):
         job = self.selected_job()
         output = job.get("output") if job else None
+        has_log = job is not None and self.job_log_fn(job) is not None
         enabled = {
-            "Show log": job is not None and self.job_log_fn(job) is not None,
+            "Show log": has_log,
+            "Open full log": has_log,
             "Open scan": job is not None and os.path.isdir(job["scan_dir"]),
             "Open result": bool(output) and os.path.exists(output),
             "Remove from queue": bool(self.selected_jobs("queued")),
@@ -313,28 +318,42 @@ class LocalStitchTab(ArgusTab):
 
     def show_log_clicked(self):
         job = self.selected_job()
-        if job and self.job_log_fn(job):
-            self.log_fn = self.job_log_fn(job)
+        if job:
+            self.log_job = job
             self.log_stat = None
             self.update_log()
 
+    def open_log_clicked(self):
+        job = self.selected_job()
+        fn = self.job_log_fn(job) if job else None
+        if fn:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.abspath(fn)))
+
     def update_log(self):
-        """Follows the log of a running stitch"""
+        """Follow the job's latest output unless the user scrolled back."""
+        scroll = self.log_te.verticalScrollBar()
+        if self.log_stat and scroll.value() < scroll.maximum():
+            return
+        fn = self.job_log_fn(self.log_job)
+        if not fn:
+            return
         try:
-            stat = os.stat(self.log_fn)
-            key = (stat.st_size, stat.st_mtime)
+            stat = os.stat(fn)
+            key = (fn, stat.st_size, stat.st_mtime_ns)
             if key == self.log_stat:
                 return
-            with open(self.log_fn, "rb") as f:
+            with open(fn, "rb") as f:
                 f.seek(max(0, stat.st_size - self.LOG_TAIL))
-                text = f.read().decode("utf-8", errors="replace")
+                text = f.read(self.LOG_TAIL).decode("utf-8", errors="replace")
         except OSError as e:
             key = None
             text = str(e)
         self.log_stat = key
+        self.log_te.setToolTip(fn)
         self.log_te.setPlainText(text)
         self.log_te.moveCursor(QTextCursor.End)
         self.log_te.moveCursor(QTextCursor.StartOfLine)
+        scroll.setValue(scroll.maximum())
 
     def open_scan_clicked(self):
         job = self.selected_job()

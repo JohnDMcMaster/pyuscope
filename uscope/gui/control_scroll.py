@@ -313,8 +313,6 @@ class ImagerControlScroll(QScrollArea):
         self.live_wb_cb = QCheckBox("Live software white balance")
         self.live_wb_cb.setToolTip(
             "Preview the applied RGB gains. Capture and recording are unchanged.")
-        self.live_wb_label = QLabel()
-        self.live_wb_label.setWordWrap(True)
         self.live_wb_cb.toggled.connect(self.refresh_live_wb)
         self.calibrationChanged.connect(self.refresh_live_wb)
 
@@ -470,14 +468,13 @@ class ImagerControlScroll(QScrollArea):
         active = self.live_wb_cb.isChecked()
         self.ac.vidpip.set_live_white_balance(
             effective_gains(gains if active else None, gain))
-        if not active:
-            text = ""
-        elif gains is None:
-            text = "No active gains. Apply White balance in Advanced → Calibrate."
-        else:
-            text = "R %.3f   G %.3f   B %.3f" % tuple(gains)
-        self.live_wb_label.setText(text)
-        self.live_wb_label.setVisible(bool(text))
+
+    def refresh_frame_counts(self):
+        plugin = getattr(self.ac.vidpip, "imager_aplugin", None)
+        corrupt, total = getattr(plugin, "frame_counts", (0, 0))
+        if corrupt:
+            self.corrupt_frames_label.setText(f"Corrupt frames {corrupt} of {total}")
+        self.corrupt_frames_label.setVisible(corrupt > 0)
 
     def post_imager_ready(self):
         """
@@ -517,11 +514,16 @@ class ImagerControlScroll(QScrollArea):
                 self.layout.addWidget(groupbox)
             self.add_gain_control(controls)
             controls.addWidget(self.live_wb_cb, controls.rowCount(), 0, 1, 3)
-            controls.addWidget(self.live_wb_label, controls.rowCount(), 0, 1, 3)
             self.ac.objectiveChanged.connect(self.refresh_live_wb)
             self.ac.microscope.cal_store.subscribe(
                 lambda _store, _keys: self.calibrationChanged.emit())
             self.refresh_live_wb()
+        self.corrupt_frames_label = QLabel()
+        self.corrupt_frames_label.setToolTip(
+            "Frames flagged as corrupt and discarded out of all camera frames "
+            "received during this session.")
+        self.corrupt_frames_label.hide()
+        self.layout.addWidget(self.corrupt_frames_label)
         widget = QWidget()
         widget.setLayout(self.layout)
 
@@ -532,6 +534,7 @@ class ImagerControlScroll(QScrollArea):
 
         self.update_timer = QTimer()
         self.update_timer.timeout.connect(self.model.update_by_reading)
+        self.update_timer.timeout.connect(self.refresh_frame_counts)
 
     def run(self):
         self.post_imager_ready()
